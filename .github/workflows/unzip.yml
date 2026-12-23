@@ -12,6 +12,10 @@ jobs:
         run: |
           unzip -o AdouPlay-source.zip
           rm AdouPlay-source.zip
+          mkdir -p workflow-files
+          for f in .github/workflows/*; do
+            if [ "$f" != ".github/workflows/unzip.yml" ]; then mv "$f" workflow-files/; fi
+          done
       - name: Commit changes
         run: |
           git config user.name "github-actions[bot]"
