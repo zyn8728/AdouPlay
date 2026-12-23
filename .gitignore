@@ -1,0 +1,10 @@
+node_modules/
+dist/
+backup-*/
+docs/
+vendor/mpv/mpv.exe
+*.zip
+*.7z
+*.log
+.DS_Store
+Thumbs.db

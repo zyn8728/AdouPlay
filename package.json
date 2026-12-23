@@ -1,0 +1,68 @@
+{
+  "author": "AdouPlay",
+  "build": {
+    "appId": "com.stageplay.playout",
+    "files": [
+      "main.js",
+      "preload.js",
+      "mpv-core.js",
+      "renderer/**/*",
+      "build/icon.png",
+      "package.json",
+      "texture-core.js"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "oneClick": false
+    },
+    "productName": "AdouPlay",
+    "win": {
+      "target": [
+        "zip"
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false
+    },
+    "fileAssociations": [
+      {
+        "ext": "adouplay",
+        "name": "AdouPlay 工程",
+        "description": "AdouPlay 工程文件",
+        "role": "Editor"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/mpv",
+        "to": "mpv",
+        "filter": [
+          "mpv.exe",
+          "LICENSES.md"
+        ]
+      },
+      {
+        "from": "native",
+        "to": "native",
+        "filter": [
+          "dwm-thumbnail-helper.cs"
+        ]
+      }
+    ]
+  },
+  "description": "AdouPlay：不限图层、音乐图层、单路主声音、显示器物理尺寸+屏幕映射/实际舞台、实时/预编模式、预案缩略图/快捷键、图层播完动作、MIDI与工程打包",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "resedit": "^3.1.1"
+  },
+  "license": "MIT",
+  "main": "main.js",
+  "name": "adouplay",
+  "scripts": {
+    "dist:win": "electron-builder --win zip",
+    "dist:win:installer": "electron-builder --win nsis",
+    "start": "electron .",
+    "test": "node test/logic.test.js"
+  },
+  "version": "0.18.1"
+}

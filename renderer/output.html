@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; img-src 'self' file: data: blob:; media-src 'self' file: blob:; frame-src file: https: http:; object-src file:; style-src 'self' 'unsafe-inline'; font-src 'self' file: data:">
+<title>AdouPlay 输出</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  #viewport { position: absolute; inset: 0; overflow: hidden; background: #000; }
+  /* 每块屏幕在本输出上一个裁剪容器，定位在切片 dest 矩形 */
+  .screen-wrap { position: absolute; overflow: hidden; background: #000; }
+  .screen-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  .stage-canvas { position: relative; background: #000; overflow: hidden; }
+  .stage-layer { position: absolute; overflow: hidden; }
+  .stage-layer > video, .stage-layer > img,
+  .stage-layer > iframe, .stage-layer > object, .stage-layer > embed { pointer-events:none;
+    width: 100%; height: 100%; display: block; border: 0;
+  }
+  .stage-text {
+    width: 100%; height: 100%; display: flex; align-items: center;
+    white-space: pre-wrap; word-break: break-word; line-height: 1.25; padding: 0 24px;
+    font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    box-sizing: border-box;
+  }
+  #blackout {
+    position: absolute; inset: 0; background: #000; display: none; z-index: 9998;
+    pointer-events: none;
+  }
+  #identify {
+    position: absolute; inset: 0; display: none; z-index: 9999;
+    background: rgba(0,0,0,.82); color: #fff; pointer-events: none;
+    font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    flex-direction: column; align-items: center; justify-content: center;
+    text-align: center;
+  }
+  #identify .identify-index {
+    font-size: 38vh; font-weight: 700; line-height: 1;
+  }
+  #identify .identify-label { font-size: 4.5vh; margin-top: 2vh; }
+  #identify .identify-resolution { font-size: 3.5vh; margin-top: 1vh; color: rgba(255,255,255,.75); }
+  #hint {
+    position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%);
+    color: rgba(255,255,255,.75); background: rgba(0,0,0,.55);
+    padding: 6px 14px; border-radius: 6px; font-size: 14px; z-index: 10000;
+    font-family: "Microsoft YaHei UI", sans-serif; transition: opacity .6s;
+    pointer-events: none; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="viewport"></div>
+<div id="blackout"></div>
+<div id="identify">
+  <div class="identify-index"></div>
+  <div class="identify-label"></div>
+  <div class="identify-resolution"></div>
+</div>
+<div id="hint">输出画面 · 按 Esc 或双击关闭这一路输出</div>
+<script src="logic.js"></script>
+<script src="playback-core.js"></script>
+<script src="render.js"></script>
+<script src="output.js"></script>
+</body>
+</html>
