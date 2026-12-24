@@ -1,5 +1,5 @@
 'use strict';
-/* AdouPlay v0.18.1 无头冒烟：真实 main.js + 真实键盘/鼠标事件驱动。
+/* AdouPlay v0.19.0 无头冒烟：真实 main.js + 真实键盘/鼠标事件驱动。
    运行: xvfb-run -a npx electron test/smoke.js
    环境: SMOKE_PHASE=1|2（2=同 userData 重启验证启动空）, SMOKE_USERDATA=目录
    素材: /tmp/adou-smoke/{clip.mp4(75s),pic.png,music.wav} */
@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.18.1');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.19.0');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2647,7 +2647,7 @@ async function main() {
     shared125.six.fpsPerLayer === 2 && shared125.six.aggregateFps === 12 &&
     shared125.two.fpsPerLayer === 6 && shared125.original.shared === false &&
     typeof shared125.dataset === 'string' &&
-    shared125.version.includes('0.18.1'),
+    shared125.version.includes('0.19.0'),
     JSON.stringify(shared125));
   await shot('02-mpv只解一份共享帧.png');
 
@@ -2958,6 +2958,28 @@ async function main() {
   check('没有视频不显示占位行（清单149）',
     noVideo.display === 'none' && !noVideo.text, JSON.stringify(noVideo));
   await shot('02-v0.18.1清单148-152.png');
+  // v0.19.0 清单154 原生芯状态接线（Linux 无原生芯应明确回退不黑）
+  const native154 = await js(`(async () => {
+    const status = await window.playout.getMpvStatus();
+    const L = window.PlayoutLogic;
+    return { status, pending: L.nativeHealthDecision(
+        { framesSent: 10, framesDrawn: 0, elapsedMs: 500 }).state,
+      healthy: L.nativeHealthDecision(
+        { framesSent: 10, framesDrawn: 1, elapsedMs: 500 }).state,
+      fallback: L.nativeHealthDecision(
+        { framesSent: 0, framesDrawn: 0, elapsedMs: 4000 }).state,
+      version: document.querySelector('.status-ver').textContent };
+  })()`);
+  check('原生芯真帧才接管超时回退状态接线（清单154）',
+    native154.status && native154.status.native &&
+    typeof native154.status.native.available === 'boolean' &&
+    typeof native154.status.native.diagnosticLog === 'string' &&
+    native154.status.native.diagnosticLog.includes('native-diagnostic.log') &&
+    native154.pending === 'pending' && native154.healthy === 'healthy' &&
+    native154.fallback === 'fallback' &&
+    native154.version.includes('0.19.0'),
+    JSON.stringify(native154));
+  await shot('02-v0.19原生芯不黑屏.png');
   await shot('01-主界面全景.png');
 
   check('零 renderer 错误', consoleErrors.length === 0,

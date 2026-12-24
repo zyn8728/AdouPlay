@@ -1,0 +1,91 @@
+# 清单154 原生纹理芯云端编译（Zhang 2026-12-24 批准）。
+# Windows runner: 下载 LGPL libmpv -> 编自写 Node-API addon ->
+# 单测 -> 打包 v0.19.0 -> 嵌图标 -> 校验包内原生文件 -> artifact
+# + Release 资产。操作/界面/预案不变；真帧确认才接管、超时回退
+# mpv/原芯的逻辑在 native-core.js，CI 不冒充真机验证。
+name: windows-native-texture
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - 'native-core.js'
+      - 'main.js'
+      - 'preload.js'
+      - 'renderer/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/windows-native.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Fetch LGPL libmpv
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/fetch-libmpv.ps1
+      - name: Build native libmpv addon
+        run: npm run build:native
+      - name: Probe native addon + libmpv
+        shell: pwsh
+        run: |
+          node -e "const a=require('./native/libmpv-addon/build/Release/adouplay_libmpv.node'); const r=a.probe(require('path').resolve('vendor/libmpv/libmpv-2.dll')); console.log(JSON.stringify(r)); if(!r.ok) process.exit(1);"
+      - name: Unit tests
+        run: npm test
+      - name: Package Windows zip
+        run: npm run dist:win
+      - name: Embed icon and rezip
+        shell: pwsh
+        run: |
+          $exe = 'dist/win-unpacked/AdouPlay.exe'
+          node tools/embed-icon.js $exe
+          node tools/embed-icon.js --verify $exe
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $zip = "dist/AdouPlay-$version-win.zip"
+          if (Test-Path $zip) { Remove-Item $zip }
+          Compress-Archive -Path 'dist/win-unpacked/*' -DestinationPath $zip
+          Write-Host "packaged $zip $((Get-Item $zip).Length) bytes"
+      - name: Verify package contents
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/AdouPlay-$version-win.zip"))
+          $names = $zip.Entries | ForEach-Object { $_.FullName -replace '\\','/' }
+          $zip.Dispose()
+          foreach ($need in @('AdouPlay.exe','resources/native/adouplay_libmpv.node','resources/libmpv/libmpv-2.dll','resources/libmpv/LICENSES.md','resources/mpv/mpv.exe')) {
+            if ($names -notcontains $need) { throw "missing in zip: $need" }
+            Write-Host "ok $need"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdouPlay-win-native
+          path: dist/AdouPlay-*-win.zip
+          if-no-files-found: error
+      - name: Publish release asset
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $tag = "v$version"
+          $zip = "dist/AdouPlay-$version-win.zip"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $zip --title "AdouPlay $tag" --notes "原生纹理芯：libmpv 只解一份，共享纹理分画布/回显/输出。确认出真帧才接管，4秒未确认自动回退 mpv/原芯，不黑屏。图片和视频播放，扩展显示播放。未签名，SmartScreen 需选更多信息-仍要运行。"
+          } else {
+            gh release upload $tag $zip --clobber
+          }

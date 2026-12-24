@@ -343,6 +343,9 @@
   state.coreEpoch = 0; // 清单128 切芯重建输出代次
   state.mpvAvailable = null; // 清单124 mpv 是否真可用（未知先不降预览）
   state.mpvSharedFrames = new Map(); // 清单125 layerId->{url,at,timePos,duration}
+  state.nativeHealthyIds = new Set(); // 清单154 原生芯已确认真帧接管
+  state.nativePendingIds = new Set(); // 清单154 原生芯确认中（旧芯播不黑）
+  state.nativeFrames = new Map(); // 清单154 layerId->{timePos,duration,at}
   state.webInteractLayerId = null; // 清单150 双击进入网页操作
     state.clipboardLayer = null;
 
@@ -1570,6 +1573,16 @@
   // 是节目画面，预编时也共享 mpv 帧不重复解码。
   function mpvSharedPreviewIds() { return mpvSharedIds(true); }
   function mpvSharedEchoIds() { return mpvSharedIds(false); }
+  /* 清单154 原生芯：healthy 才停旧芯解码贴纹理；pending 只藏着
+     画确认，旧芯画面照常显示。预编画布是编辑画面不贴节目纹理。 */
+  function nativeHealthyIds() {
+    return L.coreUsesMpv(state.settings.playbackCore) && !state.blackout
+      ? state.nativeHealthyIds : new Set();
+  }
+  function nativePendingIds() {
+    return L.coreUsesMpv(state.settings.playbackCore) && !state.blackout
+      ? state.nativePendingIds : new Set();
+  }
   function sharedFrameImg(host, layer, frame) {
     if (!host) return;
     let img = host.querySelector('.shared-frame-img');
@@ -1672,6 +1685,7 @@
       视频，低分辨率 canvas 复制画布同一帧（回显降分辨率）。 */
   function echoSlaveLayerIds() {
     const ids = mpvSharedEchoIds(); // 清单125 共享帧图层回显也从属
+    nativeHealthyIds().forEach((id) => ids.add(id)); // 清单154 原生纹理
     if (!state.settings.realtime || state.canvasPaused || state.programPaused) return ids;
     (state.programSnapshot.layers || []).forEach((layer) => {
       if (layer.type !== 'video' || !layer.visible || !layer.playing) return;
@@ -1765,6 +1779,8 @@
           ? 80 : state.settings.outputVolume) / 100,
         onLayerEnded: first ? handleProgramLayerEnded : null,
         slaveVideoLayerIds: slaveIds,
+        nativeVideoLayerIds: nativeHealthyIds(),
+        nativePendingLayerIds: nativePendingIds(),
         editBadges: false,
       });
       first = false;
@@ -2219,7 +2235,10 @@
         ? window.PlaybackCore.cappedRenderScale(
             state.canvas.width, profile124.canvasCap) : 1,
       lowFpsVideoLayerIds: lowFpsPreviewIds(),
-      slaveVideoLayerIds: mpvSharedPreviewIds(), // 清单125 画布停解码贴共享帧
+      slaveVideoLayerIds: new Set([...mpvSharedPreviewIds(),
+        ...(state.settings.realtime ? nativeHealthyIds() : [])]),
+      nativeVideoLayerIds: state.settings.realtime ? nativeHealthyIds() : new Set(),
+      nativePendingLayerIds: state.settings.realtime ? nativePendingIds() : new Set(),
       restartVideosOnSceneChange: previewRestart,
       // 清单112/120：实时画布就是节目画面，图层播完以画布这份解码为准
       onLayerEnded: state.settings.realtime ? handleProgramLayerEnded : null,
@@ -2254,6 +2273,9 @@
         ? 80 : state.settings.outputVolume) / 100,
       editBadges: false,
         onLayerEnded: handleProgramLayerEnded,
+        slaveVideoLayerIds: nativeHealthyIds(),
+        nativeVideoLayerIds: nativeHealthyIds(),
+        nativePendingLayerIds: nativePendingIds(),
       });
     }
     renderEcho(restart);
@@ -2350,8 +2372,11 @@
         textureCore: false, // 清单127 纹理芯隐藏降级，不再镜像
         coreEpoch: state.coreEpoch || 0,
         mpvLayerIds: L.coreUsesMpv(state.settings.playbackCore) &&
-          state.mpvAvailable !== false && L.mpvEligibleLayerIds
-          ? L.mpvEligibleLayerIds(state.programSnapshot) : [],
+          state.mpvAvailable !== false
+          ? [...new Set([...(L.mpvEligibleLayerIds
+              ? L.mpvEligibleLayerIds(state.programSnapshot) : []),
+            ...(L.nativeEligibleLayerIds
+              ? L.nativeEligibleLayerIds(state.programSnapshot) : [])])] : [],
       });
       if (payloadText !== pushProgram._last) {
         pushProgram._last = payloadText;
@@ -5632,11 +5657,22 @@
     if (pc) pc.value = L.normalizePlaybackCore(state.settings.playbackCore);
     if (api && api.getMpvStatus) {
       api.getMpvStatus().then((s) => {
-        state.mpvAvailable = !!(s && s.available);
+        state.mpvAvailable = !!(s && (s.available ||
+          (s.native && s.native.available)));
+        if (s && s.native) {
+          state.nativeHealthyIds = new Set(s.native.healthyIds || []);
+          state.nativePendingIds = new Set(s.native.pendingIds || []);
+        }
         const el = $('mpv-status-text');
         if (el && s) {
           const tex = s.texture || {};
-          el.textContent = s.fallbackReason
+          const nat = s.native || {};
+          el.textContent = nat.available
+            ? '原生纹理芯可用（libmpv D3D11，只解一份分画布/回显/输出；已确认真画面 ' +
+              (nat.healthy || 0) + ' 路、确认中 ' + (nat.pending || 0) +
+              ' 路）。确认出真帧才接管，4秒未确认自动回退 mpv/原芯绝不黑。诊断日志：' +
+              (nat.diagnosticLog || 'userData/logs/native-diagnostic.log')
+            : s.fallbackReason
             ? 'mpv 未出画面，已自动回原芯出画面：' + s.fallbackReason +
               '。诊断日志：' + (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log')
             : s.available
@@ -5722,6 +5758,9 @@
       // mpv/镜像并重建输出，当前预案自动重播，不用手动重点。
       state.coreEpoch = (state.coreEpoch || 0) + 1;
       state.mpvSharedFrames.clear();
+      state.nativeHealthyIds.clear();
+      state.nativePendingIds.clear();
+      state.nativeFrames.clear();
       pushProgram._last = '';
       const hasProgram = state.programSnapshot &&
         state.programSnapshot.layers && state.programSnapshot.layers.length;
@@ -6528,8 +6567,11 @@
   /* 清单125 共享帧图层进度：画布视频已停解码，时长取 mpv 帧
      报告、当前时间取统一主时钟（与输出同帧），不靠本地元素。 */
   function sharedProgress(layer) {
-    if (!layer || !mpvSharedEchoIds().has(layer.id)) return null;
-    const frame = state.mpvSharedFrames.get(layer.id);
+    if (!layer) return null;
+    const nativeFrame = nativeHealthyIds().has(layer.id)
+      ? state.nativeFrames.get(layer.id) : null;
+    if (!nativeFrame && !mpvSharedEchoIds().has(layer.id)) return null;
+    const frame = nativeFrame || state.mpvSharedFrames.get(layer.id);
     const duration = frame && Number(frame.duration) || 0;
     if (!(duration > 0)) return null;
     let current = null;
@@ -7559,7 +7601,12 @@
     }
     if (api.getMpvStatus) {
       api.getMpvStatus().then((s) => {
-        state.mpvAvailable = !!(s && s.available);
+        state.mpvAvailable = !!(s && (s.available ||
+          (s.native && s.native.available)));
+        if (s && s.native) {
+          state.nativeHealthyIds = new Set(s.native.healthyIds || []);
+          state.nativePendingIds = new Set(s.native.pendingIds || []);
+        }
         renderMonitors();
       }).catch(() => {});
     }
@@ -7576,7 +7623,27 @@
       let lastMpvFallback = '';
       api.onMpvStatus((s) => {
         if (!s) return;
-        state.mpvAvailable = !!s.available;
+        state.mpvAvailable = !!(s.available ||
+          (s.native && s.native.available));
+        if (s.native) {
+          const nextHealthy = new Set(s.native.healthyIds || []);
+          const nextPending = new Set(s.native.pendingIds || []);
+          const changed = [...nextHealthy].sort().join(',') !==
+              [...state.nativeHealthyIds].sort().join(',') ||
+            [...nextPending].sort().join(',') !==
+              [...state.nativePendingIds].sort().join(',');
+          state.nativeHealthyIds = nextHealthy;
+          state.nativePendingIds = nextPending;
+          if (changed) renderMonitors();
+          const nreason = s.native.fallbackReason || '';
+          if (nreason && nreason !== lastMpvFallback) {
+            lastMpvFallback = nreason;
+            showToast('原生芯未出画面，已回退旧芯：' + nreason);
+            setStatus('原生芯未确认真画面，已自动回退 mpv/原芯出画面不黑：' +
+              nreason + '。诊断日志：' +
+              (s.native.diagnosticLog || 'userData/logs/native-diagnostic.log'));
+          }
+        }
         const reason = s.fallbackReason || '';
         if (reason && reason !== lastMpvFallback) {
           lastMpvFallback = reason;
@@ -7590,6 +7657,11 @@
           el.textContent = 'mpv 未出画面，已自动回原芯出画面：' + reason +
             '。诊断日志：' + (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log');
         }
+      });
+    }
+    if (api.onNativeFrameInfo) {
+      api.onNativeFrameInfo((info) => {
+        if (info && info.layerId) state.nativeFrames.set(info.layerId, info);
       });
     }
     if (api.onMpvPreviewFrame) {

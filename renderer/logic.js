@@ -1732,6 +1732,70 @@
     return ((scene && scene.layers) || [])
       .filter(mpvLayerEligible).map(function (l) { return l.id; });
   }
+  /* 清单154 原生纹理芯：纹理画进图层 DOM，旋转/裁剪/半透明/
+     羽化/滤镜全由画布合成，原生芯只管解一份出帧，所以资格比
+     mpv 子窗口宽。播放列表仍原芯（多素材切换逻辑在渲染器）。 */
+  function nativeLayerEligible(layer) {
+    return !!(layer && layer.type === 'video' && layer.visible && layer.src);
+  }
+  function nativeEligibleLayerIds(scene) {
+    return ((scene && scene.layers) || [])
+      .filter(nativeLayerEligible).map(function (l) { return l.id; });
+  }
+  /** 原生芯每图层一份落位：渲染尺寸取各输出落位最大者（主进程
+      传入 outputRects: layerId->{width,height} 物理像素），没有
+      输出时按图层尺寸封顶 1920。声音只出一次（主声音图层）。 */
+  function nativePlacements(state, outputRects) {
+    var out = new Map();
+    if (!state || state.blackout) return out;
+    var scene = state.scene || {};
+    (scene.layers || []).forEach(function (layer) {
+      if (!nativeLayerEligible(layer)) return;
+      var rect = (outputRects && outputRects.get)
+        ? outputRects.get(layer.id) : null;
+      var rw = rect && rect.width > 0 ? rect.width
+        : Math.min(1920, Math.max(16, layer.width || 1280));
+      var rh = rect && rect.height > 0 ? rect.height
+        : Math.max(16, Math.round(rw * (layer.height || 720) /
+            Math.max(1, layer.width || 1280)));
+      var isSound = scene.soundLayerId
+        ? scene.soundLayerId === layer.id : !layer.muted;
+      var ea = layerEndAction(layer);
+      out.set(layer.id, {
+        layerId: layer.id,
+        src: layer.src,
+        fit: layer.fit || 'fill',
+        muted: !isSound,
+        volume: Math.round(Math.max(0, Math.min(1,
+          layer.volume == null ? 1 : Number(layer.volume) || 0)) *
+          Math.max(0, Math.min(100,
+            state.outputVolume == null ? 80 : Number(state.outputVolume) || 0))),
+        loop: ea.type === 'loop',
+        endAction: ea.type,
+        trimIn: Math.max(0, Number(layer.trimIn) || 0),
+        trimOut: Math.max(0, Number(layer.trimOut) || 0),
+        syncLayer: { trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0,
+          playMode: layer.playMode, loop: layer.loop, endAction: ea },
+        playing: layer.playing !== false && !state.transportPaused,
+        renderWidth: Math.max(16, Math.min(3840, Math.round(rw))),
+        renderHeight: Math.max(16, Math.min(2160, Math.round(rh))),
+      });
+    });
+    return out;
+  }
+  /** 清单154 原生芯真画面判定：renderer 画出回执才健康；
+      4 秒没回执回退。file-loaded/导入成功都不算。 */
+  function nativeHealthDecision(o) {
+    o = o || {};
+    var elapsed = Number(o.elapsedMs) || 0;
+    var timeout = Number(o.timeoutMs) > 0 ? Number(o.timeoutMs) : 4000;
+    if (Number(o.framesDrawn) > 0) return { state: 'healthy', reason: '' };
+    if (elapsed < timeout) return { state: 'pending', reason: '' };
+    return { state: 'fallback',
+      reason: '原生芯' + Math.round(timeout / 1000) +
+        '秒未确认真画面（发出' + (Number(o.framesSent) || 0) +
+        '帧、画出0帧），已回退 mpv/原芯' };
+  }
   /**
    * 某显示器上 mpv 子窗口落位：切片 dest/source 与输出窗口完全
    * 同一套数学（screenPortSlice），图层矩形按 source->dest 线性
@@ -1753,6 +1817,9 @@
       var kx = dst.width / src.width, ky = dst.height / src.height;
       layers.forEach(function (layer, i) {
         if (!mpvLayerEligible(layer)) return;
+        // 清单154 原生芯已接管/确认中的图层 mpv.exe 不再重复解码
+        if (state.mpvExcludeLayerIds &&
+            state.mpvExcludeLayerIds.includes(layer.id)) return;
         var inter = rectIntersection(
           { x: layer.x, y: layer.y, width: layer.width, height: layer.height },
           src);
@@ -2624,6 +2691,7 @@
     isValidThumbnail, thumbnailSize, dragLayerRect, topLayerAtPoint,
     snapValue, snapLayerRect, rectForDrop, rectForNewMedia, cropPercents, cropBox, projectDisplayName, reorderItem,
     mpvLayerEligible, mpvEligibleLayerIds, mpvPlacements,
+    nativeLayerEligible, nativeEligibleLayerIds, nativePlacements, nativeHealthDecision,
     createSwitchGate, fadeEnvelope, audioFadeGain, switchKeyMedia, capLog,
     baseNameOf, matchRelink, backupFileName, backupRotation,
     LAYOUT_MODULES, LAYOUT_ZONES, defaultLayout, normalizeLayout,
