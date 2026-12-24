@@ -74,6 +74,29 @@
       return !!(layer && layer.type === 'video' && ids &&
         (typeof ids.has === 'function' ? ids.has(layer.id) : ids.includes(layer.id)));
     }
+    /** 清单154 原生纹理芯图层：healthy=已确认真帧可接管；
+        pending=确认中，canvas 先藏着画、旧芯画面照常显示不黑。 */
+    function nativeStateOf(layer) {
+      if (!layer || layer.type !== 'video') return '';
+      const has = (ids) => !!(ids &&
+        (typeof ids.has === 'function' ? ids.has(layer.id) : ids.includes(layer.id)));
+      if (has(currentOptions.nativeVideoLayerIds)) return 'healthy';
+      if (has(currentOptions.nativePendingLayerIds)) return 'pending';
+      return '';
+    }
+    function ensureNativeCanvas(el, layer) {
+      let cv = el.querySelector(':scope > canvas.native-texture-canvas');
+      if (!cv) {
+        cv = document.createElement('canvas');
+        cv.className = 'native-texture-canvas';
+        cv.dataset.nativeLayerId = layer.id;
+        cv.style.cssText = 'position:absolute;left:0;top:0;display:block;pointer-events:none;';
+        const black = el.querySelector('.stage-blackout-layer');
+        if (black) el.insertBefore(cv, black); else el.appendChild(cv);
+      }
+      cv.dataset.nativeLayerId = layer.id;
+      return cv;
+    }
     function effVolume(layer) {
       const scale = currentOptions.volumeScale == null ? 1 : currentOptions.volumeScale;
       // audioGain：切换转场时的淡入/淡出增益（0..1），与总音量相乘
@@ -588,6 +611,15 @@
         }
         v.style.objectFit = layer.fit;
         applyCrop(v, layer);
+        // 清单154 原生纹理 canvas 与 video 同框同裁剪；pending 时
+        // 透明藏着画（旧芯画面在下面照常播），healthy 才显形接管
+        const nativeState = nativeStateOf(layer);
+        const ncv = ensureNativeCanvas(el, layer);
+        applyCrop(ncv, layer);
+        ncv.style.display = nativeState ? 'block' : 'none';
+        ncv.style.opacity = nativeState === 'healthy' ? '1' : '0';
+        ncv.dataset.nativeState = nativeState;
+        el.dataset.nativeState = nativeState;
         v.loop = false; // 循环由结束逻辑统一处理（支持时间裁剪/次数/时长）
         if (isSlaveVideo(layer)) {
           // 从属：暂停隐藏，画面由上层同帧 canvas 画（少一路 4K 解码）
