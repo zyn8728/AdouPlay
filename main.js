@@ -212,49 +212,7 @@ function syncNativeCore() {
       lastProgramState ? nativePlacementsFor(lastProgramState) : new Map());
   } catch (_e) { /* 原生芯不拖垮主流程，旧芯照常播 */ }
 }
-function ensureMpvCore() {
-  if (mpvCore) return mpvCore;
-  try {
-    const { MpvCore, mpvExePath } = require('./mpv-core.js');
-    mpvCore = new MpvCore({
-      BrowserWindow,
-      logic: require('./renderer/logic.js'),
-      exePath: mpvExePath(app),
-      // 清单130 诊断日志：userData/logs/mpv-diagnostic.log
-      logDir: path.join(app.getPath('userData'), 'logs'),
-      getScaleFactor: (bounds) => {
-        try {
-          return screen.getDisplayMatching(bounds).scaleFactor || 1;
-        } catch (_e) { return 1; }
-      },
-      onLayerEnded: (layerId) => {
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-layer-ended', layerId);
-        }
-      },
-      onStatus: (status) => {
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
-        }
-      },
-      // 清单125 只解一份：mpv 抓帧小图给画布/回显预览共用
-      onPreviewFrame: (frame) => {
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-preview-frame', frame);
-        }
-      },
-      // 清单128 mpv 健康变化立刻重发输出状态：确认出画面才停
-      // 原芯，起不来/挂了立刻回原芯，显示器不黑。
-      onHealth: () => {
-        sendProgramToOutputs();
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
-        }
-      },
-    });
-  } catch (_e) { mpvCore = null; }
-  return mpvCore;
-}
+function ensureMpvCore() { return null; } // 清单160 瘦身：删mpv.exe外挂芯，只原生芯
 function syncMpvCore() {
   syncNativeCore(); // 清单154 原生先行，确认前旧芯播不黑
   const core = ensureMpvCore();
@@ -311,21 +269,7 @@ function sendProgramToOutputs() {
 /* ---- 清单126 纹理芯原型：DWM 合成器镜像 mpv 子窗口到画布/
    回显覆盖窗（texture-core.js），失败回退抓帧预览。 ---- */
 let textureCore = null;
-function ensureTextureCore() {
-  if (textureCore) return textureCore;
-  try {
-    const { TextureCore } = require('./texture-core.js');
-    textureCore = new TextureCore({
-      app,
-      onStatus: () => {
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
-        }
-      },
-    });
-  } catch (_e) { textureCore = null; }
-  return textureCore;
-}
+function ensureTextureCore() { return null; } // 清单160 删纹理镜像芯
 function mpvStatusPayload() {
   const core = ensureMpvCore();
   const base = core ? core.status()
@@ -355,7 +299,7 @@ function syncTextureRects(items) {
   }
   const logic = require('./renderer/logic.js');
   const handles = core.layerWindowHandles();
-  const { hwndOf } = require('./mpv-core.js');
+  const hwndOf = () => null;
   const overlays = [];
   for (const it of items || []) {
     const src = handles.get(it.layerId);

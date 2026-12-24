@@ -5,11 +5,9 @@
     "files": [
       "main.js",
       "preload.js",
-      "mpv-core.js",
       "renderer/**/*",
       "build/icon.png",
       "package.json",
-      "texture-core.js",
       "native-core.js"
     ],
     "nsis": {
@@ -33,14 +31,6 @@
       }
     ],
     "extraResources": [
-      {
-        "from": "vendor/mpv",
-        "to": "mpv",
-        "filter": [
-          "mpv.exe",
-          "LICENSES.md"
-        ]
-      },
       {
         "from": "native",
         "to": "native",
