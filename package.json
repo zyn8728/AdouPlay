@@ -60,8 +60,7 @@
     "electronLanguages": [
       "zh-CN",
       "en-US"
-    ],
-    "compression": "maximum"
+    ]
   },
   "description": "AdouPlay：图片和视频播放，扩展显示播放",
   "devDependencies": {
