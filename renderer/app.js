@@ -3966,15 +3966,33 @@
     if (!api || !api.checkFiles || !paths.length) return;
     Promise.resolve(api.checkFiles(paths)).then((result) => {
       if (!result) return;
-      state.missingPaths = new Set(paths.filter((p) => result[p] === false));
+      const before = state.missingPaths || new Set();
+      const next = new Set(paths.filter((p) => result[p] === false));
+      const newly = [...next].filter((p) => !before.has(p));
+      const recovered = [...before].filter((p) => !next.has(p));
+      state.missingPaths = next;
       renderMedia();
-      renderPresets(); // 清单143 缺失预案格变红
-      if (state.missingPaths.size) {
-        setStatus('注意：有 ' + state.missingPaths.size +
-          ' 个素材文件找不到（可能被移动或删除），文件菜单里可批量重新链接。');
+      renderPresets(); // 清单143/165 缺失预案格变红，U盘拔掉也提示
+      if (newly.length) {
+        const names = newly.map((p) => L.fileNameOf ? L.fileNameOf(p) : p);
+        const msg = '素材缺失：' + names.join('、') +
+          '（U盘可能已拔掉或文件被移动），相关预案已标红，文件菜单可批量重新链接。';
+        showToast(msg);
+        setStatus(msg);
+        logOp('系统', '素材缺失', names.join('、'), 'U盘拔掉/文件找不到');
+      } else if (recovered.length && !next.size) {
+        setStatus('素材已找回，缺失提示已清除。');
+        renderPresets();
       }
     }).catch(() => { /* 检查失败不打扰操作 */ });
   }
+
+  // 清单165 U盘拔掉后预案要提示素材缺失：定时复查文件还在不在
+  setInterval(checkMissingFiles, 3000);
+  window.addEventListener('focus', checkMissingFiles);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkMissingFiles();
+  });
 
   /**
    * 批量重新链接：选文件夹后按文件名匹配丢失素材，更新素材库路径，
