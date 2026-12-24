@@ -3581,6 +3581,26 @@
     });
   }
   function renderOutputSummary() { /* 清单69：底部显示器信息行不显示 */ }
+  let layerClipboard = null; // 清单159 Ctrl+C/V，跨预案
+  function copySelectedLayer() {
+    const layer = selectedLayer();
+    if (!layer) return;
+    layerClipboard = L.clone(layer);
+    setStatus('已复制图层「' + layer.name + '」，Ctrl+V 粘贴。');
+  }
+  function pasteLayer() {
+    if (!layerClipboard || blackoutEditBlocked()) return;
+    const copy = L.clone(layerClipboard);
+    copy.id = L.uid('layer');
+    delete copy.cloneOf; // 粘贴是独立副本，不是克隆
+    copy.x = (copy.x || 0) + 40; copy.y = (copy.y || 0) + 40;
+    ensureLayerDefaults(copy);
+    if (!allowMultiAudio() && L.isAudioLayer && L.isAudioLayer(copy)) copy.muted = true;
+    previewScene().layers.push(copy);
+    state.selectedLayerId = copy.id;
+    renderLayers(); renderLayerProps(); renderMonitors(); touch();
+    setStatus('已粘贴图层「' + copy.name + '」。');
+  }
   function duplicateSelectedLayer() {
     if (blackoutEditBlocked()) return null;
     const layer = selectedLayer();
@@ -6019,6 +6039,8 @@
       if (key === 'o') { e.preventDefault(); openProjectFile(); return; }
       if (key === 's') { e.preventDefault(); saveProjectFile(); return; }
       if (key === 'd') { e.preventDefault(); if (!blackoutEditBlocked()) duplicateSelectedLayer(); return; }
+      if (key === 'c') { e.preventDefault(); copySelectedLayer(); return; }
+      if (key === 'v') { e.preventDefault(); pasteLayer(); return; }
       if (key === '=' || key === '+') { e.preventDefault(); setCanvasZoom(state.canvasZoom * 1.2); return; }
       if (key === '-') { e.preventDefault(); setCanvasZoom(state.canvasZoom / 1.2); return; }
       if (key === '0') { e.preventDefault(); setCanvasZoom(1); return; }
