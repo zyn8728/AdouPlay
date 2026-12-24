@@ -767,6 +767,34 @@
     };
   }
   function projectJson() { return JSON.stringify(projectData(), null, 2); }
+  /* v0.20.3 关软件提示保存：以工程内容指纹判未保存（播放状态/
+     计时运行时不算修改；保存/打开/新建后更新基准）。 */
+  let savedFingerprint = null;
+  function projectFingerprint() {
+    const d = projectData();
+    const stripScene = (sc) => {
+      if (!sc) return sc;
+      const c = Object.assign({}, sc);
+      delete c.thumbnail; delete c.pendingDefaultName;
+      c.layers = stripTimerRuntime(sc.layers).map((l) => {
+        const x = Object.assign({}, l); delete x.playing; return x;
+      });
+      return c;
+    };
+    return JSON.stringify({
+      projectName: d.projectName, canvas: d.canvas, media: d.media,
+      scenes: (d.scenes || []).map(stripScene),
+      presetGroups: d.presetGroups,
+      previewScene: stripScene(d.previewScene),
+      previewSceneId: d.previewSceneId,
+      screens: d.screens, displayPorts: d.displayPorts,
+    });
+  }
+  function markProjectSaved() { savedFingerprint = projectFingerprint(); }
+  function projectDirty() {
+    if (savedFingerprint == null) return false;
+    return projectFingerprint() !== savedFingerprint;
+  }
 
   /* ---------------- 自动保存 + 撤销/重做 ---------------- */
   let saveTimer = null;
@@ -902,6 +930,7 @@
     renderAll();
     syncOutputsToMain();
     autosave();
+    if (!options.keepCue) markProjectSaved();
     checkMissingFiles();
     backfillThumbnails(); // 旧预案没缩略图的打开后补抓
   }
@@ -2496,7 +2525,7 @@
       renderScreenManager(); // 清单96：热插只刷新可选输出，手动添加
       return;
     }
-    if (initial) autoSetupDisplay('startup');
+    if (initial) { autoSetupDisplay('startup'); markProjectSaved(); }
     renderMonitors();
     syncOutputsToMain();
     renderOutputSummary();
@@ -4540,8 +4569,7 @@
         String(presetIndex + 1).padStart(2, '0') + '</span>' +
         '<span class="preset-name">' + escapeHtml(scene.name) + '</span>' +
         kvBadges +
-        '<span class="tag tag-dirty hidden">● 未保存</span>' +
-        '<span class="preset-countdown" data-scene-id="' + scene.id + '"></span></div>' +
+        '<span class="tag tag-dirty hidden">● 未保存</span></div>' +
       '<div class="preset-meta">' + scene.layers.length + ' 个图层 · ' + videoCount + ' 路视频</div>' +
       ''
 
@@ -5688,7 +5716,7 @@
         if (result && result.error) {
           setStatus('工程保存失败：' + result.error);
           showToast('工程保存失败');
-          return;
+          return false;
         }
         const filePath = typeof result === 'string' ? result
           : (result && result.path);
@@ -5700,11 +5728,14 @@
             ? '（预案 ' + result.scenes + ' 个、素材 ' +
               (result.media || 0) + ' 个，已校验写入）' : '';
           setStatus('工程已保存：' + filePath + counts);
+          markProjectSaved();
+          return true;
         }
+        return false; // 用户在保存框点了取消
       } catch (err) {
         setStatus('工程保存失败：' + (err && err.message ? err.message : err));
+        return false;
       }
-      return;
     }
     // 浏览器预览：下载 JSON
     const blob = new Blob([projectJson()], { type: 'application/json' });
@@ -5714,6 +5745,8 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     setStatus('工程 JSON 已下载（浏览器预览模式）。');
+    markProjectSaved();
+    return true;
   }
   function loadProjectText(text, dir, pathLabel) {
     let data;
@@ -7196,24 +7229,6 @@
         if (document.activeElement !== volInput) volInput.value = vol;
         row.querySelector('.vp-vol-num').textContent = String(vol);
       });
-    // 清单142 预案格倒数小字
-    document.querySelectorAll('.preset-countdown').forEach((el) => {
-      const scene = state.scenes.find((sc) => sc.id === el.dataset.sceneId);
-      if (!scene) { el.textContent = ''; return; }
-      if (scene.id === state.programSceneId && prog.duration) {
-        el.textContent = L.presetCountdownText(prog.remaining, prog.duration, true);
-        el.style.color = PROG_COLORS[L.progressColor(prog.remaining)];
-        return;
-      }
-      const main = (scene.layers || []).find((l) => l.type === 'video' || l.type === 'playlist');
-      let dur = main ? Number(main.duration) || 0 : 0;
-      if (!dur && main) {
-        const media = state.media.find((m) => m.id === main.mediaId);
-        dur = media ? Number(media.duration) || 0 : 0;
-      }
-      el.textContent = L.presetCountdownText(0, dur, false);
-      el.style.color = '';
-    });
     updateWaveformProgress();
   }
   /* 清单123 统一主时钟：每 500ms 把画布/回显视频对到主时钟。
@@ -7546,6 +7561,103 @@
         if (api && api.windowControl) api.windowControl(action);
       });
     });
+  /* v0.20.3 关软件提示保存：主进程拦关闭发 close-requested，
+     没改动直接关；有未保存弹 保存/不保存/取消。 */
+  function requestCloseApp() {
+    if (!projectDirty()) {
+      if (api && api.confirmClose) api.confirmClose();
+      return;
+    }
+    $('close-modal').classList.remove('hidden');
+  }
+  if (api && api.onCloseRequested) api.onCloseRequested(requestCloseApp);
+  if ($('btn-close-cancel')) $('btn-close-cancel').addEventListener('click', () => {
+    $('close-modal').classList.add('hidden');
+  });
+  if ($('btn-close-discard')) $('btn-close-discard').addEventListener('click', () => {
+    $('close-modal').classList.add('hidden');
+    if (api && api.confirmClose) api.confirmClose();
+  });
+  if ($('btn-close-save')) $('btn-close-save').addEventListener('click', async () => {
+    const ok = await saveProjectFile();
+    if (ok) {
+      $('close-modal').classList.add('hidden');
+      if (api && api.confirmClose) api.confirmClose();
+    }
+    // 保存框取消/失败：留在软件里，弹窗保留可再选
+  });
+  /* v0.20.3 输出音柱：浏览器核心/音乐用 WebAudio 分析节目
+     媒体元素（captureStream 不改出声路线）；MPV 电平由主进程
+     astats 推送。取两者最大值，峰值白线慢落。 */
+  let meterLevel = 0; let meterPeak = 0; let mpvMeterLevel = 0;
+  let mpvMeterAt = 0;
+  if (api && api.onAudioLevel) api.onAudioLevel((level) => {
+    mpvMeterLevel = Math.max(0, Math.min(1, Number(level) || 0));
+    mpvMeterAt = Date.now();
+  });
+  const meterTaps = new WeakMap();
+  let meterCtx = null;
+  function tapMeterElement(el) {
+    if (!el || meterTaps.has(el)) return meterTaps.get(el);
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx || !el.captureStream) return null;
+      if (!meterCtx) meterCtx = new Ctx();
+      const stream = el.captureStream();
+      if (!stream.getAudioTracks().length) return null;
+      const src = meterCtx.createMediaStreamSource(stream);
+      const analyser = meterCtx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser); // 只分析，不接扬声器，不重复出声
+      const tap = { analyser, data: new Uint8Array(analyser.fftSize) };
+      meterTaps.set(el, tap);
+      return tap;
+    } catch (_e) { return null; }
+  }
+  function browserMeterLevel() {
+    if (state.blackout || state.programPaused) return 0;
+    let level = 0;
+    const layers = (state.programSnapshot && state.programSnapshot.layers) || [];
+    layers.forEach((layer) => {
+      if (!layer.visible || !layer.playing || layer.muted) return;
+      if (layer.type !== 'video' && layer.type !== 'audio' &&
+          layer.type !== 'playlist') return;
+      const host = programMediaRenderer().elementFor
+        ? programMediaRenderer().elementFor(layer.id) : null;
+      const el = host && (host.tagName === 'VIDEO' || host.tagName === 'AUDIO'
+        ? host : host.querySelector && host.querySelector('video,audio'));
+      if (!el || el.paused || el.ended) return;
+      const tap = tapMeterElement(el);
+      if (!tap) return;
+      tap.analyser.getByteTimeDomainData(tap.data);
+      let sum = 0;
+      for (let i = 0; i < tap.data.length; i += 1) {
+        const v = (tap.data[i] - 128) / 128; sum += v * v;
+      }
+      const rms = Math.sqrt(sum / tap.data.length);
+      const vol = (layer.volume == null ? 1 : layer.volume) *
+        ((state.settings.outputVolume == null ? 80
+          : state.settings.outputVolume) / 100);
+      // captureStream 可能已含元素音量，再乘会偏小；取不乘与乘后较大者封顶
+      level = Math.max(level, Math.min(1, rms * 2.2 * Math.max(vol, 0.35)));
+    });
+    return level;
+  }
+  setInterval(() => {
+    const fill = $('audio-meter-fill'); const peak = $('audio-meter-peak');
+    if (!fill) return;
+    const mpv = Date.now() - mpvMeterAt < 600 ? mpvMeterLevel : 0;
+    const target = Math.max(browserMeterLevel(), mpv);
+    meterLevel = target > meterLevel ? target
+      : Math.max(target, meterLevel - 0.06);
+    meterPeak = Math.max(meterLevel, meterPeak - 0.008);
+    fill.style.height = Math.round(meterLevel * 100) + '%';
+    fill.dataset.level = meterLevel.toFixed(3);
+    if (peak) {
+      peak.style.bottom = Math.round(meterPeak * 100) + '%';
+      peak.style.opacity = meterPeak > 0.02 ? '0.9' : '0';
+    }
+  }, 80);
   if ($('btn-layout-menu')) $('btn-layout-menu').addEventListener('click', (e) => {
     e.stopPropagation();
     const dropdown = $('menu-dropdown');
@@ -7770,6 +7882,7 @@
   syncTopControls();
   renderAll();
   resetHistory();
+  markProjectSaved();
   checkMissingFiles();
   checkBackupRecovery(false);
 

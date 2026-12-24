@@ -64,6 +64,8 @@ function mpvArgs(opts) {
     '--video-sync=display-resample',
     '--screenshot-format=jpg',
     '--screenshot-jpeg-quality=70',
+    // v0.20.3 输出音柱：astats 只分析不改声音，电平走 IPC
+    '--af=@adou-meter:astats=metadata=1:reset=1',
   ];
 }
 
@@ -438,6 +440,22 @@ class MpvInstance {
 
   setProp(name, value) { this.command(['set_property', name, value]); }
 
+  /** v0.20.3 读 astats 电平转 0..1（静音/暂停/无数据为 0） */
+  async audioLevel() {
+    if (this.dead || !this.placement || this.placement.muted ||
+        !this.placement.playing) return 0;
+    const meta = await this.getProp('af-metadata/adou-meter');
+    if (!meta || typeof meta !== 'object') return 0;
+    const db = Number(meta['lavfi.astats.Overall.RMS_level'] != null
+      ? meta['lavfi.astats.Overall.RMS_level']
+      : meta['lavfi.astats.Overall.Peak_level']);
+    if (!Number.isFinite(db)) return 0;
+    const vol = Math.max(0, Math.min(1,
+      (Number(this.placement.volume) || 0) / 100));
+    const level = Math.max(0, Math.min(1, (db + 60) / 60));
+    return level * Math.max(vol, 0.001);
+  }
+
   /** 按落位同步：换源才 loadfile，日常只发属性（不打扰播放） */
   sync(placement, state) {
     if (this.dead) return;
@@ -532,6 +550,7 @@ class MpvCore {
     this.onLayerEnded = deps.onLayerEnded || (() => {});
     this.onStatus = deps.onStatus || (() => {});
     this.onPreviewFrame = deps.onPreviewFrame || (() => {});
+    this.onAudioLevel = deps.onAudioLevel || (() => {});
     this.onHealth = deps.onHealth || (() => {});
     this.previewDir = path.join(os.tmpdir(),
       'adouplay-mpv-preview-' + process.pid);
@@ -566,6 +585,18 @@ class MpvCore {
       this.captureTick().catch(() => {});
     }, 200);
     if (this.captureTimer.unref) this.captureTimer.unref();
+    // v0.20.3 音柱电平：每 150ms 读有声实例 astats 取最大
+    this.meterTimer = setInterval(() => {
+      this.meterTick().catch(() => {});
+    }, 150);
+    if (this.meterTimer.unref) this.meterTimer.unref();
+  }
+
+  async meterTick() {
+    if (!this.instances.size) return;
+    const levels = await Promise.all(
+      [...this.instances.values()].map((i) => i.audioLevel()));
+    this.onAudioLevel(Math.max(0, ...levels));
   }
 
   async captureTick() {

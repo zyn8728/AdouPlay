@@ -110,6 +110,7 @@ function registerFileAssociations() {
 }
 
 let controlWindow = null;
+let allowControlClose = false; // v0.20.3 保存确认后放行关闭
 /** displayId(string) -> BrowserWindow */
 const outputWindows = new Map();
 
@@ -241,6 +242,11 @@ function ensureMpvCore() {
       onPreviewFrame: (frame) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
           controlWindow.webContents.send('mpv-preview-frame', frame);
+        }
+      },
+      onAudioLevel: (level) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('audio-level', level);
         }
       },
       // 清单128 mpv 健康变化立刻重发输出状态：确认出画面才停
@@ -518,6 +524,14 @@ function createControlWindow() {
     },
   });
   controlWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  // v0.20.3 关软件先问控制端是否保存，未确认不关
+  controlWindow.on('close', (event) => {
+    if (allowControlClose) return;
+    event.preventDefault();
+    if (!controlWindow.isDestroyed()) {
+      controlWindow.webContents.send('close-requested');
+    }
+  });
   controlWindow.webContents.once('did-finish-load', () => {
     broadcastDisplays();
     if (pendingProjectPath) {
@@ -595,6 +609,10 @@ app.on('before-quit', () => {
 
 ipcMain.handle('get-displays', () => serializeDisplays());
 /* 清单138 顶栏窗口按钮 */
+ipcMain.on('confirm-close', () => {
+  allowControlClose = true;
+  if (controlWindow && !controlWindow.isDestroyed()) controlWindow.close();
+});
 ipcMain.on('window-control', (_event, action) => {
   if (!controlWindow || controlWindow.isDestroyed()) return;
   if (action === 'minimize') controlWindow.minimize();

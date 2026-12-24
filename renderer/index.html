@@ -95,7 +95,7 @@
   <div id="zone-bottom" class="dock-zone dock-zone-bottom"></div>
 
   <footer id="statusbar">
-    <span class="status-ver">版本：0.20.2</span><span id="status-line">正在启动…</span>
+    <span class="status-ver">版本：0.20.3</span><span id="status-line">正在启动…</span>
     <span class="menu-spacer"></span>
     <span id="perf-readout" class="perf"></span>
     
@@ -121,7 +121,8 @@
       <span id="monitor-time" class="hidden"></span><span id="program-scene-name" class="hidden"></span>
       <span id="stat-files" class="hidden"></span><span id="stat-presets" class="hidden"></span>
     </div>
-    <div class="module-body">
+    <div class="module-body output-body">
+      <div class="output-main">
       <div class="monitor monitor-program" id="program-monitor" title="大屏上正在播出的画面（双击放大/还原）">
         <div class="monitor-stage" id="program-stage"></div>
         <div class="monitor-stage program-stage-old hidden" id="program-stage-old"></div>
@@ -132,6 +133,11 @@
         </div>
       </div>
       <div class="monitor-progress" id="monitor-progress-list"></div>
+      </div>
+      <div class="audio-meter" id="audio-meter" title="实时输出音量" aria-label="实时输出音量">
+        <div class="audio-meter-fill" id="audio-meter-fill"></div>
+        <div class="audio-meter-peak" id="audio-meter-peak"></div>
+      </div>
     </div>
   </section>
 
@@ -351,6 +357,19 @@
       <span class="menu-spacer"></span>
       <button id="btn-log-export-txt" class="btn btn-small">导出 .txt</button>
       <button id="btn-log-export-csv" class="btn btn-small btn-accent">导出 .csv</button>
+    </div>
+  </div>
+</div>
+
+<div id="close-modal" class="modal hidden" role="dialog" aria-label="关闭软件">
+  <div class="modal-box recovery-box">
+    <div class="modal-head"><span>关闭 AdouPlay</span></div>
+    <div class="settings-body"><p class="recovery-text">工程有未保存的修改，要保存吗？</p></div>
+    <div class="modal-foot">
+      <button id="btn-close-cancel" class="btn btn-small">取消</button>
+      <span class="menu-spacer"></span>
+      <button id="btn-close-discard" class="btn btn-small">不保存</button>
+      <button id="btn-close-save" class="btn btn-small btn-accent">保存</button>
     </div>
   </div>
 </div>

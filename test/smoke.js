@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.2');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.3');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2827,8 +2827,8 @@ async function main() {
     JSON.stringify(ui18.toggles[0]) === JSON.stringify(ui18.toggles[1]) &&
     ui18.soundStates.includes('有声') && ui18.soundStates.includes('静音') &&
     ui18.speakers === 2 && ui18.volumes === 2, JSON.stringify(ui18));
-  check('预案格倒数+缺失变红+播完图标（清单142/143/147）',
-    ui18.countdowns.some((t) => t.includes('倒数')) &&
+  check('预案格无倒数+缺失变红+播完图标（v0.20.3/143/147）',
+    ui18.countdowns.length === 0 &&
     ui18.missing && ui18.missing.red && ui18.missing.badge && ui18.missing.mark &&
     ['loop↻', 'goto⤴', 'freeze❚❚', 'next⏭'].every((x) => ui18.endIcons.includes(x)),
     JSON.stringify(ui18));
@@ -2839,6 +2839,21 @@ async function main() {
   check('网页图层上画布不抢拖动（清单146）',
     ui18.webSrc === 'https://example.com' && ui18.webPointer === 'none',
     JSON.stringify(ui18));
+  const v203 = await js(`(() => {
+    const meter = document.getElementById('audio-meter');
+    const mon = document.getElementById('program-monitor');
+    const mr = meter && meter.getBoundingClientRect();
+    const pr = mon && mon.getBoundingClientRect();
+    return { meter: !!meter, fill: !!document.getElementById('audio-meter-fill'),
+      meterRight: !!(mr && pr && mr.left >= pr.right - 2),
+      closeModal: !!document.getElementById('close-modal'),
+      closeBtns: ['btn-close-save','btn-close-discard','btn-close-cancel']
+        .every((id) => !!document.getElementById(id)) };
+  })()`);
+  check('输出最右边音柱+关软件保存弹窗（v0.20.3）',
+    v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
+    v203.closeBtns, JSON.stringify(v203));
+  await shot('01-v0.20.3输出音柱无预案倒数.png');
   const loc18 = await js(`(async () => ({
     ok: await window.playout.showItemInFolder('/tmp/adou-smoke/clip.mp4'),
     gone: await window.playout.showItemInFolder('/tmp/adou-smoke/gone.mp4'),
@@ -2984,7 +2999,7 @@ async function main() {
     native154.status.native.diagnosticLog.includes('native-diagnostic.log') &&
     native154.pending === 'pending' && native154.healthy === 'healthy' &&
     native154.fallback === 'fallback' &&
-    native154.version.includes('0.19.0'),
+    native154.version.includes('0.20.3'),
     JSON.stringify(native154));
   await shot('02-v0.19原生芯不黑屏.png');
   await shot('01-主界面全景.png');

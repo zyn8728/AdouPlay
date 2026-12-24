@@ -1504,17 +1504,11 @@
       });
     });
   }
-  /** 清单142 预案格倒数小字：播出中显示剩余，其余显示主视频总时长。 */
-  function presetCountdownText(remainingSec, durationSec, isProgram) {
-    const fmt = (sec) => {
-      const n = Math.max(0, Math.round(Number(sec) || 0));
-      const h = Math.floor(n / 3600), m = Math.floor((n % 3600) / 60), ss = n % 60;
-      const pad = (x) => String(x).padStart(2, '0');
-      return h ? h + ':' + pad(m) + ':' + pad(ss) : pad(m) + ':' + pad(ss);
-    };
-    if (isProgram && Number(durationSec) > 0) return '倒数 -' + fmt(remainingSec);
-    if (Number(durationSec) > 0) return '时长 ' + fmt(durationSec);
-    return '';
+  /** v0.20.3 音柱：dBFS 转 0..1（-60dB 以下为 0，0dB 为满格）。 */
+  function audioLevelFromDb(db) {
+    const n = Number(db);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(1, (n + 60) / 60));
   }
   /**
    * 工程打包：把所有本地素材收集为待拷贝清单，并把引用改写为相对路径。
@@ -2717,7 +2711,7 @@
     normalizeProject, AUDIO_LAYER_TYPES, isAudioLayer, audioLayersOf,
     normalizeSceneAudio, toggleSceneSound, designateNewAudioLayer,
     mediaTypeForPath, pathToFileUrl, fileUrlToPath, fileNameOf, joinPath,
-    packageProjectData, applyBaseDir, normalizeWebUrl, sceneMissingMedia, presetCountdownText, presetEndActionIcon,
+    packageProjectData, applyBaseDir, normalizeWebUrl, sceneMissingMedia, audioLevelFromDb, presetEndActionIcon,
     nextPresetIndex, currentPresetIndex, shortcutBadgeText, assignShortcut, deletePresetGroup,
     isValidThumbnail, thumbnailSize, dragLayerRect, topLayerAtPoint,
     snapValue, snapLayerRect, rectForDrop, rectForNewMedia, cropPercents, cropBox, projectDisplayName, reorderItem,

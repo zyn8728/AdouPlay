@@ -6,6 +6,11 @@ contextBridge.exposeInMainWorld('playout', {
   getDisplays: () => ipcRenderer.invoke('get-displays'),
   /** 清单138 顶栏窗口按钮：minimize/maximize/close */
   windowControl: (action) => ipcRenderer.send('window-control', action),
+  /** v0.20.3 关软件提示保存 */
+  onCloseRequested: (cb) => ipcRenderer.on('close-requested', () => cb()),
+  confirmClose: () => ipcRenderer.send('confirm-close'),
+  /** v0.20.3 MPV 输出电平（0..1） */
+  onAudioLevel: (cb) => ipcRenderer.on('audio-level', (_e, level) => cb(level)),
   /** 显示设备增删/分辨率变化时回调 */
   onDisplaysChanged: (cb) => ipcRenderer.on('displays-changed', (_e, displays) => cb(displays)),
   /** 告诉主进程打开哪些输出窗口（已绑定且已映射的 displayId 数组） */

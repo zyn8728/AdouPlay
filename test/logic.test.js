@@ -1496,8 +1496,10 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
 {
   assert.strictEqual(L.normalizeWebUrl('example.com/live'), 'https://example.com/live', '146 网址补https');
   assert.strictEqual(L.normalizeWebUrl('javascript:alert(1)'), '', '146 非http网址拒绝');
-  assert.strictEqual(L.presetCountdownText(65, 120, true), '倒数 -01:05', '142 播出倒数');
-  assert.strictEqual(L.presetCountdownText(0, 3661, false), '时长 1:01:01', '142 格子时长');
+  assert.strictEqual(L.audioLevelFromDb(-60), 0, '音柱-60dB为0');
+  assert.strictEqual(L.audioLevelFromDb(0), 1, '音柱0dB满格');
+  assert.ok(Math.abs(L.audioLevelFromDb(-30) - 0.5) < 1e-9, '音柱-30dB半格');
+  assert.strictEqual(L.audioLevelFromDb('-inf'), 0, '音柱无声为0');
   const missingScene = { layers: [{ type:'video', mediaId:'m1', src:'file:///D:/gone.mp4' }] };
   assert.strictEqual(L.sceneMissingMedia(missingScene,
     [{ id:'m1', path:'D:\\gone.mp4' }], new Set(['D:\\gone.mp4'])), true, '143 缺失判定');
