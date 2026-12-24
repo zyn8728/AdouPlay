@@ -1,5 +1,5 @@
 'use strict';
-const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const { contextBridge, ipcRenderer, webUtils, sharedTexture } = require('electron');
 
 contextBridge.exposeInMainWorld('playout', {
   /** 当前全部显示设备（显示口） */
@@ -25,6 +25,9 @@ contextBridge.exposeInMainWorld('playout', {
     ipcRenderer.on('mpv-preview-frame', (_e, frame) => cb(frame)),
   /** 清单126 纹理芯：画布/回显图层框屏幕矩形（DWM 镜像贴位） */
   sendTextureRects: (items) => ipcRenderer.send('texture-rects', items),
+  /** 清单154 原生芯帧信息（进度/健康） */
+  onNativeFrameInfo: (cb) =>
+    ipcRenderer.on('native-frame-info', (_e, info) => cb(info)),
   /** 输出窗口请求关闭自己所在的显示口 */
   requestOutputClose: (displayId) => ipcRenderer.send('output-close-request', displayId),
   /** 某显示口输出被关闭（Esc 等）时通知控制端 */
@@ -69,3 +72,55 @@ contextBridge.exposeInMainWorld('playout', {
     try { return webUtils.getPathForFile(file); } catch (_e) { return ''; }
   },
 });
+
+/* 清单154 原生纹理芯接收端：主进程把 libmpv 共享纹理发到本
+   窗口，这里把同一帧 VideoFrame 画进所有同图层 canvas（画布/
+   回显/输出切片共用一份解码）。画完回执主进程——回执才算
+   真画面，接管前旧芯画面照常显示，绝不黑屏等原生芯。 */
+try {
+  if (sharedTexture &&
+      typeof sharedTexture.setSharedTextureReceiver === 'function') {
+    sharedTexture.setSharedTextureReceiver(async (payload, meta) => {
+      const imported = payload && payload.importedSharedTexture;
+      if (!imported) return;
+      let frame = null;
+      try {
+        frame = imported.getVideoFrame();
+        const layerId = meta && meta.layerId;
+        if (frame && layerId) {
+          const selector = 'canvas.native-texture-canvas[data-native-layer-id="' +
+            String(layerId).replace(/"/g, '') + '"]';
+          let drawn = 0;
+          document.querySelectorAll(selector).forEach((cv) => {
+            const host = cv.parentElement;
+            const dpr = Math.min(2, window.devicePixelRatio || 1);
+            const cw = Math.max(2, Math.min(3840,
+              Math.round((host ? host.clientWidth : cv.clientWidth) * dpr) ||
+              frame.displayWidth || 2));
+            const ch = Math.max(2, Math.min(2160,
+              Math.round((host ? host.clientHeight : cv.clientHeight) * dpr) ||
+              frame.displayHeight || 2));
+            if (cv.width !== cw || cv.height !== ch) {
+              cv.width = cw; cv.height = ch;
+            }
+            const ctx = cv.getContext('2d');
+            if (!ctx) return;
+            ctx.drawImage(frame, 0, 0, cw, ch);
+            cv.dataset.frameSeq = String(meta.frameSeq || '');
+            cv.dataset.frameAt = String(Date.now());
+            drawn += 1;
+          });
+          if (drawn > 0) {
+            ipcRenderer.send('native-frame-drawn', {
+              layerId, frameSeq: meta.frameSeq || 0, drawn,
+            });
+          }
+        }
+      } catch (_e) { /* 画失败不回执，主进程超时回退旧芯不黑 */ }
+      finally {
+        try { if (frame) frame.close(); } catch (_e) { /* 忽略 */ }
+        try { imported.release(); } catch (_e) { /* 忽略 */ }
+      }
+    });
+  }
+} catch (_e) { /* sharedTexture 不可用：原生芯不接管，旧芯播 */ }
