@@ -1509,6 +1509,36 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
   assert.strictEqual(webLayer.feather, 0, '139 羽化默认0');
 }
 
+// 清单154 原生纹理芯：资格/落位/真帧判定（不黑屏铁律）
+{
+  const scene = { soundLayerId: 'v1', layers: [
+    { id:'v1', type:'video', visible:true, src:'file:///D:/a.mp4', x:0,y:0,width:1920,height:1080, rotation:30, opacity:0.5, crop:{left:10}, fit:'fill', volume:1, playing:true },
+    { id:'v2', type:'video', visible:true, src:'file:///D:/b.mp4', x:0,y:0,width:1280,height:720, fit:'cover', volume:0.5, playing:true },
+    { id:'p1', type:'playlist', visible:true, src:'file:///D:/c.mp4' },
+    { id:'i1', type:'image', visible:true, src:'file:///D:/d.png' },
+  ]};
+  assert.deepStrictEqual(L.nativeEligibleLayerIds(scene), ['v1','v2'],
+    '154 原生芯旋转裁剪半透明也接管，播放列表/图片不接');
+  assert.deepStrictEqual(L.mpvEligibleLayerIds(scene), ['v2'],
+    '154 mpv子窗口资格不变');
+  const placements = L.nativePlacements(
+    { scene, outputVolume: 80, transportPaused: false },
+    new Map([['v1', { width: 3840, height: 2160 }]]));
+  assert.strictEqual(placements.get('v1').renderWidth, 3840, '154 渲染尺寸取输出最大');
+  assert.strictEqual(placements.get('v1').muted, false, '154 主声音出声');
+  assert.strictEqual(placements.get('v2').muted, true, '154 非主声音静音只出一路');
+  assert.strictEqual(L.nativeHealthDecision(
+    { framesSent: 30, framesDrawn: 0, elapsedMs: 1000 }).state, 'pending',
+    '154 发帧未画出不接管旧芯继续播');
+  assert.strictEqual(L.nativeHealthDecision(
+    { framesSent: 30, framesDrawn: 1, elapsedMs: 1000 }).state, 'healthy',
+    '154 真帧画出回执才接管');
+  const fb154 = L.nativeHealthDecision(
+    { framesSent: 0, framesDrawn: 0, elapsedMs: 4000 });
+  assert.strictEqual(fb154.state, 'fallback', '154 四秒未确认回退不黑');
+  assert.ok(/回退/.test(fb154.reason), '154 回退原因明说');
+}
+
 // 清单125 mpv 抓帧：双文件乒乓、失败不发旧帧（假 IPC，不起进程）
 (async () => {
   const fs125 = require('fs');
