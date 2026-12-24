@@ -8,3 +8,5 @@ vendor/mpv/mpv.exe
 *.log
 .DS_Store
 Thumbs.db
+vendor/libmpv/libmpv-2.dll
+native/libmpv-addon/build/
