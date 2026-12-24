@@ -202,11 +202,13 @@ class NativeInstance {
   }
 
   /** renderer 真正画出这一帧的回执：这才算出画面 */
-  noteDrawn(frameSeq) {
+  noteDrawn(frameSeq, fromOutput) {
     if (this.dead) return;
     this.framesDrawn += 1;
-    this.lastDrawnAt = Date.now();
-    if (!this.healthy) this.setHealthy(true);
+    if (fromOutput) { this.outputFramesDrawn = (this.outputFramesDrawn || 0) + 1; this.lastOutputDrawnAt = Date.now(); }
+    // 清单162 OBS抓显示器黑：画布画出不算接管，必须输出窗口
+    // 真画出才 healthy；无输出窗口时主进程传 fromOutput=true 兜底
+    if (fromOutput) { this.lastDrawnAt = Date.now(); if (!this.healthy) this.setHealthy(true); }
   }
 
   fail(reason) {
@@ -488,9 +490,9 @@ class NativeCore {
     } catch (_e) { /* 忽略 */ }
   }
 
-  noteDrawn(layerId, frameSeq) {
+  noteDrawn(layerId, frameSeq, fromOutput) {
     const inst = this.instances.get(layerId);
-    if (inst) inst.noteDrawn(frameSeq);
+    if (inst) inst.noteDrawn(frameSeq, fromOutput);
   }
 
   /**

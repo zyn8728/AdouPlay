@@ -297,7 +297,7 @@ function effectiveProgramState(state) {
     mpvLayerIds: ids,
     nativeLayerIds: nativeHealthy,
     nativePendingLayerIds: nativePending,
-    playbackCore: state.playbackCore === 'mpv' ? 'mpv' : 'native',
+    playbackCore: ['mpv','browser','native'].includes(state.playbackCore) ? state.playbackCore : 'mpv',
   });
 }
 function sendProgramToOutputs() {
@@ -650,9 +650,13 @@ ipcMain.on('program-state', (_event, state) => {
 ipcMain.handle('mpv-status', () => mpvStatusPayload());
 
 /** 清单154 renderer 真正画出原生帧的回执：这才算真画面接管 */
-ipcMain.on('native-frame-drawn', (_event, payload) => {
+ipcMain.on('native-frame-drawn', (event, payload) => {
   const core = ensureNativeCore();
-  if (core && payload) core.noteDrawn(payload.layerId, payload.frameSeq);
+  if (!core || !payload) return;
+  const fromOutput = outputWindows.size === 0 ||
+    [...outputWindows.values()].some((w) => !w.isDestroyed() &&
+      w.webContents === event.sender);
+  core.noteDrawn(payload.layerId, payload.frameSeq, fromOutput);
 });
 
 /** 清单126 纹理芯覆盖矩形（画布/回显图层框，DIP 屏幕坐标） */

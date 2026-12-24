@@ -2055,7 +2055,7 @@
       takeFadeMs: 500, fadeOutMs: 500,
       settings: { realtime: true, autoWriteback: false, blackoutMute: true,
         blackoutNoEdit: true, blackoutAutoExit: true, transitionType: 'fade',
-        allowMultiAudio: false, midiMappings: {}, playbackCore: 'native',
+        allowMultiAudio: false, midiMappings: {}, playbackCore: 'mpv',
         outputBrightness: 0, outputContrast: 0, outputVolume: 80 },
     };
   }
@@ -2607,10 +2607,34 @@
   /** 清单127-129 播放芯归一：默认 mpv；纹理芯真机更卡已隐藏，
       旧 texture 值自动降级 mpv（抓帧预览）；只有明确选原芯才原芯。 */
   function normalizePlaybackCore(v) {
-    return v === 'mpv' ? 'mpv' : 'native'; // 清单161 默认原生芯，其次MPV
+    // 清单162 只显示浏览器核心+MPV，默认MPV；原生芯隐藏，
+    // 旧存档 native/texture 一律迁到 MPV（不黑、不丢选择语义）
+    if (v === 'browser' || v === 'original' || v === '原芯') return 'browser';
+    return 'mpv';
   }
-  function coreUsesMpv(v) {
-    return v === 'mpv' || v === 'native';
+  function coreUsesMpv(v) { return normalizePlaybackCore(v) === 'mpv'; }
+  function formatTrimTime(sec) {
+    var cs = Math.max(0, Math.round((Number(sec) || 0) * 100));
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(Math.floor(cs / 6000)) + ':' + pad(Math.floor(cs / 100) % 60) + '.' + pad(cs % 100);
+  }
+  function parseTrimTime(text) {
+    var s = String(text == null ? '' : text).trim();
+    var m = /^(?:(\d+):)?([0-5]?\d)(?:\.(\d{1,2}))?$/.exec(s);
+    if (!m) { var n = Number(s); return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null; }
+    return Math.round(((Number(m[1]) || 0) * 60 + Number(m[2]) +
+      (Number((m[3] || '0').padEnd(2, '0')) / 100)) * 100) / 100;
+  }
+  /** 清单163 视频裁切归一：黄框内播，框外去头尾；至少留0.1秒 */
+  function normalizeTrim(layer, duration) {
+    var dur = Math.max(0, Number(duration) || Number(layer && layer.duration) || 0);
+    var start = Math.max(0, Number(layer && layer.trimIn) || 0);
+    var end = Number(layer && layer.trimOut) || 0;
+    if (dur > 0) { start = Math.min(start, Math.max(0, dur - 0.1)); if (end > dur) end = dur; }
+    if (end > 0 && end <= start + 0.05) end = dur > 0 ? Math.min(dur, start + 0.1) : start + 0.1;
+    return { trimIn: Math.round(start * 100) / 100,
+      trimOut: end > 0 && !(dur > 0 && end >= dur - 0.01) ? Math.round(end * 100) / 100 : 0,
+      duration: dur };
   }
   /** 清单130 mpv 真出画面判定：file-loaded 不算出画面（vo 黑/
       子窗口被盖时它照样发）。必须同时有 vo、视频参数、播放
@@ -2687,7 +2711,7 @@
     formatClock, formatDuration, countdownRemaining, countupElapsed,
     startCountdown, pauseCountdown, resetCountdown,
     startCountup, pauseCountup, resetCountup, parseHms, formatHms, hexToRgba,
-    trimRange, videoEndAction, playEndDecision,
+    trimRange, normalizeTrim, formatTrimTime, parseTrimTime, videoEndAction, playEndDecision,
     createCue, advanceCue,
     createHistory, midiMatches,
     normalizeProject, AUDIO_LAYER_TYPES, isAudioLayer, audioLayersOf,

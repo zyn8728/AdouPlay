@@ -231,7 +231,7 @@
       { realtime: true, autoWriteback: false, blackoutMute: true,
         blackoutNoEdit: true, blackoutAutoExit: true, transitionType: 'fade',
         midiMappings: {},
-        allowMultiAudio: false, playbackCore: 'native',
+        allowMultiAudio: false, playbackCore: 'mpv',
         outputBrightness: 0, outputContrast: 0, outputVolume: 80,
         dismissedOutputs: [], dismissedScreenOutputs: [] },
       p.settings || {});
@@ -1573,11 +1573,11 @@
   /* 清单154 原生芯：healthy 才停旧芯解码贴纹理；pending 只藏着
      画确认，旧芯画面照常显示。预编画布是编辑画面不贴节目纹理。 */
   function nativeHealthyIds() {
-    return L.coreUsesMpv(state.settings.playbackCore) && !state.blackout
+    return state.settings.playbackCore === 'native' && !state.blackout
       ? state.nativeHealthyIds : new Set();
   }
   function nativePendingIds() {
-    return L.coreUsesMpv(state.settings.playbackCore) && !state.blackout
+    return state.settings.playbackCore === 'native' && !state.blackout
       ? state.nativePendingIds : new Set();
   }
   function sharedFrameImg(host, layer, frame) {
@@ -3813,10 +3813,6 @@
     setAllPlaying(true, false, 'canvas');
     setStatus('全部视频/音乐已播放。');
   });
-  $('btn-pause-all').addEventListener('click', () => {
-    // 清单141 主暂停大图标：全部一起停 / 一起播
-    toggleProgressPlay();
-  });
   $('btn-stop-all').addEventListener('click', () => {
     setAllPlaying(false, true, 'canvas');
     setStatus('全部停止：已暂停并回到入点。');
@@ -5273,6 +5269,68 @@
       essential = '<div class="pt-row"><span class="pt-label">条目：</span><span>' +
         layer.items.length + ' 条</span></div>';
     }
+    const trimDur = layer.type === 'video'
+      ? (Number(layer.duration) || (layerProgress(state.previewScene, previewRenderer, layer) || {}).duration || 0) : 0;
+    const trimNorm = L.normalizeTrim ? L.normalizeTrim(layer, trimDur) : { trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0 };
+    const trimEnd = trimNorm.trimOut > 0 ? trimNorm.trimOut : trimDur;
+    const trimHtml = layer.type === 'video'
+      ? '<div class="pt-trim"><div class="pt-row"><span class="pt-label">视频裁切：</span>' +
+        '<span class="pt-trim-time" id="lp-trim-time">' + formatSec(trimNorm.trimIn) + ' - ' +
+          (trimDur ? formatSec(trimEnd) : '--:--') + '</span>' +
+        '<button class="pt-reset-crop" id="lp-trim-reset" title="裁切清零">↺</button></div>' +
+        '<div class="pt-trim-track" id="lp-trim-track" data-duration="' + trimDur + '">' +
+        '<div class="pt-trim-frame" id="lp-trim-frame" style="left:' +
+          (trimDur ? trimNorm.trimIn / trimDur * 100 : 0) + '%;right:' +
+          (trimDur ? Math.max(0, (trimDur - trimEnd) / trimDur * 100) : 0) + '%">' +
+        '<span class="pt-trim-handle left" data-trim="in">‹</span>' +
+        '<span class="pt-trim-handle right" data-trim="out">›</span></div></div>' +
+        '<div class="pt-row pt-trim-manual"><span>从</span>' +
+        '<input type="text" id="lp-trim-in" value="' + L.formatTrimTime(trimNorm.trimIn) + '" title="分:秒.百分秒">' +
+        '<span>到</span><input type="text" id="lp-trim-out" value="' +
+          (trimDur ? L.formatTrimTime(trimEnd) : '') + '" placeholder="结尾" title="分:秒.百分秒"></div>' +
+        '<div class="pt-trim-hint">黄框内播放，拖两边或手动输入去头去尾，画布实时看</div></div>'
+      : '';
+    const propScene = selectedScene() ||
+      state.scenes.find((sc) => sc.id === state.previewSceneId) || state.previewScene;
+    const propIndex = state.scenes.findIndex((sc) => sc.id === propScene.id);
+    const endEa = L.layerEndAction(layer);
+    const endTarget = endEa.type === 'goto'
+      ? state.scenes.find((sc) => sc.id === endEa.targetId) : null;
+    const endTargetIndex = endTarget ? state.scenes.indexOf(endTarget) : -1;
+    const nextScene = propIndex >= 0 && state.scenes.length
+      ? state.scenes[(propIndex + 1) % state.scenes.length] : null;
+    const endSummary = endEa.type === 'loop' ? '循环播放'
+      : endEa.type === 'freeze' ? '播完定格'
+      : endEa.type === 'next' ? ('切下一个' + (nextScene
+          ? '（' + (state.scenes.indexOf(nextScene) + 1) + ' · ' + nextScene.name + '）' : ''))
+      : ('跳到 ' + (endTarget
+          ? (endTargetIndex + 1) + ' · ' + endTarget.name : '未选预案'));
+    const shortcutEndHtml =
+      '<div class="pt-row"><span class="pt-label">快捷键：</span>' +
+        '<span class="pt-shortcut-value" id="lp-shortcut-value">' +
+          escapeHtml(propScene.shortcut ? L.shortcutBadgeText(propScene) : '未设置') + '</span>' +
+        '<button class="pt-small-btn" id="lp-shortcut-set">快捷键设置</button>' +
+        (propScene.shortcut
+          ? '<button class="pt-small-btn" id="lp-shortcut-clear">清除</button>' : '') +
+      '</div>' +
+      '<div class="pt-row"><span class="pt-label">播完动作：</span>' +
+        '<select id="lp-end-action">' +
+          '<option value="loop"' + (endEa.type === 'loop' ? ' selected' : '') + '>循环播放</option>' +
+          '<option value="freeze"' + (endEa.type === 'freeze' ? ' selected' : '') + '>播完定格</option>' +
+          '<option value="next"' + (endEa.type === 'next' ? ' selected' : '') + '>切下一个预案</option>' +
+          '<option value="goto"' + (endEa.type === 'goto' ? ' selected' : '') + '>跳到指定预案</option>' +
+        '</select></div>' +
+      (endEa.type === 'goto'
+        ? '<div class="pt-row"><span class="pt-label">跳到：</span>' +
+          '<select id="lp-end-target">' +
+          state.scenes.map((sc, i) => '<option value="' + escapeHtml(sc.id) + '"' +
+            (endEa.targetId === sc.id ? ' selected' : '') + '>' +
+            (i + 1) + ' · ' + escapeHtml(sc.name) + '</option>').join('') +
+          '</select></div>' : '') +
+      '<div class="pt-row"><span class="pt-label"></span>' +
+        '<span class="pt-end-summary" id="lp-end-summary">' +
+          escapeHtml((propIndex >= 0 ? (propIndex + 1) + ' · ' + propScene.name + '：' : '') + endSummary) +
+        '</span></div>';
     box.innerHTML =
       '<div class="param-target">' +
       '<div class="pt-row"><span class="pt-label">媒体名称：</span>' +
@@ -5280,12 +5338,7 @@
           escapeHtml(layer.name) + '</span>' +
         '<button class="pt-lock' + (layer.locked ? ' locked' : '') + '" id="lp-locked" title="' +
           (layer.locked ? '解锁图层' : '锁定图层') + '">' + (layer.locked ? '🔒' : '🔓') + '</button></div>' +
-      '<div class="pt-row"><span class="pt-label">层级调整：</span><span class="pt-arrows">' +
-        '<button class="pt-arrow" id="lp-layer-top" title="置于顶层">⤒</button>' +
-        '<button class="pt-arrow" id="lp-layer-bottom" title="置于底层">⤓</button>' +
-        '<button class="pt-arrow" id="lp-layer-up" title="上移一层">↑</button>' +
-        '<button class="pt-arrow" id="lp-layer-down" title="下移一层">↓</button>' +
-      '</span></div>' +
+      shortcutEndHtml +
       '<div class="pt-section">基础参数</div>' +
       essential +
       (timed
@@ -5306,6 +5359,7 @@
             '<input type="number" id="lp-volume-num" min="0" max="100" step="1" value="' +
               (layer.muted ? 0 : volPct) + '"></div>'
         : '') +
+      trimHtml +
       '<div class="pt-row"><span class="pt-label">位置：</span><span class="pt-xy">' +
         '<span>X</span><input type="number" id="lp-x" value="' + Math.round(layer.x) + '">' +
         '<span>Y</span><input type="number" id="lp-y" value="' + Math.round(layer.y) + '"></span></div>' +
@@ -5345,15 +5399,93 @@
     bindNum('lp-x', 'x'); bindNum('lp-y', 'y');
     bindNum('lp-w', 'width', 10); bindNum('lp-h', 'height', 10);
     bindNum('lp-rotation', 'rotation');
+    // 清单163 视频裁切：黄框线拖头尾，无小图，画布实时预览
+    (() => {
+      const track = $('lp-trim-track'); if (!track) return;
+      const frame = $('lp-trim-frame'), label = $('lp-trim-time');
+      const srcLayer = (layer.cloneOf && state.previewScene.layers.find((l) => l.id === layer.cloneOf)) || layer;
+      let dur = Number(track.dataset.duration) || Number(srcLayer.duration) || 0;
+      const paint = () => {
+        const n = L.normalizeTrim(srcLayer, dur);
+        const end = n.trimOut > 0 ? n.trimOut : dur;
+        if (frame && dur > 0) { frame.style.left = (n.trimIn / dur * 100) + '%'; frame.style.right = (Math.max(0, dur - end) / dur * 100) + '%'; }
+        if (label) label.textContent = L.formatTrimTime(n.trimIn) + ' - ' + (dur ? L.formatTrimTime(end) : '--:--');
+        const ii = $('lp-trim-in'), oo = $('lp-trim-out');
+        if (ii && document.activeElement !== ii) ii.value = L.formatTrimTime(n.trimIn);
+        if (oo && document.activeElement !== oo) oo.value = dur ? L.formatTrimTime(end) : '';
+        return n;
+      };
+      const applyTrim = (which, sec) => {
+        if (!(dur > 0)) { const pr = layerProgress(state.previewScene, previewRenderer, srcLayer); dur = pr.duration || 0; if (!(dur > 0)) return; }
+        if (which === 'in') srcLayer.trimIn = Math.max(0, Math.min(sec, (srcLayer.trimOut > 0 ? srcLayer.trimOut : dur) - 0.1));
+        else srcLayer.trimOut = Math.min(dur, Math.max(sec, (srcLayer.trimIn || 0) + 0.1));
+        const n = paint(); srcLayer.trimIn = n.trimIn; srcLayer.trimOut = n.trimOut;
+        layer.trimIn = n.trimIn; layer.trimOut = n.trimOut;
+        // 实时同预案同步节目副本，保存预案时随图层存入
+        if (state.programSnapshot) state.programSnapshot.layers.forEach((l) => {
+          if (l.id === srcLayer.id || l.cloneOf === srcLayer.id || l.id === layer.id) { l.trimIn = n.trimIn; l.trimOut = n.trimOut; }
+        });
+        const at = which === 'in' ? n.trimIn : (n.trimOut > 0 ? n.trimOut : dur);
+        seekLayerByFraction(state.settings.realtime ? 'program' : 'preview', srcLayer, dur ? at / dur : 0);
+        update(); pushProgram(false);
+      };
+      track.querySelectorAll('.pt-trim-handle').forEach((h) => {
+        h.addEventListener('pointerdown', (e) => {
+          e.preventDefault(); h.setPointerCapture(e.pointerId);
+          const move = (ev) => { const r = track.getBoundingClientRect();
+            const frac = Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width)));
+            if (!(dur > 0)) { const pr = layerProgress(state.previewScene, previewRenderer, srcLayer); dur = pr.duration || 0; }
+            applyTrim(h.dataset.trim, frac * dur); };
+          const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); touch(); };
+          h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); move(e);
+        });
+      });
+      const manual = (id, which) => on(id, 'change', (e) => {
+        const sec = L.parseTrimTime(e.target.value);
+        if (sec == null) { paint(); return; }
+        applyTrim(which, sec); paint();
+      });
+      manual('lp-trim-in', 'in'); manual('lp-trim-out', 'out');
+      on('lp-trim-reset', 'click', () => { srcLayer.trimIn = 0; srcLayer.trimOut = 0; layer.trimIn = 0; layer.trimOut = 0; paint(); update(); pushProgram(false); });
+      paint();
+    })();
     bindNum('lp-pdf-page', 'pdfPage', 1);
     on('lp-locked', 'click', () => {
       layer.locked = !layer.locked; renderLayers(); renderLayerProps(); touch();
     });
-    const move = (fn) => () => { fn(); renderLayers(); update(); };
-    on('lp-layer-top', 'click', move(() => L.moveLayerToEdge(state.previewScene.layers, layer.id, 'top')));
-    on('lp-layer-bottom', 'click', move(() => L.moveLayerToEdge(state.previewScene.layers, layer.id, 'bottom')));
-    on('lp-layer-up', 'click', move(() => L.moveLayer(state.previewScene.layers, layer.id, 1)));
-    on('lp-layer-down', 'click', move(() => L.moveLayer(state.previewScene.layers, layer.id, -1)));
+    on('lp-shortcut-set', 'click', () => {
+      const scene = selectedScene() ||
+        state.scenes.find((sc) => sc.id === state.previewSceneId);
+      if (!scene) { setStatus('先保存预案，再设置快捷键。'); return; }
+      capturePresetShortcut(scene);
+      const poll = setInterval(() => {
+        if (!document.getElementById('shortcut-capture')) {
+          clearInterval(poll); renderLayerProps();
+        }
+      }, 200);
+    });
+    on('lp-shortcut-clear', 'click', () => {
+      const scene = selectedScene() ||
+        state.scenes.find((sc) => sc.id === state.previewSceneId);
+      if (!scene) return;
+      L.assignShortcut(state.scenes, scene.id, '');
+      if (scene.id === state.previewSceneId) state.previewScene.shortcut = '';
+      renderPresets(); renderLayerProps(); touch({ realtime: false });
+    });
+    on('lp-end-action', 'change', (e) => {
+      const type = e.target.value;
+      const targetId = type === 'goto'
+        ? (L.layerEndAction(layer).targetId ||
+           (state.scenes[0] && state.scenes[0].id) || '') : '';
+      setCanvasLayerEndAction(layer, type, targetId);
+      if (type === 'loop') { layer.playMode = 'loop'; layer.loop = true; }
+      else if (layer.playMode === 'loop') { layer.playMode = 'once'; layer.loop = false; }
+      renderPresets();
+    });
+    on('lp-end-target', 'change', (e) => {
+      setCanvasLayerEndAction(layer, 'goto', e.target.value);
+      renderPresets();
+    });
     on('lp-continue', 'change', (e) => { layer.restartOnTake = !e.target.checked; touch(); });
     on('lp-play-mode', 'change', (e) => {
       layer.playMode = e.target.value;
@@ -5361,7 +5493,7 @@
       if (layer.type !== 'audio') {
         if (layer.playMode === 'loop') L.setLayerEndAction(layer, 'loop');
         else if (L.layerEndAction(layer).type === 'loop') L.setLayerEndAction(layer, 'freeze');
-        renderPresets(); // 清单147 格子播完图标跟着变
+        renderPresets(); renderLayerProps(); // 清单147 格子播完图标跟着变
       }
       update();
     });
@@ -5689,19 +5821,19 @@
         if (el && s) {
           const tex = s.texture || {};
           const nat = s.native || {};
-          el.textContent = nat.available
+          el.textContent = false && nat.available
             ? '原生纹理芯可用（libmpv D3D11，只解一份分画布/回显/输出；已确认真画面 ' +
               (nat.healthy || 0) + ' 路、确认中 ' + (nat.pending || 0) +
               ' 路）。确认出真帧才接管，4秒未确认自动回退 mpv/原芯绝不黑。诊断日志：' +
               (nat.diagnosticLog || 'userData/logs/native-diagnostic.log')
             : s.fallbackReason
-            ? 'mpv 未出画面，已自动回原芯出画面：' + s.fallbackReason +
+            ? 'MPV 未出画面，已自动回浏览器核心出画面：' + s.fallbackReason +
               '。诊断日志：' + (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log')
             : s.available
-              ? '默认 mpv 芯可用（进程 ' + s.instances + ' 个，已确认出画面 ' +
-                (s.healthy || 0) + ' 路）。输出走 mpv 硬解直出，画布/回显共用抓帧小图只解一份；4秒未确认出画面自动回原芯绝不黑。诊断日志：' +
+              ? 'MPV 芯可用（进程 ' + s.instances + ' 个，已确认出画面 ' +
+                (s.healthy || 0) + ' 路）。输出走 mpv 硬解直出，画布/回显共用抓帧小图只解一份；4秒未确认出画面自动回浏览器核心绝不黑。诊断日志：' +
                 (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log')
-              : 'mpv 不可用（未找到 mpv.exe 或非 Windows），已自动回原芯输出不黑屏。诊断日志：' +
+              : 'MPV 不可用，已自动回浏览器核心输出不黑屏。诊断日志：' +
                 (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log');
         }
       }).catch(() => {});
@@ -5789,9 +5921,9 @@
       pushProgram(!!hasProgram && !state.blackout);
       renderMonitors();
       touch({ realtime: false });
-      setStatus(state.settings.playbackCore === 'native'
-        ? '播放芯已切原生芯（默认）：输出自动重建并重播当前预案，确认真帧才接管不黑屏。'
-        : '播放芯已切 MPV：输出自动重建并重播当前预案，起不来自动回退不黑屏。');
+      setStatus(state.settings.playbackCore === 'browser'
+        ? '播放芯已切浏览器核心：输出自动重建并重播当前预案。'
+        : '播放芯已切 MPV（默认）：输出自动重建并重播当前预案，起不来自动回退不黑屏。');
       syncSettingsUI();
     });
   }
@@ -6702,7 +6834,6 @@
       setStatus('已暂停，全部声音已静默。');
     }
     const icon = paused ? '⏸' : '▶';
-    $('btn-pause-all').textContent = icon;
     $('btn-progress-play').textContent = icon;
     const right = $('btn-progress-play-right');
     if (right) right.textContent = icon;
@@ -6718,7 +6849,7 @@
     seekByFraction('canvas', Number(e.target.value) / 100);
   });
   const PROG_COLORS = { green: '#58a832', yellow: '#e8c832', red: '#e83a2a' };
-  function paintProgress(fillEl, timeEl, prog, label) {
+  function paintProgress(fillEl, timeEl, prog, opts) {
     const pct = prog.duration ? (prog.current / prog.duration) * 100 : 0;
     const color = PROG_COLORS[L.progressColor(prog.remaining)];
     if (fillEl) {
@@ -6729,7 +6860,7 @@
     if (timeEl) {
       timeEl.textContent = prog.duration
         ? formatSec(prog.current) + ' / ' + formatSec(prog.duration) +
-          ' · 倒数 -' + formatSec(prog.remaining)
+          ((opts && opts.hideCountdown) ? '' : ' · 倒数 -' + formatSec(prog.remaining))
         : '';
       timeEl.style.color = prog.duration ? color : '';
       timeEl.dataset.remaining = String(Math.round(prog.remaining));
@@ -6910,6 +7041,21 @@
     // 清单95：只显示输出的预案，预编进度行不要
     return rows;
   }
+  function setProgName(el, name) {
+    if (!el) return;
+    const text = name || '';
+    if (el.dataset.name === text && el.firstChild) return;
+    el.dataset.name = text;
+    el.title = text;
+    el.innerHTML = '<span class="prog-name-inner">' + escapeHtml(text) +
+      '</span><span class="prog-name-gap"></span>' +
+      '<span class="prog-name-inner" aria-hidden="true">' + escapeHtml(text) + '</span>';
+    requestAnimationFrame(() => {
+      const inner = el.querySelector('.prog-name-inner');
+      el.classList.toggle('scrolling',
+        !!(inner && inner.scrollWidth > el.clientWidth + 2));
+    });
+  }
   function renderMonitorProgress() {
     const box = $('monitor-progress-list');
     if (!box) return;
@@ -6933,7 +7079,7 @@
         '<div class="prog-fill' + (r.pre ? ' pre' : '') + '"' +
         (r.fillId ? ' id="' + r.fillId + '"' : '') + '></div>' +
         '<span class="prog-name"' + (r.nameId ? ' id="' + r.nameId + '"' : '') +
-        '>' + escapeHtml(r.name || '') + '</span>' +
+        '></span>' +
         '<span class="prog-time"' + (r.timeId ? ' id="' + r.timeId + '"' : '') +
         '></span>';
       let dragging = false;
@@ -6965,6 +7111,7 @@
       });
       row.appendChild(toggle);
       box.appendChild(row);
+      setProgName(bar.querySelector('.prog-name'), r.name || '');
     });
   }
   function updateProgressUI() {
@@ -6997,9 +7144,6 @@
       const mt = $('monitor-time');
       if (mt) mt.textContent = '';
     }
-    // 清单141 主暂停图标跟随全部状态（只要图标不要字）
-    const masterPaused = state.settings.realtime ? state.programPaused : state.canvasPaused;
-    $('btn-pause-all').textContent = masterPaused ? '▶' : '⏸';
     renderExtraVideoProgress();
     document.querySelectorAll('#extra-video-progress .video-progress-row')
       .forEach((row) => {
@@ -7152,7 +7296,7 @@
             remaining: prog.remaining };
         }
         paintProgress(bar.querySelector('.prog-fill'),
-          bar.querySelector('.prog-time'), prog);
+          bar.querySelector('.prog-time'), prog, { hideCountdown: true });
         const tog = bar.parentElement &&
           bar.parentElement.querySelector('.prog-play-toggle');
         if (tog) {
@@ -7162,10 +7306,10 @@
         }
         const nameEl = bar.querySelector('.prog-name');
         if (nameEl && !layer) {
-          nameEl.textContent = scope === 'program'
+          setProgName(nameEl, scope === 'program'
             ? (state.blackout ? '输出已关闭'
               : (state.programSnapshot ? state.programSnapshot.name : ''))
-            : state.previewScene.name;
+            : state.previewScene.name);
         }
       });
   }
@@ -7679,13 +7823,13 @@
         if (reason && reason !== lastMpvFallback) {
           lastMpvFallback = reason;
           showToast('mpv 未出画面，已回原芯：' + reason);
-          setStatus('mpv 未出画面，已自动回原芯出画面：' + reason +
+          setStatus('MPV 未出画面，已自动回浏览器核心出画面：' + reason +
             '。诊断日志：' + (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log'));
         }
         if (!reason) lastMpvFallback = '';
         const el = $('mpv-status-text');
         if (el && reason) {
-          el.textContent = 'mpv 未出画面，已自动回原芯出画面：' + reason +
+          el.textContent = 'MPV 未出画面，已自动回浏览器核心出画面：' + reason +
             '。诊断日志：' + (s.diagnosticLog || 'userData/logs/mpv-diagnostic.log');
         }
       });

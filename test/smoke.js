@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.19.0');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.2');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -320,7 +320,7 @@ async function main() {
         !!document.getElementById('btn-screen-manager'),
       noEmptyHint: !document.getElementById('canvas-empty-hint'),
       seekInTransport: !!document.querySelector('#transport-panel .vp-seek') &&
-        !!document.getElementById('btn-pause-all'),
+        !document.getElementById('btn-pause-all'),
       canvasTitle: document.querySelector('#module-canvas .module-name')
         .textContent.trim(),
       noCanvasName: !document.getElementById('preview-scene-name'),
@@ -555,7 +555,7 @@ async function main() {
     check('拖输出进度条到' + Math.round(sc.frac * 100) + '% seek 生效',
       Math.abs(prog.t - sc.frac * prog.dur) < 2.5, JSON.stringify(prog));
     check(sc.label, prog.color === sc.color, JSON.stringify(prog));
-    check('倒数时间显示', prog.time.includes('倒数 -'), prog.time);
+    check('输出行不显示倒数', !prog.time.includes('倒数') && prog.time.includes('/'), prog.time);
     check('暂停拖动保持暂停', prog.paused === true);
     if (sc.color === 'yellow') await shot('03-进度条倒数黄色.png');
   }
@@ -1626,7 +1626,7 @@ async function main() {
     (await js(`[...document.querySelectorAll(
       '#program-stage .stage-text-inner')].map((e) => e.textContent)
       .join('|')`)));
-  await js(`document.getElementById('btn-pause-all').click()`);
+  key('Space');
   await sleep(400);
   const cdPaused1 = await cdText();
   await sleep(1600);
@@ -2282,7 +2282,7 @@ async function main() {
   })`);
   check('快捷键只保留清单、B已删（清单111）',
     keys111.title === titleBefore111 && !keys111.help.includes('Alt+1') &&
-    !keys111.help.includes('Ctrl+C') && keys111.help.includes('Ctrl+Shift+S') &&
+    keys111.help.includes('Ctrl+C') && keys111.help.includes('Ctrl+Shift+S') &&
     keys111.help.includes('PageDown'), JSON.stringify(keys111));
   // 102 关闭输出不黑盖、回桌面；打开恢复（载入已映射工程真开输出窗）
   const proj102 = buildProject();
@@ -2602,12 +2602,12 @@ async function main() {
     const status = window.playout && window.playout.getMpvStatus
       ? await window.playout.getMpvStatus() : null;
     const text = document.getElementById('mpv-status-text').textContent;
-    sel.value = 'original';
+    sel.value = 'browser';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     return { before, after: sel.value, status, text };
   })()`);
   check('mpv播放芯设置可切换默认mpv（清单129）',
-    mpvUi.before === 'mpv' && mpvUi.after === 'original' &&
+    mpvUi.before === 'mpv' && mpvUi.after === 'browser' &&
     mpvUi.status && typeof mpvUi.status.available === 'boolean',
     JSON.stringify(mpvUi));
   await shot('02-mpv播放芯设置.png');
@@ -2660,7 +2660,7 @@ async function main() {
     await new Promise((r) => setTimeout(r, 400));
     const status = await window.playout.getMpvStatus();
     const text = document.getElementById('mpv-status-text').textContent;
-    sel.value = 'original';
+    sel.value = 'browser';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
     return { options, status, text,
       core: window.PlayoutLogic.normalizePlaybackCore('texture'),
@@ -2783,7 +2783,11 @@ async function main() {
       hasFeather: !!document.getElementById('lp-feather'),
       hasAlpha: !!document.getElementById('lp-alpha'),
       hasContinue: !!document.getElementById('lp-continue'),
-      masterText: master.textContent.trim(),
+      masterText: master ? master.textContent.trim() : '',
+      hasShortcutSet: !!document.getElementById('lp-shortcut-set'),
+      hasEndAction: !!document.getElementById('lp-end-action'),
+      endSummary: (document.getElementById('lp-end-summary') || {}).textContent || '',
+      transportCountdown: [...document.querySelectorAll('.vp-count')].map(e=>e.textContent),
       rows: rows.length, seeks, toggles,
       soundStates: rows.map((r) => r.querySelector('.vp-sound-state').textContent),
       speakers: rows.filter((r) => r.querySelector('.vp-speaker')).length,
@@ -2813,9 +2817,12 @@ async function main() {
     ui18.propsText.includes('基础参数') && ui18.propsText.includes('画面') &&
     ui18.propsText.includes('效果设置') && ui18.propsText.includes('还原设置') &&
     !ui18.propsText.includes('保存预案') && !ui18.propsText.includes('淡入') &&
-    !ui18.propsText.includes('时间裁剪'), JSON.stringify(ui18));
-  check('播放条主暂停图标行统一进度一样长喇叭音量（清单141）',
-    ['⏸', '▶'].includes(ui18.masterText) && ui18.rows === 2 &&
+    !ui18.propsText.includes('时间裁剪') &&
+    !ui18.propsText.includes('层级调整') && ui18.hasShortcutSet &&
+    ui18.hasEndAction && ui18.endSummary.length > 0, JSON.stringify(ui18));
+  check('播放条无大暂停行统一进度一样长喇叭音量倒数保留',
+    ui18.masterText === '' && ui18.rows === 2 &&
+    ui18.transportCountdown.some((t) => t.includes('倒数')) &&
     Math.abs(ui18.seeks[0] - ui18.seeks[1]) < 2 &&
     JSON.stringify(ui18.toggles[0]) === JSON.stringify(ui18.toggles[1]) &&
     ui18.soundStates.includes('有声') && ui18.soundStates.includes('静音') &&

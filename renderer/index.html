@@ -66,7 +66,6 @@
         </div>
       </div>
       <div class="transport-panel" id="transport-panel">
-        <button id="btn-pause-all" class="master-pause-btn" title="主暂停 / 全部一起停·播（空格）" aria-label="主暂停">⏸</button>
         <div id="extra-video-progress" class="extra-video-progress transport-rows"></div>
       </div>
       <div class="hidden" aria-hidden="true">
@@ -96,7 +95,7 @@
   <div id="zone-bottom" class="dock-zone dock-zone-bottom"></div>
 
   <footer id="statusbar">
-    <span class="status-ver">版本：0.19.0</span><span id="status-line">正在启动…</span>
+    <span class="status-ver">版本：0.20.2</span><span id="status-line">正在启动…</span>
     <span class="menu-spacer"></span>
     <span id="perf-readout" class="perf"></span>
     
@@ -304,10 +303,10 @@
       <label class="settings-row"><input type="checkbox" id="set-allow-multi-audio">
         <span>允许多路声音<small>默认关：多个视频/音乐只有一个有声音（主声音），点图层旁喇叭切换；打开后可多路同时出声</small></span></label>
       <div class="settings-row settings-select-row"><span>播放芯
-        <small id="mpv-status-text">默认原生芯，其次 MPV；确认出真帧才切换，绝不黑屏。</small></span>
+        <small id="mpv-status-text">默认 MPV；确认出画面才切换，绝不黑屏。</small></span>
         <select id="set-playback-core">
-          <option value="native">原生芯（默认）</option>
-          <option value="mpv">MPV</option>
+          <option value="mpv">MPV（默认）</option>
+          <option value="browser">浏览器核心</option>
         </select></div>
       <div class="prop-section">转场</div>
       <div class="settings-row settings-select-row"><span>特效类型
@@ -390,7 +389,7 @@
         <tr><td>方向键 / Shift+方向键</td><td>微调选中图层</td></tr>
         <tr><td>Ctrl++ / Ctrl+- / Ctrl+0</td><td>画布放大 / 缩小 / 适应窗口</td></tr>
       </table>
-      <p class="panel-hint">AdouPlay v0.19.0 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
+      <p class="panel-hint">AdouPlay v0.20.2 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
     </div>
   </div>
 </div>

@@ -1418,11 +1418,20 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
 
 // v0.16.0 清单126 纹理芯：芯归一 + 覆盖矩形裁剪/缩放
 {
-  assert.strictEqual(L.normalizePlaybackCore('texture'), 'native', '155 只要原生芯');
+  assert.strictEqual(L.normalizePlaybackCore('texture'), 'mpv', '162 原生隐藏旧值迁MPV');
+  assert.strictEqual(L.normalizePlaybackCore('native'), 'mpv', '162 原生隐藏');
+  assert.strictEqual(L.normalizePlaybackCore('browser'), 'browser', '162 浏览器核心可选');
   assert.strictEqual(L.normalizePlaybackCore('mpv'), 'mpv', '161 其次MPV可选');
-  assert.strictEqual(L.normalizePlaybackCore('bogus'), 'native', '155 未知默认原生');
-  assert.strictEqual(L.createEmptyProject().settings.playbackCore, 'native', '129 空工程默认mpv');
-  assert.strictEqual(L.coreUsesMpv('texture'), false, '127 纹理旧值降级走mpv');
+  assert.strictEqual(L.normalizePlaybackCore('bogus'), 'mpv', '162 未知默认MPV');
+  assert.strictEqual(L.createEmptyProject().settings.playbackCore, 'mpv', '162 空工程默认MPV');
+  assert.strictEqual(L.coreUsesMpv('texture'), true, '162 旧值迁MPV');
+  assert.strictEqual(L.coreUsesMpv('browser'), false, '162 浏览器不走mpv');
+  assert.deepStrictEqual(L.normalizeTrim({trimIn:2,trimOut:8},10), {trimIn:2,trimOut:8,duration:10}, '163 裁切黄框内');
+  assert.strictEqual(L.normalizeTrim({trimIn:9.99,trimOut:0},10).trimIn, 9.9, '163 裁切至少留0.1秒');
+  assert.strictEqual(L.normalizeTrim({trimIn:1,trimOut:10},10).trimOut, 0, '163 到结尾存0');
+  assert.strictEqual(L.formatTrimTime(61.23), '01:01.23', '163 百分秒显示');
+  assert.strictEqual(L.parseTrimTime('01:01.23'), 61.23, '163 手动输入百分秒');
+  assert.strictEqual(L.parseTrimTime('8.5'), 8.5, '163 手动输入秒');
   assert.strictEqual(L.coreUsesMpv('original'), false, '126 原芯不走mpv');
   const r = L.textureOverlayRect(
     { x: 100, y: 50, width: 640, height: 360 },

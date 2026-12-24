@@ -1337,3 +1337,35 @@ body.shortcut-set-mode .preset-card.shortcut-target{outline:3px solid #f08c1a;ba
   border:none;border-radius:7px;padding:7px 14px;font-size:13px;font-weight:700;cursor:pointer;
   box-shadow:0 2px 10px rgba(0,0,0,.5)}
 .preset-status-icon.icon-end-action{color:#ffb25e;font-weight:700}
+
+/* 清单162/163 参数更紧凑、数字至少5位；裁切黄框线不填充 */
+.param-target{font-size:11px;padding:0 1px 4px}
+.param-target .pt-row{min-height:22px;margin:0;gap:4px}
+.param-target .pt-label{width:56px;flex:none}
+.param-target .pt-section{margin:4px 0 2px;font-size:11px}
+.param-target input[type=number]{width:64px;min-width:64px;padding:0 2px;font-variant-numeric:tabular-nums}
+.param-target .pt-xy input{flex:1 1 64px;min-width:64px;width:64px}
+.param-target input[type=range]{min-width:20px}
+.pt-trim{margin:2px 0 4px}
+.pt-trim-time{font-variant-numeric:tabular-nums;color:#eee}
+.pt-trim-track{position:relative;height:34px;background:#3a3a3a;border-radius:6px;margin:2px 2px 0;touch-action:none}
+.pt-trim-frame{position:absolute;top:0;bottom:0;border:3px solid #ffc400;border-radius:6px;background:transparent;box-sizing:border-box}
+.pt-trim-handle{position:absolute;top:0;bottom:0;width:18px;display:flex;align-items:center;justify-content:center;color:#111;background:#ffc400;font-size:20px;font-weight:700;cursor:ew-resize;user-select:none}
+.pt-trim-handle.left{left:-3px;border-radius:6px 0 0 6px}
+.pt-trim-handle.right{right:-3px;border-radius:0 6px 6px 0}
+.pt-trim-hint{color:#999;font-size:10.5px;margin-top:2px}
+.pt-trim-manual input{width:76px;text-align:center;font-variant-numeric:tabular-nums}
+
+/* v0.20.2 输出行名字滚动不压时间；参数快捷键/播完动作 */
+.prog-name{right:132px;max-width:none;text-overflow:clip}
+.prog-name-inner{display:inline-block;white-space:nowrap}
+.prog-name-gap{display:inline-block;width:36px}
+.prog-name:not(.scrolling) .prog-name-gap,.prog-name:not(.scrolling) .prog-name-inner[aria-hidden]{display:none}
+.prog-name.scrolling .prog-name-inner,.prog-name.scrolling .prog-name-gap{animation:prog-name-scroll 9s linear infinite}
+@keyframes prog-name-scroll{0%,18%{transform:translateX(0)}82%,100%{transform:translateX(calc(-100% - 36px))}}
+.prog-time{z-index:1;background:transparent}
+.pt-shortcut-value{font-weight:700;color:#ffb25e;min-width:42px}
+.pt-small-btn{background:#333;border:1px solid #555;color:#ddd;border-radius:4px;padding:2px 8px;cursor:pointer;font-size:11px}
+.pt-small-btn:hover{border-color:#f08c1a;color:#fff}
+.pt-end-summary{color:#bbb;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.param-target select{min-width:0;flex:1}

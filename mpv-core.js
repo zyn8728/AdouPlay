@@ -472,6 +472,7 @@ class MpvInstance {
     this.setProp('mute', !!placement.muted);
     this.setProp('volume', placement.volume);
     this.setProp('loop-file', placement.loop ? 'inf' : 'no');
+    this.setProp('end', placement.trimOut > 0 ? placement.trimOut : 'none'); // 清单163 去尾
     this.setProp('keepaspect', placement.fit !== 'fill');
     this.setProp('panscan', placement.fit === 'cover' ? 1 : 0);
     const seek = state && state.seek;
@@ -669,7 +670,7 @@ class MpvCore {
    */
   sync(state, outputWindows) {
     const want = new Map();
-    if (this.available && state && state.playbackCore === 'native' &&
+    if (this.available && state && (state.playbackCore === 'mpv' || state.playbackCore === 'native') &&
         !state.blackout) {
       for (const [displayId, win] of outputWindows.entries()) {
         if (!win || win.isDestroyed()) continue;
