@@ -13,7 +13,12 @@
     ],
     "nsis": {
       "allowToChangeInstallationDirectory": true,
-      "oneClick": false
+      "oneClick": false,
+      "artifactName": "AdouPlay-${version}-Setup.${ext}",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "AdouPlay",
+      "deleteAppDataOnUninstall": false
     },
     "productName": "AdouPlay",
     "win": {
