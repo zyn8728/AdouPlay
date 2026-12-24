@@ -370,6 +370,10 @@
         // mpv 子窗口直出（少一路 Chromium 4K 解码是换芯目的）
         slaveVideoLayerIds: state.playbackCore === 'mpv'
           ? (state.mpvLayerIds || []) : [],
+        // 清单154 原生纹理：healthy 显形接管，pending 藏着画确认，
+        // 旧芯画面照常显示，确认失败也绝不黑
+        nativeVideoLayerIds: state.nativeLayerIds || [],
+        nativePendingLayerIds: state.nativePendingLayerIds || [],
         audioGain: fading ? 0 : 1,
         renderScale: view.renderScale || 1,
         volumeScale: state.outputVolume == null
