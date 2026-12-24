@@ -10,7 +10,7 @@
  *  - 识别显示器：临时在全部显示设备上打开输出窗口约 4 秒
  *  - 文件对话框（导入素材含 PDF、保存/打开工程、工程打包、素材存在性检查）
  */
-const { app, BrowserWindow, screen, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, dialog, shell, sharedTexture } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -116,6 +116,101 @@ const outputWindows = new Map();
 /* ---- mpv 播放芯（清单129 默认 mpv）：接管输出视频图层，
    mpv 进程/子窗口由 mpv-core.js 管理；清单127 纹理芯已隐藏。 ---- */
 let mpvCore = null;
+/* ---- 清单154 原生纹理芯：libmpv 只解一份、共享纹理分画布/
+   回显/输出。真帧画出回执才接管，4秒未确认回退 mpv/原芯，
+   旧芯确认前照常播，绝不黑屏。 ---- */
+let nativeCore = null;
+function ensureNativeCore() {
+  if (nativeCore) return nativeCore;
+  try {
+    const { NativeCore } = require('./native-core.js');
+    nativeCore = new NativeCore({
+      app,
+      logic: require('./renderer/logic.js'),
+      sharedTexture,
+      logDir: path.join(app.getPath('userData'), 'logs'),
+      getTargets: () => {
+        const wins = [];
+        if (controlWindow && !controlWindow.isDestroyed()) wins.push(controlWindow);
+        for (const win of outputWindows.values()) {
+          if (!win.isDestroyed()) wins.push(win);
+        }
+        return wins;
+      },
+      onLayerEnded: (layerId) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-layer-ended', layerId);
+        }
+      },
+      onStatus: () => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+        }
+      },
+      onHealth: () => {
+        // 健康变化立刻重发输出状态并同步 mpv 回退层级
+        syncMpvCore();
+        sendProgramToOutputs();
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+        }
+      },
+      onFrameInfo: (info) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('native-frame-info', info);
+        }
+      },
+    });
+  } catch (_e) { nativeCore = null; }
+  return nativeCore;
+}
+/** 原生芯落位：每图层一份，渲染尺寸取各输出落位物理像素最大者 */
+function nativePlacementsFor(state) {
+  const logic = require('./renderer/logic.js');
+  const rects = new Map();
+  if (state && !state.blackout) {
+    for (const [displayId, win] of outputWindows.entries()) {
+      if (!win || win.isDestroyed()) continue;
+      const bounds = win.getBounds();
+      const scale = (() => {
+        try { return screen.getDisplayMatching(bounds).scaleFactor || 1; }
+        catch (_e) { return 1; }
+      })();
+      const port = logic.portForOutput(state.displayPorts || [], displayId);
+      if (!port) continue;
+      const slices = logic.slicesForPort(state.screens || [], port,
+        { width: bounds.width, height: bounds.height },
+        state.canvas || { x: 0, y: 0 });
+      for (const slice of slices) {
+        const kx = slice.dest.width / Math.max(1, slice.source.width);
+        const ky = slice.dest.height / Math.max(1, slice.source.height);
+        for (const layer of (state.scene && state.scene.layers) || []) {
+          if (!logic.nativeLayerEligible(layer)) continue;
+          const w = layer.width * kx * scale;
+          const h = layer.height * ky * scale;
+          const prev = rects.get(layer.id);
+          if (!prev || w * h > prev.width * prev.height) {
+            rects.set(layer.id, { width: w, height: h });
+          }
+        }
+      }
+    }
+  }
+  const placements = logic.nativePlacements(state, rects);
+  for (const p of placements.values()) {
+    p.filePath = logic.fileUrlToPath(p.src) || '';
+    if (!p.filePath) placements.delete(p.layerId);
+  }
+  return placements;
+}
+function syncNativeCore() {
+  const core = ensureNativeCore();
+  if (!core) return;
+  try {
+    core.sync(lastProgramState,
+      lastProgramState ? nativePlacementsFor(lastProgramState) : new Map());
+  } catch (_e) { /* 原生芯不拖垮主流程，旧芯照常播 */ }
+}
 function ensureMpvCore() {
   if (mpvCore) return mpvCore;
   try {
@@ -160,9 +255,18 @@ function ensureMpvCore() {
   return mpvCore;
 }
 function syncMpvCore() {
+  syncNativeCore(); // 清单154 原生先行，确认前旧芯播不黑
   const core = ensureMpvCore();
   if (core) {
-    try { core.sync(lastProgramState, outputWindows); } catch (_e) { /* 原型不拖垮主流程 */ }
+    try {
+      const native = ensureNativeCore();
+      const exclude = native && native.available
+        ? [...native.healthyLayerIds(), ...native.pendingLayerIds()] : [];
+      const stateForMpv = lastProgramState
+        ? Object.assign({}, lastProgramState, { mpvExcludeLayerIds: exclude })
+        : lastProgramState;
+      core.sync(stateForMpv, outputWindows);
+    } catch (_e) { /* 原型不拖垮主流程 */ }
   }
   if (!lastProgramState || !lastProgramState.textureCore ||
       lastProgramState.blackout) {
@@ -178,11 +282,20 @@ function effectiveProgramState(state) {
   if (!state) return state;
   const core = ensureMpvCore();
   const healthy = core ? core.healthyLayerIds() : new Set();
-  const ids = state.playbackCore === 'mpv'
-    ? (state.mpvLayerIds || []).filter((id) => healthy.has(id)) : [];
+  const native = ensureNativeCore();
+  const nativeHealthy = native && state.playbackCore === 'mpv'
+    ? [...native.healthyLayerIds()] : [];
+  const nativePending = native && state.playbackCore === 'mpv'
+    ? [...native.pendingLayerIds()] : [];
+  const mpvIds = state.playbackCore === 'mpv'
+    ? (state.mpvLayerIds || []).filter((id) => healthy.has(id) &&
+        !nativeHealthy.includes(id)) : [];
+  const ids = [...new Set([...nativeHealthy, ...mpvIds])];
   return Object.assign({}, state, {
     textureCore: false,
     mpvLayerIds: ids,
+    nativeLayerIds: nativeHealthy,
+    nativePendingLayerIds: nativePending,
     playbackCore: ids.length ? 'mpv' : 'original',
   });
 }
@@ -219,6 +332,9 @@ function mpvStatusPayload() {
   const tex = ensureTextureCore();
   base.texture = tex ? tex.status()
     : { available: false, ready: false, overlays: 0, error: '纹理芯加载失败' };
+  const native = ensureNativeCore();
+  base.native = native ? native.status()
+    : { available: false, instances: 0, healthy: 0, error: '原生芯加载失败' };
   return base;
 }
 function syncTextureRects(items) {
@@ -478,11 +594,13 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => {
   if (textureCore) textureCore.stop();
+  if (nativeCore) nativeCore.stopAll();
   if (mpvCore) mpvCore.stopAll();
   if (process.platform !== 'darwin') app.quit();
 });
 app.on('before-quit', () => {
   if (textureCore) textureCore.stop();
+  if (nativeCore) nativeCore.stopAll();
   if (mpvCore) mpvCore.stopAll();
 });
 
@@ -531,6 +649,7 @@ ipcMain.on('program-state', (_event, state) => {
   if (epoch != null && lastCoreEpoch != null && epoch !== lastCoreEpoch) {
     const core = ensureMpvCore();
     if (core) core.stopAll();
+    if (nativeCore) nativeCore.stopAll();
     if (textureCore) textureCore.clear();
     reconcileOutputWindows();
   }
@@ -542,6 +661,12 @@ ipcMain.on('program-state', (_event, state) => {
 
 /** v0.15.0 mpv 原型状态（设置界面显示可用性/进程数/错误） */
 ipcMain.handle('mpv-status', () => mpvStatusPayload());
+
+/** 清单154 renderer 真正画出原生帧的回执：这才算真画面接管 */
+ipcMain.on('native-frame-drawn', (_event, payload) => {
+  const core = ensureNativeCore();
+  if (core && payload) core.noteDrawn(payload.layerId, payload.frameSeq);
+});
 
 /** 清单126 纹理芯覆盖矩形（画布/回显图层框，DIP 屏幕坐标） */
 ipcMain.on('texture-rects', (_event, items) => {
@@ -591,7 +716,8 @@ ipcMain.handle('show-item-in-folder', async (_event, filePath) => {
     const dir = path.dirname(p);
     try {
       await fs.promises.access(dir, fs.constants.F_OK);
-      await shell.openPath(dir);
+      // 不 await：个别系统打开文件夹会挂住，界面不能跟着卡死
+      shell.openPath(dir).catch(() => {});
       return { ok: false, path: p, openedFolder: dir };
     } catch (_e2) {
       return { ok: false, path: p };
