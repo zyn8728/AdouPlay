@@ -57,6 +57,14 @@ jobs:
           if (Test-Path $zip) { Remove-Item $zip }
           Compress-Archive -Path 'dist/win-unpacked/*' -DestinationPath $zip
           Write-Host "packaged $zip $((Get-Item $zip).Length) bytes"
+      -  name:  Build  NSIS  installer
+         shell:  pwsh
+         run:  |
+           npx  electron-builder  --win  nsis  --prepackaged  dist/win-unpacked
+           $version  =  (Get-Content  package.json  |  ConvertFrom-Json).version
+           $setup  =  "dist/AdouPlay-$version-Setup.exe"
+           if  (-not  (Test-Path  $setup))  {  throw  "missing  $setup"  }
+           Write-Host  "packaged  $setup  $((Get-Item  $setup).Length)  bytes"
       - name: Verify package contents
         shell: pwsh
         run: |
@@ -72,7 +80,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: AdouPlay-win-native
-          path: dist/AdouPlay-*-win.zip
+          path: |
+              dist/AdouPlay-*-win.zip
+              dist/AdouPlay-*-Setup.exe
           if-no-files-found: error
       - name: Publish release asset
         if: github.ref == 'refs/heads/main'
@@ -83,9 +93,10 @@ jobs:
           $version = (Get-Content package.json | ConvertFrom-Json).version
           $tag = "v$version"
           $zip = "dist/AdouPlay-$version-win.zip"
+          $setup  =  "dist/AdouPlay-$version-Setup.exe"
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $zip --title "AdouPlay $tag" --notes "原生纹理芯：libmpv 只解一份，共享纹理分画布/回显/输出。确认出真帧才接管，4秒未确认自动回退 mpv/原芯，不黑屏。图片和视频播放，扩展显示播放。未签名，SmartScreen 需选更多信息-仍要运行。"
+            gh release create $tag $zip  $setup --title "AdouPlay $tag" --notes "原生纹理芯：libmpv 只解一份，共享纹理分画布/回显/输出。确认出真帧才接管，4秒未确认自动回退 mpv/原芯，不黑屏。图片和视频播放，扩展显示播放。未签名，SmartScreen 需选更多信息-仍要运行。"
           } else {
-            gh release upload $tag $zip --clobber
-          }
+            gh release upload $tag $zip  $setup --clobber
+   
