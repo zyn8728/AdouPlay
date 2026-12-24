@@ -279,10 +279,7 @@
           project.settings = Object.assign({}, project.settings, saved);
           // 清单129 默认 mpv：旧设置没确认过新默认就切 mpv 一次，
           // 之后用户在设置里改原芯会记住（playbackCoreDefaultV2）。
-          if (saved.playbackCoreDefaultV2 !== true) {
-            project.settings.playbackCore = 'native';
-            project.settings.playbackCoreDefaultV2 = true;
-          }
+          // 清单161 芯选择跨重启保留：有存档就按存档，无存档默认原生芯
           project.settings.playbackCore =
             L.normalizePlaybackCore(project.settings.playbackCore);
           project.settings.autoWriteback = false; // v0.5.0：编辑不自动改存档预案
