@@ -6084,7 +6084,7 @@
      v0.3 模块布局：可移动 / 可调大小 / 折叠隐藏 / 双模式记忆
      ============================================================ */
   const MODULE_TITLES = {
-    monitor: '输出', params: '参数设置', presets: '预案',
+    canvas: '画布', monitor: '输出', params: '参数设置', presets: '预案',
   };
   let layoutsByMode = loadLayouts();
   function loadLayouts() {
@@ -6118,7 +6118,7 @@
     // 会把模块摘离 DOM，之后 $('module-'+id) 找不到（null.classList），
     // 且模块永久丢失。第二次 applyLayout（切模式/拖停靠）必触发。
     const moduleEls = {};
-    Object.keys(MODULE_TITLES).forEach((id) => {
+    ['monitor','params','presets'].forEach((id) => {
       moduleEls[id] = $('module-' + id);
       if (moduleEls[id]) $('module-store').appendChild(moduleEls[id]);
     });
@@ -6155,6 +6155,8 @@
     $('zone-left').style.display = leftIds.length ? '' : 'none';
     const leftSplit = document.querySelector('.splitter[data-split="leftWidth"]');
     if (leftSplit) leftSplit.style.display = leftIds.length ? '' : 'none';
+    const cvEl = $('module-canvas');
+    if (cvEl) cvEl.style.display = layout.hidden.includes('canvas') ? 'none' : '';
     requestAnimationFrame(fitMonitors);
   }
   function makeModuleSplitter(zone, beforeId, afterId) {
@@ -6417,7 +6419,7 @@
       layout: [
         { label: '恢复默认布局', action: resetLayout },
         { divider: true },
-        moduleToggle('monitor'),
+        moduleToggle('canvas'), moduleToggle('monitor'),
         moduleToggle('params'), moduleToggle('presets'),
         { divider: true },
         { label: '拖模块标题栏移动 · 拖分隔条调大小', action: () => {

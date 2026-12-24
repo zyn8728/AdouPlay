@@ -2002,7 +2002,7 @@
     base.collapsed = (Array.isArray(input.collapsed) ? input.collapsed : [])
       .filter(function (id) { return LAYOUT_MODULES.indexOf(id) >= 0; });
     base.hidden = (Array.isArray(input.hidden) ? input.hidden : [])
-      .filter(function (id) { return LAYOUT_MODULES.indexOf(id) >= 0; });
+      .filter(function (id) { return id === 'canvas' || LAYOUT_MODULES.indexOf(id) >= 0; }); // 清单158 画布可隐藏
     return base;
   }
   function moveModule(layout, moduleId, zone, index) {
