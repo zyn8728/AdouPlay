@@ -9,7 +9,8 @@
       "renderer/**/*",
       "build/icon.png",
       "package.json",
-      "texture-core.js"
+      "texture-core.js",
+      "native-core.js"
     ],
     "nsis": {
       "allowToChangeInstallationDirectory": true,
@@ -46,14 +47,30 @@
         "filter": [
           "dwm-thumbnail-helper.cs"
         ]
+      },
+      {
+        "from": "native/libmpv-addon/build/Release",
+        "to": "native",
+        "filter": [
+          "adouplay_libmpv.node"
+        ]
+      },
+      {
+        "from": "vendor/libmpv",
+        "to": "libmpv",
+        "filter": [
+          "libmpv-2.dll",
+          "LICENSES.md"
+        ]
       }
     ]
   },
-  "description": "AdouPlay：不限图层、音乐图层、单路主声音、显示器物理尺寸+屏幕映射/实际舞台、实时/预编模式、预案缩略图/快捷键、图层播完动作、MIDI与工程打包",
+  "description": "AdouPlay：图片和视频播放，扩展显示播放",
   "devDependencies": {
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8",
-    "resedit": "^3.1.1"
+    "electron": "41.10.7",
+    "electron-builder": "^26.0.0",
+    "resedit": "^3.1.1",
+    "node-gyp": "^11.0.0"
   },
   "license": "MIT",
   "main": "main.js",
@@ -62,7 +79,8 @@
     "dist:win": "electron-builder --win zip",
     "dist:win:installer": "electron-builder --win nsis",
     "start": "electron .",
-    "test": "node test/logic.test.js"
+    "test": "node test/logic.test.js",
+    "build:native": "node scripts/build-native.js"
   },
-  "version": "0.18.1"
+  "version": "0.19.0"
 }
