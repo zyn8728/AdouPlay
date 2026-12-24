@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.3');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.4');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2682,13 +2682,14 @@ async function main() {
     const menus = [...document.querySelectorAll('.menu-item')].map((b) => b.textContent.trim());
     document.querySelector('[data-menu="settings"]').click();
     const drop = [...document.querySelectorAll('#menu-dropdown button')].map((b) => b.textContent.trim());
-    document.querySelector('[data-menu="settings"]').click();
+    const settingsOpen = !document.getElementById('settings-modal').classList.contains('hidden');
+    document.getElementById('btn-settings-close').click();
     const L = window.PlayoutLogic;
     const pt = L.rectForNewMedia({ width: 1920, height: 1080 },
       [{ layoutRect: { x: 0, y: 0, width: 960, height: 540 } }],
       [{ type: 'video', x: 0, y: 0, width: 960, height: 540 }], { x: 1500, y: 800 });
     const title = document.querySelector('#module-monitor .module-title');
-    return { menus, drop, pt,
+    return { menus, drop, settingsOpen, pt,
       details: document.querySelectorAll('#layer-props details').length,
       brightInTitle: !!title.querySelector('#out-brightness'),
       contrastInTitle: !!title.querySelector('#out-contrast'),
@@ -2698,7 +2699,7 @@ async function main() {
   })()`);
   check('设置菜单只留设置删预案窗口菜单（清单131/135）',
     JSON.stringify(v17.menus) === JSON.stringify(['文件','设置']) &&
-    v17.drop.length === 1 && v17.drop[0].includes('设置'), JSON.stringify(v17));
+    v17.drop.length === 0 && v17.settingsOpen, JSON.stringify(v17));
   check('参数无折叠输出亮度对比度上标题行删重复行（清单132/136）',
     v17.details === 0 && v17.brightInTitle && v17.contrastInTitle && !v17.statsRow,
     JSON.stringify(v17));
@@ -2854,6 +2855,53 @@ async function main() {
     v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
     v203.closeBtns, JSON.stringify(v203));
   await shot('01-v0.20.3输出音柱无预案倒数.png');
+  // v0.20.4 单击未播预案参数只显示三项 + 播完动作自动保存
+  const gotoCard = await cardCenter('v18-goto');
+  await clickAt(gotoCard.x, gotoCard.y);
+  await sleep(500);
+  const presetOnly = await js(`(() => {
+    const props = document.getElementById('layer-props');
+    return { text: props.textContent,
+      only: !!props.querySelector('.preset-only-params'),
+      hasEnd: !!document.getElementById('lp-end-action') };
+  })()`);
+  check('单击未播预案参数只显示名称快捷键播完动作（v0.20.4）',
+    presetOnly.only && presetOnly.hasEnd &&
+    presetOnly.text.includes('媒体名称') &&
+    presetOnly.text.includes('快捷键') &&
+    presetOnly.text.includes('播完动作') &&
+    !presetOnly.text.includes('基础参数') &&
+    !presetOnly.text.includes('效果设置'), JSON.stringify(presetOnly));
+  await js(`(() => { const s = document.getElementById('lp-end-action');
+    s.value = 'freeze'; s.dispatchEvent(new Event('change', { bubbles: true }));
+    return true; })()`);
+  await sleep(500);
+  const autoSaved = await js(`(() => {
+    const card = document.querySelector('.preset-card[data-scene-id="v18-goto"]');
+    const icon = card && card.querySelector('.icon-end-action');
+    return { icon: icon && icon.dataset.endAction,
+      summary: (document.getElementById('lp-end-summary') || {}).textContent || '',
+      status: document.getElementById('status-line').textContent };
+  })()`);
+  check('播完动作改完自动保存到预案（v0.20.4）',
+    autoSaved.icon === 'freeze' && autoSaved.summary.includes('播完定格') &&
+    autoSaved.status.includes('已自动保存到预案'), JSON.stringify(autoSaved));
+  await shot('02-v0.20.4单击未播预案参数.png');
+  await js(`document.querySelector('[data-menu="settings"]').click()`);
+  await sleep(400);
+  const settingsDirect = await js(`(() => ({
+    open: !document.getElementById('settings-modal').classList.contains('hidden'),
+    dropdown: !document.getElementById('menu-dropdown').classList.contains('hidden'),
+    midi: document.getElementById('settings-modal').textContent.includes('MIDI'),
+  }))()`);
+  check('设置点开直接进无子菜单且无MIDI区（v0.20.4）',
+    settingsDirect.open && !settingsDirect.dropdown && !settingsDirect.midi,
+    JSON.stringify(settingsDirect));
+  await shot('03-v0.20.4设置无MIDI.png');
+  await js(`document.getElementById('btn-settings-close').click()`);
+  const loopCardBack = await cardCenter('v18-loop');
+  await clickAt(loopCardBack.x, loopCardBack.y);
+  await sleep(400);
   const loc18 = await js(`(async () => ({
     ok: await window.playout.showItemInFolder('/tmp/adou-smoke/clip.mp4'),
     gone: await window.playout.showItemInFolder('/tmp/adou-smoke/gone.mp4'),
@@ -2999,7 +3047,7 @@ async function main() {
     native154.status.native.diagnosticLog.includes('native-diagnostic.log') &&
     native154.pending === 'pending' && native154.healthy === 'healthy' &&
     native154.fallback === 'fallback' &&
-    native154.version.includes('0.20.3'),
+    native154.version.includes('0.20.4'),
     JSON.stringify(native154));
   await shot('02-v0.19原生芯不黑屏.png');
   await shot('01-主界面全景.png');

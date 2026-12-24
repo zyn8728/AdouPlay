@@ -318,6 +318,7 @@
   state.takeCounter = 0;
   state.blackout = false;
   state.selectedPresetId = state.previewSceneId || null; // 清单100 单击只选中
+  state.presetParamsOnly = false; // 单击未播预案：参数只显示名称/快捷键/播完动作
   state.canvasPaused = false;  // 画布传输暂停（预编时只停画布）
   state.programPaused = false; // 输出传输暂停：暂停必静音（监视+输出窗口全停）
   state.locked = false;
@@ -1841,6 +1842,7 @@
   }
   /** 选中状态一处更新：图层列表/参数面板/状态栏/选中框永远一致 */
   function selectLayer(id) {
+    state.presetParamsOnly = false;
     state.selectedLayerId = id;
     renderLayers();
     renderLayerProps();
@@ -2184,27 +2186,42 @@
     }
     advancePreset(1, true, '图层播完');
   }
-  /** 设置画布图层播完动作（右键/参数面板共用）；实时同图层同步节目，
-      但不改存好的预案（预案成品规则，更新预案才写入）。 */
-  function setCanvasLayerEndAction(layer, type, targetId) {
+  /** 设置播完动作（右键/参数面板共用）：改完自动保存到预案，
+      不用再点更新预案；只写播完动作相关字段，画布其它未保存
+      修改不带进预案。scene 给定=改那个预案的图层（单击未播
+      预案时），不给=画布图层所属预案。 */
+  function setCanvasLayerEndAction(layer, type, targetId, scene) {
     if (!layer) return;
     scheduleHistory();
     L.setLayerEndAction(layer, type, targetId || '');
     if (layer.type === 'image' && type !== 'freeze' && !(layer.staySec > 0)) {
       layer.staySec = 60; // 选了跳转默认停留 1 分钟，参数面板可改分:秒
     }
-    if (state.settings.realtime) {
+    if (type === 'loop') { layer.playMode = 'loop'; layer.loop = true; }
+    else if (layer.playMode === 'loop') { layer.playMode = 'once'; layer.loop = false; }
+    // 自动保存到预案本体（同 id 图层）
+    const savedScene = scene || sourceScene();
+    const savedLayer = savedScene && savedScene.layers.find((l) => l.id === layer.id);
+    if (savedLayer && savedLayer !== layer) {
+      L.setLayerEndAction(savedLayer, type, targetId || '');
+      savedLayer.staySec = layer.staySec;
+      savedLayer.playMode = layer.playMode;
+      savedLayer.loop = layer.loop;
+    }
+    if (state.settings.realtime && !scene) {
       const pl = state.programSnapshot.layers.find((l) => l.id === layer.id);
       if (pl) {
         L.setLayerEndAction(pl, type, targetId || '');
         pl.staySec = layer.staySec;
+        pl.playMode = layer.playMode; pl.loop = layer.loop;
       }
     }
-    touch(); renderMonitors(); renderLayerProps();
+    touch({ realtime: !!scene ? false : undefined });
+    renderPresets(); renderMonitors(); renderLayerProps();
     const names = { next: '切下一个预案', goto: '跳指定预案', loop: '循环', freeze: '定格' };
     setStatus('「' + (layer.name || '图层') + '」' +
       (layer.type === 'image' ? '停留到时' : '播完') + '：' + (names[type] || type) +
-      '（保存/更新预案后存进预案）。');
+      (savedScene ? '，已自动保存到预案「' + savedScene.name + '」。' : '。'));
   }
   function layerEndActionMenuItems(layer) {
     const ea = L.layerEndAction(layer);
@@ -4335,6 +4352,7 @@
     resetSceneTimers(state.previewScene);
     state.previewSceneId = scene.id;
     state.selectedPresetId = scene.id;
+    state.presetParamsOnly = false;
     state.selectedLayerId = null;
     if (!state.settings.realtime) {
       // 清单82：预编点预案不自动播放，停在入点排版/存预案
@@ -4361,7 +4379,12 @@
   function selectPresetOnly(scene) {
     if (!scene) return;
     state.selectedPresetId = scene.id;
+    // 单击未播出的预案：参数只显示媒体名称/快捷键/播完动作，
+    // 隐藏基础参数以下；点正在播的预案恢复完整参数。
+    state.presetParamsOnly = scene.id !== state.programSceneId &&
+      scene.id !== state.previewSceneId;
     renderPresets();
+    renderLayerProps();
     syncV5Chrome();
     setStatus('已选中预案「' + scene.name +
       '」：画布与输出保持一致；双击播出，要编辑切到预编模式。');
@@ -5266,6 +5289,82 @@
 
   function renderLayerProps() {
     const box = $('layer-props');
+    // 单击未播出的预案：参数只显示媒体名称/快捷键/播完动作，
+    // 基础参数以下全部隐藏（改播完动作自动保存到该预案）。
+    const selScene = selectedScene();
+    if (state.presetParamsOnly && selScene &&
+        selScene.id !== state.previewSceneId) {
+      const layer = (L.mainVideoLayer && L.mainVideoLayer(selScene)) ||
+        selScene.layers.find((l) => l.type === 'image' || l.type === 'audio') ||
+        selScene.layers[0] || null;
+      const idx = state.scenes.indexOf(selScene);
+      const ea = layer ? L.layerEndAction(layer) : { type: 'loop', targetId: '' };
+      const target = ea.type === 'goto'
+        ? state.scenes.find((sc) => sc.id === ea.targetId) : null;
+      const nextScene = state.scenes.length
+        ? state.scenes[(idx + 1) % state.scenes.length] : null;
+      const summary = ea.type === 'loop' ? '循环播放'
+        : ea.type === 'freeze' ? '播完定格'
+        : ea.type === 'next' ? ('切下一个' + (nextScene
+            ? '（' + (state.scenes.indexOf(nextScene) + 1) + ' · ' + nextScene.name + '）' : ''))
+        : ('跳到 ' + (target
+            ? (state.scenes.indexOf(target) + 1) + ' · ' + target.name : '未选预案'));
+      box.innerHTML =
+        '<div class="param-target preset-only-params">' +
+        '<div class="pt-row"><span class="pt-label">媒体名称：</span>' +
+          '<span class="pt-name" title="' + escapeHtml(layer ? layer.name : selScene.name) + '">' +
+          escapeHtml(layer ? layer.name : selScene.name) + '</span></div>' +
+        '<div class="pt-row"><span class="pt-label">快捷键：</span>' +
+          '<span class="pt-shortcut-value" id="lp-shortcut-value">' +
+          escapeHtml(selScene.shortcut ? L.shortcutBadgeText(selScene) : '未设置') + '</span>' +
+          '<button class="pt-small-btn" id="lp-shortcut-set">快捷键设置</button>' +
+          (selScene.shortcut
+            ? '<button class="pt-small-btn" id="lp-shortcut-clear">清除</button>' : '') +
+        '</div>' +
+        '<div class="pt-row"><span class="pt-label">播完动作：</span>' +
+          '<select id="lp-end-action">' +
+            '<option value="loop"' + (ea.type === 'loop' ? ' selected' : '') + '>循环播放</option>' +
+            '<option value="freeze"' + (ea.type === 'freeze' ? ' selected' : '') + '>播完定格</option>' +
+            '<option value="next"' + (ea.type === 'next' ? ' selected' : '') + '>切下一个预案</option>' +
+            '<option value="goto"' + (ea.type === 'goto' ? ' selected' : '') + '>跳到指定预案</option>' +
+          '</select></div>' +
+        (ea.type === 'goto'
+          ? '<div class="pt-row"><span class="pt-label">跳到：</span>' +
+            '<select id="lp-end-target">' +
+            state.scenes.map((sc, i) => '<option value="' + escapeHtml(sc.id) + '"' +
+              (ea.targetId === sc.id ? ' selected' : '') + '>' +
+              (i + 1) + ' · ' + escapeHtml(sc.name) + '</option>').join('') +
+            '</select></div>' : '') +
+        '<div class="pt-row"><span class="pt-label"></span>' +
+          '<span class="pt-end-summary" id="lp-end-summary">' +
+          escapeHtml((idx + 1) + ' · ' + selScene.name + '：' + summary) +
+          '</span></div></div>';
+      const on = (id, event, fn) => { const el = $(id); if (el) el.addEventListener(event, fn); };
+      on('lp-shortcut-set', 'click', () => {
+        capturePresetShortcut(selScene);
+        const poll = setInterval(() => {
+          if (!document.getElementById('shortcut-capture')) {
+            clearInterval(poll); renderLayerProps();
+          }
+        }, 200);
+      });
+      on('lp-shortcut-clear', 'click', () => {
+        L.assignShortcut(state.scenes, selScene.id, '');
+        renderPresets(); renderLayerProps(); touch({ realtime: false });
+      });
+      on('lp-end-action', 'change', (e) => {
+        if (!layer) return;
+        const type = e.target.value;
+        const targetId = type === 'goto'
+          ? (L.layerEndAction(layer).targetId ||
+             (state.scenes[0] && state.scenes[0].id) || '') : '';
+        setCanvasLayerEndAction(layer, type, targetId, selScene);
+      });
+      on('lp-end-target', 'change', (e) => {
+        if (layer) setCanvasLayerEndAction(layer, 'goto', e.target.value, selScene);
+      });
+      return;
+    }
     const layer = selectedLayer();
     if (!layer) {
       box.innerHTML = '<div class="empty-note">在画布里点选一个图层。</div>';
@@ -5524,13 +5623,9 @@
         ? (L.layerEndAction(layer).targetId ||
            (state.scenes[0] && state.scenes[0].id) || '') : '';
       setCanvasLayerEndAction(layer, type, targetId);
-      if (type === 'loop') { layer.playMode = 'loop'; layer.loop = true; }
-      else if (layer.playMode === 'loop') { layer.playMode = 'once'; layer.loop = false; }
-      renderPresets();
     });
     on('lp-end-target', 'change', (e) => {
       setCanvasLayerEndAction(layer, 'goto', e.target.value);
-      renderPresets();
     });
     on('lp-continue', 'change', (e) => { layer.restartOnTake = !e.target.checked; touch(); });
     on('lp-play-mode', 'change', (e) => {
@@ -5998,11 +6093,7 @@
       setStatus('转场时长已设为 ' + (ms / 1000).toFixed(1) + ' 秒。');
     });
   }
-  $('btn-settings').addEventListener('click', () => {
-    syncSettingsUI();
-    renderMidiActions();
-    $('settings-modal').classList.remove('hidden');
-  });
+  $('btn-settings').addEventListener('click', openSettings);
   $('btn-settings-close').addEventListener('click', () => {
     midiLearningAction = null;
     $('settings-modal').classList.add('hidden');
@@ -6018,6 +6109,7 @@
   }
   function renderMidiActions() {
     const box = $('midi-actions');
+    if (!box) return; // MIDI 控制区已删
     box.innerHTML = '';
     MIDI_ACTIONS.forEach(([action, label]) => {
       const row = document.createElement('div');
@@ -6114,7 +6206,7 @@
       ? 'MIDI 已启用。为动作点「学习」后按下控制器按键即可绑定；绑定会保存在工程设置里。'
       : 'MIDI 已启用，但没有输入设备。';
   }
-  $('btn-midi-enable').addEventListener('click', async () => {
+  if ($('btn-midi-enable')) $('btn-midi-enable').addEventListener('click', async () => {
     if (!navigator.requestMIDIAccess) {
       $('midi-status').textContent =
         '当前环境不支持 Web MIDI（navigator.requestMIDIAccess 不可用），无法使用 MIDI 控制。';
@@ -6593,7 +6685,6 @@
   }
   function openSettings() {
     syncSettingsUI();
-    renderMidiActions();
     $('settings-modal').classList.remove('hidden');
   }
   function menuItems(name) {
@@ -6636,6 +6727,12 @@
   }
   document.querySelectorAll('.menu-item').forEach((btn) => {
     btn.addEventListener('click', () => {
+      // 设置点开直接进设置，不再弹子菜单
+      if (btn.dataset.menu === 'settings') {
+        hideMenuDropdown();
+        openSettings();
+        return;
+      }
       const dropdown = $('menu-dropdown');
       const wasOpen = btn.classList.contains('open');
       hideMenuDropdown();

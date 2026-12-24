@@ -79,5 +79,5 @@
     "test": "node test/logic.test.js",
     "build:native": "node scripts/build-native.js"
   },
-  "version": "0.20.3"
+  "version": "0.20.4"
 }
