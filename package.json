@@ -60,7 +60,8 @@
         "to": "libmpv",
         "filter": [
           "libmpv-2.dll",
-          "LICENSES.md"
+          "LICENSES.md",
+          "vulkan-1.dll"
         ]
       }
     ]
