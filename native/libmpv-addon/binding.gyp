@@ -1,0 +1,1 @@
+{"targets":[{"conditions":[["OS=='win'",{"defines":["WIN32_LEAN_AND_MEAN","NOMINMAX"],"libraries":["d3d11.lib","dxgi.lib"],"msvs_settings":{"VCCLCompilerTool":{"AdditionalOptions":["/std:c++17","/EHsc","/utf-8"]}}}],["OS!='win'",{"cflags_cc":["-std=c++17"]}]],"defines":["NAPI_VERSION=8"],"sources":["addon.cc"],"target_name":"adouplay_libmpv"}]}
