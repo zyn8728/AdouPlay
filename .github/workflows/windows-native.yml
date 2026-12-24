@@ -60,7 +60,7 @@ jobs:
       -  name:  Build  NSIS  installer
          shell:  pwsh
          run:  |
-           npx  electron-builder  --win  nsis  --prepackaged  dist/win-unpacked
+           npx  electron-builder  --win  nsis  --prepackaged  dist/win-unpacked  --publish  never
            $version  =  (Get-Content  package.json  |  ConvertFrom-Json).version
            $setup  =  "dist/AdouPlay-$version-Setup.exe"
            if  (-not  (Test-Path  $setup))  {  throw  "missing  $setup"  }
