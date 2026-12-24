@@ -240,7 +240,10 @@
     if (i < 0) return null;
     const copy = clone(layers[i]);
     copy.id = uid('layer');
-    copy.name = layers[i].name + ' 副本';
+    // 清单156 克隆：共用源图层同一份解码/进度，100%同步；
+    // 分开拖入同文件没有 cloneOf，仍是独立实例。
+    copy.cloneOf = layers[i].cloneOf || layers[i].id;
+    copy.name = layers[i].name + ' 克隆';
     copy.x += 40;
     copy.y += 40;
     layers.splice(i + 1, 0, copy);
@@ -1718,7 +1721,7 @@
      半透明、播放列表图层不接管，仍走原芯，避免原型期画面错位。
      ============================================================ */
   function mpvLayerEligible(layer) {
-    if (!layer || layer.type !== 'video' || !layer.visible || !layer.src) {
+    if (!layer || layer.cloneOf || layer.type !== 'video' || !layer.visible || !layer.src) {
       return false;
     }
     if (Math.abs(Number(layer.rotation) || 0) > 0.001) return false;
@@ -1736,7 +1739,7 @@
      羽化/滤镜全由画布合成，原生芯只管解一份出帧，所以资格比
      mpv 子窗口宽。播放列表仍原芯（多素材切换逻辑在渲染器）。 */
   function nativeLayerEligible(layer) {
-    return !!(layer && layer.type === 'video' && layer.visible && layer.src);
+    return !!(layer && !layer.cloneOf && layer.type === 'video' && layer.visible && layer.src);
   }
   function nativeEligibleLayerIds(scene) {
     return ((scene && scene.layers) || [])

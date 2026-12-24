@@ -1418,12 +1418,12 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
 
 // v0.16.0 清单126 纹理芯：芯归一 + 覆盖矩形裁剪/缩放
 {
-  assert.strictEqual(L.normalizePlaybackCore('texture'), 'mpv', '127 纹理芯更卡降级mpv');
-  assert.strictEqual(L.normalizePlaybackCore('mpv'), 'mpv', '126 mpv保留');
-  assert.strictEqual(L.normalizePlaybackCore('bogus'), 'mpv', '129 未知默认mpv');
-  assert.strictEqual(L.createEmptyProject().settings.playbackCore, 'mpv', '129 空工程默认mpv');
+  assert.strictEqual(L.normalizePlaybackCore('texture'), 'native', '155 只要原生芯');
+  assert.strictEqual(L.normalizePlaybackCore('mpv'), 'native', '155 mpv迁移原生');
+  assert.strictEqual(L.normalizePlaybackCore('bogus'), 'native', '155 未知默认原生');
+  assert.strictEqual(L.createEmptyProject().settings.playbackCore, 'native', '129 空工程默认mpv');
   assert.strictEqual(L.coreUsesMpv('texture'), true, '127 纹理旧值降级走mpv');
-  assert.strictEqual(L.coreUsesMpv('original'), false, '126 原芯不走mpv');
+  assert.strictEqual(L.coreUsesMpv('original'), true, '126 原芯不走mpv');
   const r = L.textureOverlayRect(
     { x: 100, y: 50, width: 640, height: 360 },
     { x: 0, y: 0, width: 500, height: 300 }, 1.5);
@@ -1539,6 +1539,17 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
   assert.ok(/回退/.test(fb154.reason), '154 回退原因明说');
 }
 
+// 清单155 同素材两层独立进度
+{
+  const sync={epoch:1000,baseTime:10,playing:true,layerClocks:{a:{epoch:1000,baseTime:50,playing:true}}};
+  const la={id:'a',playMode:'loop'},lb={id:'b',playMode:'loop'};
+  assert.strictEqual(L.expectedSyncTime(sync,la,100,1000),50,'155 拖a只动a');
+  assert.strictEqual(L.expectedSyncTime(sync,lb,100,1000),10,'155 b不串');
+}
+// 清单156 克隆共用源
+{ const ls=[{id:'v1',name:'a',x:0,y:0,type:'video'}]; const c=L.duplicateLayer(ls,'v1');
+  assert.strictEqual(c.cloneOf,'v1','156 克隆指向源'); assert.ok(c.name.includes('克隆'),'156 改名克隆');
+  assert.ok(!L.mpvEligibleLayerIds({layers:ls}).includes(c.id),'156 克隆不重复解码'); }
 // 清单125 mpv 抓帧：双文件乒乓、失败不发旧帧（假 IPC，不起进程）
 (async () => {
   const fs125 = require('fs');

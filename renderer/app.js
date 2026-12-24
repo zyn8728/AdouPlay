@@ -231,7 +231,7 @@
       { realtime: true, autoWriteback: false, blackoutMute: true,
         blackoutNoEdit: true, blackoutAutoExit: true, transitionType: 'fade',
         midiMappings: {},
-        allowMultiAudio: false, playbackCore: 'mpv',
+        allowMultiAudio: false, playbackCore: 'native',
         outputBrightness: 0, outputContrast: 0, outputVolume: 80,
         dismissedOutputs: [], dismissedScreenOutputs: [] },
       p.settings || {});
@@ -280,7 +280,7 @@
           // 清单129 默认 mpv：旧设置没确认过新默认就切 mpv 一次，
           // 之后用户在设置里改原芯会记住（playbackCoreDefaultV2）。
           if (saved.playbackCoreDefaultV2 !== true) {
-            project.settings.playbackCore = 'mpv';
+            project.settings.playbackCore = 'native';
             project.settings.playbackCoreDefaultV2 = true;
           }
           project.settings.playbackCore =
@@ -2103,7 +2103,7 @@
         ...(['video', 'image', 'playlist'].includes(layer.type)
           ? [...layerEndActionMenuItems(layer), { divider: true }] : []),
         { label: '打开文件位置', action: () => openLayerFileLocation(layer) },
-        { label: '复制图层', shortcut: 'Ctrl+D', action: () => duplicateSelectedLayer() },
+        { label: '克隆图层', shortcut: 'Ctrl+D', action: () => duplicateSelectedLayer() },
         { label: (layer.keepAspect ? '✓ ' : '') + '保持比例', action: () => {
             // v0.6.0：不动框，画面在框内保持原始比例完整显示（留边）
             L.applyKeepAspect(layer, !layer.keepAspect);
@@ -2329,12 +2329,19 @@
 
   /* v0.9.0 清单63 统一帧同步时钟：播出重启/快进/暂停恢复时打点，
      各输出窗口按同一墙钟对齐（同窗口多屏更进一步只解码一份）。 */
-  function stampSyncClock(baseTime) {
-    state.syncClock = {
+  function stampSyncClock(baseTime, layerId) {
+    const clock = {
       epoch: Date.now(),
       baseTime: Math.max(0, Number(baseTime) || 0),
       playing: !state.programPaused && !state.blackout,
     };
+    if (layerId) {
+      if (!state.syncClock) state.syncClock = { ...clock, layerClocks: {} };
+      if (!state.syncClock.layerClocks) state.syncClock.layerClocks = {};
+      state.syncClock.layerClocks[layerId] = clock; // 只动这一路
+    } else {
+      state.syncClock = { ...clock, layerClocks: {} };
+    }
   }
   function pushProgram(restartVideos) {
     if (restartVideos) {
@@ -2367,12 +2374,10 @@
         // v0.15.0 mpv 原型：芯选择 + 接管图层（输出窗口据此停原芯解码）
         // 清单126 texture 输出同走 mpv，主进程据 textureCore 镜像预览
         // 清单128 mpv 不可用时直接原芯输出，绝不先藏画面等 mpv 黑屏
-        playbackCore: L.coreUsesMpv(state.settings.playbackCore) &&
-          state.mpvAvailable !== false ? 'mpv' : 'original',
+        playbackCore: 'native',
         textureCore: false, // 清单127 纹理芯隐藏降级，不再镜像
         coreEpoch: state.coreEpoch || 0,
-        mpvLayerIds: L.coreUsesMpv(state.settings.playbackCore) &&
-          state.mpvAvailable !== false
+        mpvLayerIds: true
           ? [...new Set([...(L.mpvEligibleLayerIds
               ? L.mpvEligibleLayerIds(state.programSnapshot) : []),
             ...(L.nativeEligibleLayerIds
@@ -5767,7 +5772,7 @@
       pushProgram(!!hasProgram && !state.blackout);
       renderMonitors();
       touch({ realtime: false });
-      setStatus(state.settings.playbackCore === 'mpv'
+      setStatus(state.settings.playbackCore === 'native'
         ? '播放芯已切 mpv（默认）：输出自动重建并重播当前预案，mpv 起不来自动回原芯不黑屏。'
         : '播放芯已切回原芯：输出自动重建并重播当前预案。');
       syncSettingsUI();
@@ -6568,15 +6573,16 @@
      报告、当前时间取统一主时钟（与输出同帧），不靠本地元素。 */
   function sharedProgress(layer) {
     if (!layer) return null;
-    const nativeFrame = nativeHealthyIds().has(layer.id)
-      ? state.nativeFrames.get(layer.id) : null;
-    if (!nativeFrame && !mpvSharedEchoIds().has(layer.id)) return null;
-    const frame = nativeFrame || state.mpvSharedFrames.get(layer.id);
+    const srcId = layer.cloneOf || layer.id;
+    const nativeFrame = nativeHealthyIds().has(srcId)
+      ? state.nativeFrames.get(srcId) : null;
+    if (!nativeFrame && !mpvSharedEchoIds().has(srcId)) return null;
+    const frame = nativeFrame || state.mpvSharedFrames.get(srcId);
     const duration = frame && Number(frame.duration) || 0;
     if (!(duration > 0)) return null;
     let current = null;
     if (state.syncClock && state.syncClock.playing && L.expectedSyncTime) {
-      current = L.expectedSyncTime(state.syncClock, layer, duration, Date.now());
+      current = L.expectedSyncTime(state.syncClock, {...layer, id: srcId}, duration, Date.now());
     }
     if (current == null) {
       current = frame.timePos != null ? Number(frame.timePos)
@@ -6746,8 +6752,8 @@
       if (target != null) {
         state.seekCounter = (state.seekCounter || 0) + 1;
         state.seekTime = target;
-        state.seekLayerId = layer.id;
-        stampSyncClock(target - (layer.trimIn || 0));
+        state.seekLayerId = layer.cloneOf || layer.id;
+        stampSyncClock(target - (layer.trimIn || 0), layer.cloneOf || layer.id);
         pushProgram(false);
       }
     } else {

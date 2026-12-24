@@ -72,7 +72,7 @@
     function isSlaveVideo(layer) {
       const ids = currentOptions.slaveVideoLayerIds;
       return !!(layer && layer.type === 'video' && ids &&
-        (typeof ids.has === 'function' ? ids.has(layer.id) : ids.includes(layer.id)));
+        (typeof ids.has === 'function' ? ids.has(layer.cloneOf||layer.id) : ids.includes(layer.cloneOf||layer.id)));
     }
     /** 清单154 原生纹理芯图层：healthy=已确认真帧可接管；
         pending=确认中，canvas 先藏着画、旧芯画面照常显示不黑。 */
@@ -80,8 +80,9 @@
       if (!layer || layer.type !== 'video') return '';
       const has = (ids) => !!(ids &&
         (typeof ids.has === 'function' ? ids.has(layer.id) : ids.includes(layer.id)));
-      if (has(currentOptions.nativeVideoLayerIds)) return 'healthy';
-      if (has(currentOptions.nativePendingLayerIds)) return 'pending';
+      const src={id:layer.cloneOf||layer.id}; const hasSrc=(ids)=>!!(ids&&(typeof ids.has==='function'?ids.has(src.id):ids.includes(src.id)));
+      if (hasSrc(currentOptions.nativeVideoLayerIds)) return 'healthy';
+      if (hasSrc(currentOptions.nativePendingLayerIds)) return 'pending';
       return '';
     }
     function ensureNativeCanvas(el, layer) {
@@ -89,12 +90,12 @@
       if (!cv) {
         cv = document.createElement('canvas');
         cv.className = 'native-texture-canvas';
-        cv.dataset.nativeLayerId = layer.id;
+        cv.dataset.nativeLayerId = layer.cloneOf || layer.id;
         cv.style.cssText = 'position:absolute;left:0;top:0;display:block;pointer-events:none;';
         const black = el.querySelector('.stage-blackout-layer');
         if (black) el.insertBefore(cv, black); else el.appendChild(cv);
       }
-      cv.dataset.nativeLayerId = layer.id;
+      cv.dataset.nativeLayerId = layer.cloneOf || layer.id;
       return cv;
     }
     function effVolume(layer) {
