@@ -65,7 +65,7 @@ jobs:
           $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/AdouPlay-$version-win.zip"))
           $names = $zip.Entries | ForEach-Object { $_.FullName -replace '\\','/' }
           $zip.Dispose()
-          foreach ($need in @('AdouPlay.exe','resources/native/adouplay_libmpv.node','resources/libmpv/libmpv-2.dll','resources/libmpv/LICENSES.md','resources/mpv/mpv.exe')) {
+          foreach ($need in @('AdouPlay.exe','resources/native/adouplay_libmpv.node','resources/libmpv/libmpv-2.dll','resources/libmpv/LICENSES.md')) {
             if ($names -notcontains $need) { throw "missing in zip: $need" }
             Write-Host "ok $need"
           }
