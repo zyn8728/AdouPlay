@@ -2607,10 +2607,10 @@
   /** 清单127-129 播放芯归一：默认 mpv；纹理芯真机更卡已隐藏，
       旧 texture 值自动降级 mpv（抓帧预览）；只有明确选原芯才原芯。 */
   function normalizePlaybackCore(v) {
-    return 'native'; // 清单155 只要原生芯，旧设置一律迁移
+    return v === 'mpv' ? 'mpv' : 'native'; // 清单161 默认原生芯，其次MPV
   }
   function coreUsesMpv(v) {
-    return true; // 原生芯唯一
+    return v === 'mpv' || v === 'native';
   }
   /** 清单130 mpv 真出画面判定：file-loaded 不算出画面（vo 黑/
       子窗口被盖时它照样发）。必须同时有 vo、视频参数、播放

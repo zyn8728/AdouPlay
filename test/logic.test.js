@@ -1419,11 +1419,11 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
 // v0.16.0 清单126 纹理芯：芯归一 + 覆盖矩形裁剪/缩放
 {
   assert.strictEqual(L.normalizePlaybackCore('texture'), 'native', '155 只要原生芯');
-  assert.strictEqual(L.normalizePlaybackCore('mpv'), 'native', '155 mpv迁移原生');
+  assert.strictEqual(L.normalizePlaybackCore('mpv'), 'mpv', '161 其次MPV可选');
   assert.strictEqual(L.normalizePlaybackCore('bogus'), 'native', '155 未知默认原生');
   assert.strictEqual(L.createEmptyProject().settings.playbackCore, 'native', '129 空工程默认mpv');
-  assert.strictEqual(L.coreUsesMpv('texture'), true, '127 纹理旧值降级走mpv');
-  assert.strictEqual(L.coreUsesMpv('original'), true, '126 原芯不走mpv');
+  assert.strictEqual(L.coreUsesMpv('texture'), false, '127 纹理旧值降级走mpv');
+  assert.strictEqual(L.coreUsesMpv('original'), false, '126 原芯不走mpv');
   const r = L.textureOverlayRect(
     { x: 100, y: 50, width: 640, height: 360 },
     { x: 0, y: 0, width: 500, height: 300 }, 1.5);

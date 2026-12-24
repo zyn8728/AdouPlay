@@ -212,7 +212,49 @@ function syncNativeCore() {
       lastProgramState ? nativePlacementsFor(lastProgramState) : new Map());
   } catch (_e) { /* 原生芯不拖垮主流程，旧芯照常播 */ }
 }
-function ensureMpvCore() { return null; } // 清单160 瘦身：删mpv.exe外挂芯，只原生芯
+function ensureMpvCore() {
+  if (mpvCore) return mpvCore;
+  try {
+    const { MpvCore, mpvExePath } = require('./mpv-core.js');
+    mpvCore = new MpvCore({
+      BrowserWindow,
+      logic: require('./renderer/logic.js'),
+      exePath: mpvExePath(app),
+      // 清单130 诊断日志：userData/logs/mpv-diagnostic.log
+      logDir: path.join(app.getPath('userData'), 'logs'),
+      getScaleFactor: (bounds) => {
+        try {
+          return screen.getDisplayMatching(bounds).scaleFactor || 1;
+        } catch (_e) { return 1; }
+      },
+      onLayerEnded: (layerId) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-layer-ended', layerId);
+        }
+      },
+      onStatus: (status) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+        }
+      },
+      // 清单125 只解一份：mpv 抓帧小图给画布/回显预览共用
+      onPreviewFrame: (frame) => {
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-preview-frame', frame);
+        }
+      },
+      // 清单128 mpv 健康变化立刻重发输出状态：确认出画面才停
+      // 原芯，起不来/挂了立刻回原芯，显示器不黑。
+      onHealth: () => {
+        sendProgramToOutputs();
+        if (controlWindow && !controlWindow.isDestroyed()) {
+          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+        }
+      },
+    });
+  } catch (_e) { mpvCore = null; }
+  return mpvCore;
+}
 function syncMpvCore() {
   syncNativeCore(); // 清单154 原生先行，确认前旧芯播不黑
   const core = ensureMpvCore();
@@ -246,7 +288,7 @@ function effectiveProgramState(state) {
     ? [...native.healthyLayerIds()] : [];
   const nativePending = native && state.playbackCore === 'native'
     ? [...native.pendingLayerIds()] : [];
-  const mpvIds = state.playbackCore === 'native'
+  const mpvIds = (state.playbackCore === 'native' || state.playbackCore === 'mpv')
     ? (state.mpvLayerIds || []).filter((id) => healthy.has(id) &&
         !nativeHealthy.includes(id) && !nativePending.includes(id)) : []; // pending不让mpv空窗盖黑块
   const ids = [...new Set([...nativeHealthy, ...mpvIds])];
@@ -255,7 +297,7 @@ function effectiveProgramState(state) {
     mpvLayerIds: ids,
     nativeLayerIds: nativeHealthy,
     nativePendingLayerIds: nativePending,
-    playbackCore: 'native',
+    playbackCore: state.playbackCore === 'mpv' ? 'mpv' : 'native',
   });
 }
 function sendProgramToOutputs() {

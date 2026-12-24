@@ -368,7 +368,7 @@
         audioEnabled: thisDisplayOwnsAudio && sliceIndex === 0,
         // v0.15.0 mpv 原型接管的视频图层：原芯停解码隐藏，画面由
         // mpv 子窗口直出（少一路 Chromium 4K 解码是换芯目的）
-        slaveVideoLayerIds: state.playbackCore === 'native'
+        slaveVideoLayerIds: (state.playbackCore === 'native' || state.playbackCore === 'mpv')
           ? (state.mpvLayerIds || []) : [],
         // 清单154 原生纹理：healthy 显形接管，pending 藏着画确认，
         // 旧芯画面照常显示，确认失败也绝不黑
@@ -465,7 +465,7 @@
       screenViews.forEach((view) => {
         view.wrapEl.querySelectorAll('video,audio').forEach((el) => {
           const host = el.closest('[data-layer-id]');
-          const mpvOwned = lastState.playbackCore === 'native' && host &&
+          const mpvOwned = (lastState.playbackCore === 'native' || lastState.playbackCore === 'mpv') && host &&
             (lastState.mpvLayerIds || []).includes(host.dataset.layerId);
           if (!mpvOwned && el.paused && el.getAttribute('src') &&
               el.dataset.frameSync !== 'slave') {

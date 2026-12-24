@@ -2374,7 +2374,7 @@
         // v0.15.0 mpv 原型：芯选择 + 接管图层（输出窗口据此停原芯解码）
         // 清单126 texture 输出同走 mpv，主进程据 textureCore 镜像预览
         // 清单128 mpv 不可用时直接原芯输出，绝不先藏画面等 mpv 黑屏
-        playbackCore: 'native',
+        playbackCore: L.normalizePlaybackCore(state.settings.playbackCore),
         textureCore: false, // 清单127 纹理芯隐藏降级，不再镜像
         coreEpoch: state.coreEpoch || 0,
         mpvLayerIds: true
@@ -5793,8 +5793,8 @@
       renderMonitors();
       touch({ realtime: false });
       setStatus(state.settings.playbackCore === 'native'
-        ? '播放芯已切 mpv（默认）：输出自动重建并重播当前预案，mpv 起不来自动回原芯不黑屏。'
-        : '播放芯已切回原芯：输出自动重建并重播当前预案。');
+        ? '播放芯已切原生芯（默认）：输出自动重建并重播当前预案，确认真帧才接管不黑屏。'
+        : '播放芯已切 MPV：输出自动重建并重播当前预案，起不来自动回退不黑屏。');
       syncSettingsUI();
     });
   }

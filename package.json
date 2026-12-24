@@ -8,7 +8,8 @@
       "renderer/**/*",
       "build/icon.png",
       "package.json",
-      "native-core.js"
+      "native-core.js",
+      "mpv-core.js"
     ],
     "nsis": {
       "allowToChangeInstallationDirectory": true,
@@ -32,13 +33,6 @@
     ],
     "extraResources": [
       {
-        "from": "native",
-        "to": "native",
-        "filter": [
-          "dwm-thumbnail-helper.cs"
-        ]
-      },
-      {
         "from": "native/libmpv-addon/build/Release",
         "to": "native",
         "filter": [
@@ -53,8 +47,21 @@
           "LICENSES.md",
           "vulkan-1.dll"
         ]
+      },
+      {
+        "from": "vendor/mpv",
+        "to": "mpv",
+        "filter": [
+          "mpv.exe",
+          "LICENSES.md"
+        ]
       }
-    ]
+    ],
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
+    "compression": "maximum"
   },
   "description": "AdouPlay：图片和视频播放，扩展显示播放",
   "devDependencies": {
@@ -73,5 +80,5 @@
     "test": "node test/logic.test.js",
     "build:native": "node scripts/build-native.js"
   },
-  "version": "0.20.0"
+  "version": "0.20.1"
 }

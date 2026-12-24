@@ -303,8 +303,12 @@
       <input type="checkbox" id="toggle-realtime" class="hidden">
       <label class="settings-row"><input type="checkbox" id="set-allow-multi-audio">
         <span>允许多路声音<small>默认关：多个视频/音乐只有一个有声音（主声音），点图层旁喇叭切换；打开后可多路同时出声</small></span></label>
-      <div class="settings-row"><span>播放芯：原生芯
-        <small id="mpv-status-text">只要原生芯：libmpv 只解一份，共享纹理分输出/画布/回显；确认出真帧才切换，绝不黑屏。</small></span></div>
+      <div class="settings-row settings-select-row"><span>播放芯
+        <small id="mpv-status-text">默认原生芯，其次 MPV；确认出真帧才切换，绝不黑屏。</small></span>
+        <select id="set-playback-core">
+          <option value="native">原生芯（默认）</option>
+          <option value="mpv">MPV</option>
+        </select></div>
       <div class="prop-section">转场</div>
       <div class="settings-row settings-select-row"><span>特效类型
         <small>切预案时大屏与监视器一起淡入淡出；直切为立即切换</small></span>
