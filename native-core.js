@@ -286,7 +286,7 @@ class NativeCore {
       (this.lastError ? ' error=' + this.lastError : '') + ' ---');
     this.watchTimer = setInterval(() => this.watchdog(), 500);
     if (this.watchTimer.unref) this.watchTimer.unref();
-    this.calibrateTimer = setInterval(() => this.calibrateAll(), 1000);
+    this.calibrateTimer = setInterval(() => this.calibrateAll(), 250);
     if (this.calibrateTimer.unref) this.calibrateTimer.unref();
   }
 
@@ -390,6 +390,11 @@ class NativeCore {
       if (!inst.placement.playing || inst.state.transportPaused ||
           inst.state.blackout || !inst.state.sync || !inst.state.sync.playing) {
         inst.setProp('speed', 1);
+        const p0 = Number(inst.getProp('time-pos'));
+        const d0 = Number(inst.getProp('duration'));
+        if (Number.isFinite(p0) && d0 > 0) this.onFrameInfo({
+          layerId: inst.layerId, timePos: p0, duration: d0,
+          healthy: inst.healthy, at: Date.now() });
         continue;
       }
       const pos = Number(inst.getProp('time-pos'));

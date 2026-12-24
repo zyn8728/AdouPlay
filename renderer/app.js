@@ -6580,15 +6580,19 @@
     const frame = nativeFrame || state.mpvSharedFrames.get(srcId);
     const duration = frame && Number(frame.duration) || 0;
     if (!(duration > 0)) return null;
+    // 清单157 进度跟实际视频走：以原生芯上报的真实 timePos 为准，
+    // 加上报后流逝时间平滑；克隆组共用源层同一进度。
     let current = null;
-    if (state.syncClock && state.syncClock.playing && L.expectedSyncTime) {
+    if (frame.timePos != null && Number.isFinite(Number(frame.timePos))) {
+      current = Number(frame.timePos);
+      if (!state.programPaused && frame.at) {
+        current += Math.max(0, (Date.now() - frame.at) / 1000);
+      }
+      if (current > duration) current = duration;
+    } else if (state.syncClock && state.syncClock.playing && L.expectedSyncTime) {
       current = L.expectedSyncTime(state.syncClock, {...layer, id: srcId}, duration, Date.now());
     }
-    if (current == null) {
-      current = frame.timePos != null ? Number(frame.timePos)
-        : (layer.trimIn || 0) +
-          ((state.syncClock && state.syncClock.baseTime) || 0);
-    }
+    if (current == null) current = layer.trimIn || 0;
     current = Math.max(0, Math.min(duration, current));
     return { layer: layer, el: { paused: !!state.programPaused },
       current: current, duration: duration,
