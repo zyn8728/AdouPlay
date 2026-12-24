@@ -11,6 +11,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -325,9 +326,11 @@ struct Player {
         return false;
       }
     }
-    // Multithread protection: decoder thread + render thread share device
-    ComPtr<ID3D11Multithread> mt;
-    if (SUCCEEDED(context.As(&mt))) mt->SetMultithreadProtected(TRUE);
+    // Multithread protection: decoder thread + render thread share device.
+    // The interface is ID3D10Multithread (there is no ID3D11Multithread);
+    // it is queried from the device, not the immediate context.
+    ComPtr<ID3D10Multithread> mt;
+    if (SUCCEEDED(device.As(&mt))) mt->SetMultithreadProtected(TRUE);
     D3D11_QUERY_DESC qd{};
     qd.Query = D3D11_QUERY_EVENT;
     device->CreateQuery(&qd, &fence_query);
