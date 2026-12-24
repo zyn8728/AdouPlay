@@ -52,9 +52,9 @@ Write-Host "libmpv-2.dll $dllSize bytes sha256 $dllHash"
 # 下载 LunarG 官方 Vulkan 运行时，解出 x64 vulkan-1.dll 随 libmpv 放。
 $vulkanDest = Join-Path $destDir 'vulkan-1.dll'
 try {
-  $vkInstaller = Join-Path $tmp 'VulkanRT-X64-Installer.exe'
-  Invoke-WebRequest -Uri 'https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime.zip' -OutFile $vkInstaller
-  & $sevenZip x $vkInstaller "-o$tmp\extract-vulkan" -y | Out-Null
+  $vkInstaller = Join-Path $tmp 'VulkanRT-X64-Components.zip'
+  Invoke-WebRequest -Uri 'https://vulkan.lunarg.com/sdk/download/1.4.363.0/windows/VulkanRT-X64-1.4.363.0-Components.zip' -OutFile $vkInstaller
+  Expand-Archive -Path $vkInstaller -DestinationPath (Join-Path $tmp 'extract-vulkan') -Force
   $vkDll = Get-ChildItem -Recurse (Join-Path $tmp 'extract-vulkan') -Filter 'vulkan-1.dll' |
     Where-Object { $_.FullName -match 'x64|64' } | Select-Object -First 1
   if (-not $vkDll) {
