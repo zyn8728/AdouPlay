@@ -2052,7 +2052,7 @@
       takeFadeMs: 500, fadeOutMs: 500,
       settings: { realtime: true, autoWriteback: false, blackoutMute: true,
         blackoutNoEdit: true, blackoutAutoExit: true, transitionType: 'fade',
-        allowMultiAudio: false, midiMappings: {}, playbackCore: 'mpv',
+        allowMultiAudio: false, midiMappings: {}, playbackCore: 'native',
         outputBrightness: 0, outputContrast: 0, outputVolume: 80 },
     };
   }
@@ -2515,6 +2515,10 @@
    * 非循环钳在区间末尾附近。
    */
   function expectedSyncTime(sync, layer, duration, nowMs) {
+    // 清单155 每图层独立时钟：同素材拖两次是两个实例，
+    // 拖一路进度只改那一路，不串另一路。
+    if (sync && layer && layer.id && sync.layerClocks &&
+        sync.layerClocks[layer.id]) sync = sync.layerClocks[layer.id];
     if (!sync || !sync.playing || !(duration > 0)) return null;
     const range = trimRange(layer || {}, duration);
     const start = range.start;
@@ -2600,10 +2604,10 @@
   /** 清单127-129 播放芯归一：默认 mpv；纹理芯真机更卡已隐藏，
       旧 texture 值自动降级 mpv（抓帧预览）；只有明确选原芯才原芯。 */
   function normalizePlaybackCore(v) {
-    return v === 'original' ? 'original' : 'mpv';
+    return 'native'; // 清单155 只要原生芯，旧设置一律迁移
   }
   function coreUsesMpv(v) {
-    return normalizePlaybackCore(v) === 'mpv';
+    return true; // 原生芯唯一
   }
   /** 清单130 mpv 真出画面判定：file-loaded 不算出画面（vo 黑/
       子窗口被盖时它照样发）。必须同时有 vo、视频参数、播放

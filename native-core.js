@@ -494,7 +494,7 @@ class NativeCore {
    */
   sync(state, placements) {
     const want = new Map();
-    if (this.available && state && state.playbackCore === 'mpv' &&
+    if (this.available && state && (state.playbackCore === 'native' || state.playbackCore === 'mpv') &&
         !state.blackout) {
       for (const [layerId, p] of placements.entries()) want.set(layerId, p);
     }

@@ -100,7 +100,7 @@ try {
             const ch = Math.max(2, Math.min(2160,
               Math.round((host ? host.clientHeight : cv.clientHeight) * dpr) ||
               frame.displayHeight || 2));
-            if (cv.width !== cw || cv.height !== ch) {
+            if (Math.abs(cv.width-cw)>2 || Math.abs(cv.height-ch)>2) {
               cv.width = cw; cv.height = ch;
             }
             const ctx = cv.getContext('2d');

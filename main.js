@@ -131,10 +131,11 @@ function ensureNativeCore() {
       logDir: path.join(app.getPath('userData'), 'logs'),
       getTargets: () => {
         const wins = [];
-        if (controlWindow && !controlWindow.isDestroyed()) wins.push(controlWindow);
+        // 清单155 输出先收帧，画布后收，显示器不再慢半拍
         for (const win of outputWindows.values()) {
           if (!win.isDestroyed()) wins.push(win);
         }
+        if (controlWindow && !controlWindow.isDestroyed()) wins.push(controlWindow);
         return wins;
       },
       onLayerEnded: (layerId) => {
@@ -283,20 +284,20 @@ function effectiveProgramState(state) {
   const core = ensureMpvCore();
   const healthy = core ? core.healthyLayerIds() : new Set();
   const native = ensureNativeCore();
-  const nativeHealthy = native && state.playbackCore === 'mpv'
+  const nativeHealthy = native && state.playbackCore === 'native'
     ? [...native.healthyLayerIds()] : [];
-  const nativePending = native && state.playbackCore === 'mpv'
+  const nativePending = native && state.playbackCore === 'native'
     ? [...native.pendingLayerIds()] : [];
-  const mpvIds = state.playbackCore === 'mpv'
+  const mpvIds = state.playbackCore === 'native'
     ? (state.mpvLayerIds || []).filter((id) => healthy.has(id) &&
-        !nativeHealthy.includes(id)) : [];
+        !nativeHealthy.includes(id) && !nativePending.includes(id)) : []; // pending不让mpv空窗盖黑块
   const ids = [...new Set([...nativeHealthy, ...mpvIds])];
   return Object.assign({}, state, {
     textureCore: false,
     mpvLayerIds: ids,
     nativeLayerIds: nativeHealthy,
     nativePendingLayerIds: nativePending,
-    playbackCore: ids.length ? 'mpv' : 'original',
+    playbackCore: 'native',
   });
 }
 function sendProgramToOutputs() {

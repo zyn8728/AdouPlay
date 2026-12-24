@@ -669,7 +669,7 @@ class MpvCore {
    */
   sync(state, outputWindows) {
     const want = new Map();
-    if (this.available && state && state.playbackCore === 'mpv' &&
+    if (this.available && state && state.playbackCore === 'native' &&
         !state.blackout) {
       for (const [displayId, win] of outputWindows.entries()) {
         if (!win || win.isDestroyed()) continue;
