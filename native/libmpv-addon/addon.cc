@@ -10,8 +10,16 @@
 #include <node_api.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
-#include <d3d10.h>
+// d3d10_1.h (ID3D10Multithread) must come before d3d11.h, otherwise
+// the Windows SDK headers raise C1189.
+#include <d3d10_1.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
