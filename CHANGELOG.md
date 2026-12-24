@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.19.0（2026-12-24）
+- 清单154 原生纹理芯：自写 Node-API addon（native/libmpv-addon）
+  动态加载 LGPL libmpv-2.dll，D3D11 render API 每图层只解
+  一份、画进三块轮换 DXGI 共享纹理，Electron sharedTexture
+  同一帧分画布/回显/各输出，不抓图、不回读、不重复解码。
+  Electron 升 41.10.7（sharedTexture 需要）。旋转/裁剪/
+  半透明/羽化/滤镜由画布合成，原生芯资格比 mpv 子窗口宽；
+  播放列表仍原芯。操作/界面/预案数据不变。
+- 不黑屏：原生芯确认出真画面（renderer 真正画出帧并回执）
+  之前旧芯照常播；4 秒未确认自动回退 mpv.exe 芯，mpv 也
+  起不来回原芯；接管后帧流断 4 秒同样回退。诊断日志
+  userData/logs/native-diagnostic.log。
+- 云端编译：.github/workflows/windows-native.yml 在 Windows
+  runner 下载 LGPL libmpv（校验 SHA-256）、编 addon、探针、
+  单测、打包、嵌图标、校验包内原生文件，发 artifact+Release。
+- 真机未验：六路 4K 流畅度、画布/回显/输出同帧、核显硬解
+  是否真接管（看设置里原生芯状态+诊断日志），以 Zhang
+  真机为准，不冒充已修好。
+
 ## 0.18.1（2026-12-23）
 - 清单148 拉一边对边不动：裁切只拉裁的那一边（裁左只横向
   拉伸、右边缘和上下不动；裁上只纵向拉伸、下边缘和左右
