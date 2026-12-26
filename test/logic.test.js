@@ -1561,6 +1561,160 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
 { const ls=[{id:'v1',name:'a',x:0,y:0,type:'video'}]; const c=L.duplicateLayer(ls,'v1');
   assert.strictEqual(c.cloneOf,'v1','156 克隆指向源'); assert.ok(c.name.includes('克隆'),'156 改名克隆');
   assert.ok(!L.mpvEligibleLayerIds({layers:ls}).includes(c.id),'156 克隆不重复解码'); }
+
+// ---- 本轮修复：cloneOf remap / crop margin 基准 / mpv clip+单声 /
+// normalize 畸形去重 / loop vs times-duration / 克隆时钟+trim 漂移 ----
+{
+  // duplicateScene / refreshLayerIds：cloneOf 必须指向新场景内的源
+  const srcScene = { id: 's1', name: '预案', soundLayerId: 'v1', layers: [
+    { id: 'v1', type: 'video', name: '源', src: 'file:///D:/a.mp4' },
+    { id: 'v2', type: 'video', name: '克隆', src: 'file:///D:/a.mp4', cloneOf: 'v1' },
+    { id: 'v3', type: 'video', name: '克隆的克隆', src: 'file:///D:/a.mp4', cloneOf: 'v2' },
+    { id: 'v4', type: 'video', name: 'stale', src: 'file:///D:/b.mp4', cloneOf: 'gone' },
+  ] };
+  const dup = L.duplicateScene(srcScene);
+  assert.strictEqual(dup.layers[1].cloneOf, dup.layers[0].id,
+    'duplicateScene cloneOf remap 到新源 id');
+  assert.strictEqual(dup.layers[2].cloneOf, dup.layers[0].id,
+    '克隆的克隆归一到根源');
+  assert.strictEqual(dup.layers[3].cloneOf, undefined,
+    '源不在场景内的 stale cloneOf 去掉');
+  assert.strictEqual(dup.soundLayerId, dup.layers[0].id);
+  const refreshed = L.refreshLayerIds(JSON.parse(JSON.stringify(srcScene)));
+  assert.strictEqual(refreshed.layers[1].cloneOf, refreshed.layers[0].id,
+    'refreshLayerIds cloneOf remap');
+  assert.notStrictEqual(refreshed.layers[0].id, 'v1');
+
+  // crop marginTop 基准：CSS margin % 按容器宽度，16:9 裁上 25%
+  // heightPct=133.3，纵移应为 (0.25/0.75)*(1080/1920)*100=18.75
+  const cropTop = L.cropBox({ width: 1920, height: 1080, cropUnit: 'px',
+    crop: { left: 0, right: 0, top: 270, bottom: 0 } });
+  assert.ok(Math.abs(cropTop.marginTopPct - (-18.75)) < 1e-9,
+    'crop marginTop 按宽度基准换算');
+  const cropLeft = L.cropBox({ width: 1920, height: 1080, cropUnit: 'px',
+    crop: { left: 480, right: 0, top: 0, bottom: 0 } });
+  assert.ok(Math.abs(cropLeft.marginLeftPct - (-100 / 3)) < 1e-9);
+
+  // loop vs times/duration：残留 endAction=loop 不能无限循环
+  assert.strictEqual(L.playEndDecision(
+    { playMode: 'times', playTimes: 2, endAction: { type: 'loop' } },
+    { playCount: 2 }), 'freeze', 'times 到次停，不被 endAction loop 劫持');
+  assert.strictEqual(L.playEndDecision(
+    { playMode: 'duration', playDurationSec: 10, endAction: { type: 'loop' } },
+    { playCount: 1, elapsedSec: 10 }), 'freeze', 'duration 到时停');
+  assert.strictEqual(L.playEndDecision(
+    { playMode: 'times', playTimes: 2, endAction: { type: 'next' } },
+    { playCount: 2 }), 'next', 'times 到次走 next');
+  const normTimes = L.normalizeLayer(
+    { id: 't1', type: 'video', playMode: 'times', playTimes: 2,
+      endAction: { type: 'loop' } }, canvas);
+  assert.strictEqual(normTimes.endAction.type, 'freeze',
+    'normalize 时 times+loop 冲突降定格');
+  assert.strictEqual(L.layerLoops(
+    { type: 'video', playMode: 'times', endAction: { type: 'loop' } }),
+    false);
+
+  // normalize 畸形 + 去重
+  const bad = L.normalizeProject({
+    canvas: { width: 'x', height: null },
+    media: [null, 'junk', { id: 'm1', name: 42, path: {}, type: 'bogus' },
+      { id: 'm1', name: 'dup', path: 'D:\\b.mp4' }],
+    scenes: [null, {
+      id: 'sc1', name: 'A', shortcut: 'Q', soundLayerId: 'gone',
+      layers: [null, 'junk',
+        { id: 'l1', type: 'video', src: 'file:///D:/a.mp4', width: 'x',
+          opacity: 9, volume: -1, items: 'no', crop: { left: -5 } },
+        { id: 'l1', type: 'video', src: 'file:///D:/a.mp4', cloneOf: 'l1' },
+        { id: 'l2', type: 'bogus-type', cloneOf: 'missing' },
+        { id: 'l3', type: 'video', src: 'file:///D:/a.mp4', cloneOf: 'l1' },
+      ],
+    }, { id: 'sc1', name: 'B', shortcut: 'q', layers: [] }],
+    screens: 'nope',
+    displayPorts: [{ id: 'p1', outputId: '2' }, { id: 'p1', outputId: '2' }],
+    settings: { outputVolume: 999, midiMappings: [] },
+    cues: [{ id: 'c1', duration: 0 }, null],
+  });
+  assert.strictEqual(bad.media.length, 2, '畸形 media 条目过滤');
+  assert.notStrictEqual(bad.media[0].id, bad.media[1].id, 'media id 去重');
+  assert.strictEqual(bad.scenes.length, 2);
+  assert.notStrictEqual(bad.scenes[0].id, bad.scenes[1].id, 'scene id 去重');
+  assert.strictEqual(bad.scenes[1].shortcut, '', '重复快捷键清掉');
+  const bl = bad.scenes[0].layers;
+  assert.strictEqual(bl.length, 4, '畸形 layer 条目过滤');
+  assert.strictEqual(new Set(bl.map((l) => l.id)).size, 4, 'layer id 去重');
+  assert.ok(Number.isFinite(bl[0].width) && bl[0].opacity === 1 &&
+    bl[0].volume === 0 && Array.isArray(bl[0].items) &&
+    bl[0].crop.left === 0, '畸形数值清洗');
+  assert.strictEqual(bl[1].cloneOf, bl[0].id,
+    '重复 id 的 cloneOf 按首个解释');
+  assert.strictEqual(bl[2].type, 'color', '未知图层类型降级');
+  assert.strictEqual(bl[2].cloneOf, undefined, 'stale cloneOf 去掉');
+  assert.strictEqual(bl[3].cloneOf, bl[0].id);
+  assert.strictEqual(bad.settings.outputVolume, 100);
+  assert.deepStrictEqual(bad.settings.midiMappings, {});
+  assert.ok(bad.cues[0].duration >= 0.5, 'cue 时长下限防死循环');
+  assert.strictEqual(L.normalizeProject(null).scenes.length, 0);
+  assert.strictEqual(L.normalizeProject('junk').scenes.length, 0);
+  const cyc = { scenes: [] };
+  cyc.self = cyc;
+  assert.ok(L.normalizeProject(cyc), '循环引用工程不抛错');
+
+  // mpv placement clip + 单声：图层溢出切片只落可见部分，
+  // 同图层两块切片只第一块出声
+  const port = L.createDisplayPort({ id: 'p1', outputId: '2',
+    x: 0, y: 0, width: 1920, height: 1080 });
+  const screenA = L.createScreen({ id: 'sa', z: 0,
+    loadRect: { x: 0, y: 0, width: 960, height: 1080 },
+    layoutRect: { x: 0, y: 0, width: 960, height: 1080 } });
+  const screenB = L.createScreen({ id: 'sb', z: 1,
+    loadRect: { x: 960, y: 0, width: 960, height: 1080 },
+    layoutRect: { x: 960, y: 0, width: 960, height: 1080 } });
+  const wide = L.createLayer('video', null, { id: 'w1',
+    src: 'file:///D:/w.mp4', x: -480, y: 0, width: 1920, height: 1080,
+    muted: false, trimIn: 5, trimOut: 50 });
+  const other = L.createLayer('video', null, { id: 'w2',
+    src: 'file:///D:/x.mp4', x: 0, y: 0, width: 1920, height: 1080,
+    muted: false });
+  const mpvScene = { id: 'ms', soundLayerId: 'w1', layers: [wide, other] };
+  const placements = L.mpvPlacements(
+    { scene: mpvScene, screens: [screenA, screenB], displayPorts: [port],
+      canvas: { x: 0, y: 0, width: 1920, height: 1080 },
+      audioDisplayId: '2', outputVolume: 80 },
+    '2', { width: 1920, height: 1080 });
+  const w1ps = placements.filter((pl) => pl.layerId === 'w1');
+  assert.strictEqual(w1ps.length, 2, '宽图层两块切片各一落位');
+  assert.deepStrictEqual(w1ps[0].rect,
+    { x: 0, y: 0, width: 960, height: 1080 },
+    'mpv 落位裁到切片 dest，不溢出盖邻屏');
+  assert.ok(Math.abs(w1ps[0].clip.left - 0.25) < 1e-9 &&
+    Math.abs(w1ps[0].clip.right - 0.25) < 1e-9, 'clip 比例记录被裁部分');
+  assert.strictEqual(w1ps[0].trimOut, 50, 'mpv 落位带 trimOut');
+  assert.strictEqual(w1ps[0].syncLayer.id, 'w1', 'syncLayer 带 id 查时钟');
+  assert.strictEqual(placements.filter((pl) => !pl.muted).length, 1,
+    'mpv 只出一路声音（多切片/多未静音也不重复）');
+
+  // 克隆时钟 + trim 漂移
+  const sync = { epoch: 1000, baseTime: 0, playing: true,
+    layerClocks: { src1: { epoch: 1000, baseTime: 8, playing: true } } };
+  const cloneLayer = { id: 'clone1', cloneOf: 'src1', type: 'video',
+    playMode: 'loop', trimIn: 10, trimOut: 20 };
+  assert.strictEqual(L.expectedSyncTime(sync, cloneLayer, 60, 1000), 18,
+    '克隆按源时钟算应播时间');
+  assert.strictEqual(
+    L.driftCorrection(19.9, 10.1, 60, true, 10).action, 'rate',
+    'trim 区间循环回绕按区间长度算漂移，不误 seek');
+  assert.deepStrictEqual(L.trimRange({ trimIn: 70, trimOut: 10 }, 60),
+    { start: 59.95, end: 60 }, 'trim 入点越片尾夹回');
+  const adv = L.advancePlaylist(
+    [{ type: 'image', duration: 5 }, { type: 'image', duration: 5 },
+     { type: 'video', duration: 0 }],
+    { index: 0, elapsed: 0 }, 12, 5, false);
+  assert.deepStrictEqual([adv.index, adv.elapsed], [2, 0],
+    '播放列表大 dt 一次跨多项，未知时长项从头等 ended');
+  assert.strictEqual(L.advancePlaylist(null, null, NaN, NaN, false).finished,
+    true, '播放列表畸形入参不抛错');
+}
+
 // 清单125 mpv 抓帧：双文件乒乓、失败不发旧帧（假 IPC，不起进程）
 (async () => {
   const fs125 = require('fs');

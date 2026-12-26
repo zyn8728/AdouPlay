@@ -48,6 +48,17 @@ function libmpvPath(app) {
   return firstExisting(c);
 }
 
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+function rotateLogFile(file) {
+  try {
+    const st = fs.statSync(file);
+    if (st.size <= LOG_MAX_BYTES) return st.size;
+    try { fs.unlinkSync(file + '.1'); } catch (_e) { /* 无旧轮转 */ }
+    fs.renameSync(file, file + '.1');
+    return 0;
+  } catch (_e) { return 0; }
+}
+
 class NativeInstance {
   constructor(deps) {
     this.core = deps.core;
@@ -72,6 +83,20 @@ class NativeInstance {
     this.lastSeekCounter = -1;
     this.lastTakeCounter = undefined;
     this.failedReason = '';
+    this.destroyed = false;
+    this.playCount = 0;
+    this.playElapsedBase = 0;
+    this.playStartedAt = 0;
+    this.endedFinal = false;
+    this.lastEofAt = 0;
+    this.playSignature = '';
+    this.lastSentSeq = 0; // 已发出帧最大 frameSeq（单调）
+    this.lastDrawnSeq = 0; // 控制端已确认画出的最大 seq
+    this.lastOutputDrawnSeq = 0; // 输出端已确认画出的最大 seq
+    this.loadWatermarkSeq = 0; // 换源时刻 seq，旧源回执不能算新源健康
+    this.outputFramesDrawn = 0;
+    this.lastOutputDrawnAt = 0;
+    this.lastWatchdogAt = 0;
     const created = this.addon.create({
       libmpvPath: this.libPath,
       width: this.width,
@@ -93,7 +118,7 @@ class NativeInstance {
     if (ev.type === 'file-loaded') {
       this.core.diag('[' + this.layerId + '] file-loaded（不算出画面，等真帧回执）');
     } else if (ev.type === 'end-file') {
-      if (ev.reason === 'eof') this.core.onLayerEnded(this.layerId);
+      if (ev.reason === 'eof') this.handleEof();
       else if (ev.reason === 'error') {
         this.fail('原生芯文件播放失败：' + (ev.text || 'error'));
       }
@@ -125,11 +150,110 @@ class NativeInstance {
     } catch (_e) { return null; }
   }
 
+  playLayer() {
+    const layers = (this.state && this.state.scene &&
+      this.state.scene.layers) || [];
+    const layer = layers.find((l) => l && l.id === this.layerId) || {};
+    const syncLayer = (this.placement && this.placement.syncLayer) || {};
+    return Object.assign({}, layer, syncLayer, {
+      id: this.layerId,
+      playMode: layer.playMode || syncLayer.playMode,
+      playTimes: layer.playTimes,
+      playDurationSec: layer.playDurationSec,
+      endMode: layer.endMode,
+      trimIn: syncLayer.trimIn != null ? syncLayer.trimIn : layer.trimIn,
+      trimOut: syncLayer.trimOut != null ? syncLayer.trimOut : layer.trimOut,
+    });
+  }
+  resetPlayClock() {
+    this.playCount = 0;
+    this.playElapsedBase = 0;
+    this.playStartedAt = (this.placement && this.placement.playing)
+      ? Date.now() : 0;
+    this.endedFinal = false;
+    this.lastEofAt = 0;
+  }
+  elapsedPlaySec() {
+    return this.playElapsedBase + (this.playStartedAt
+      ? Math.max(0, (Date.now() - this.playStartedAt) / 1000) : 0);
+  }
+  notePlaying(playing) {
+    if (playing && !this.playStartedAt && !this.endedFinal) {
+      this.playStartedAt = Date.now();
+    } else if (!playing && this.playStartedAt) {
+      this.playElapsedBase +=
+        Math.max(0, (Date.now() - this.playStartedAt) / 1000);
+      this.playStartedAt = 0;
+    }
+  }
+  finishFinal(action) {
+    if (this.dead || this.endedFinal) return;
+    this.endedFinal = true;
+    this.notePlaying(false);
+    this.setProp('pause', true);
+    try {
+      this.core.noteLayerEnded(this.layerId, {
+        src: this.currentSrc,
+        takeCounter: this.state && this.state.takeCounter,
+        seekCounter: this.state && this.state.seek &&
+          this.state.seek.counter,
+      });
+    } catch (_e) { /* 回调异常不拖垮播放 */ }
+  }
+  /** EOF：times 未播满/duration 未到重播，到了走播完动作；
+      重复 EOF 去重，终局后 watchdog 不再当帧流中断。 */
+  handleEof() {
+    if (this.dead || this.endedFinal) return;
+    const now = Date.now();
+    if (now - this.lastEofAt < 250) return;
+    this.lastEofAt = now;
+    this.playCount += 1;
+    const layer = this.playLayer();
+    const decide = this.core.logic && this.core.logic.playEndDecision
+      ? this.core.logic.playEndDecision : null;
+    const action = decide ? decide(layer, {
+      playCount: this.playCount,
+      elapsedSec: this.elapsedPlaySec(),
+    }) : 'freeze';
+    if (action === 'loop') {
+      this.command('seek', Math.max(0, Number(layer.trimIn) || 0),
+        'absolute', 'exact');
+      this.setProp('pause', !(this.placement && this.placement.playing));
+      return;
+    }
+    this.finishFinal(action);
+  }
+  checkDurationEnd() {
+    if (this.dead || this.endedFinal || !this.placement ||
+        !this.placement.playing) return false;
+    const layer = this.playLayer();
+    if (layer.playMode !== 'duration' ||
+        !(Number(layer.playDurationSec) > 0)) return false;
+    if (this.elapsedPlaySec() < Number(layer.playDurationSec)) return false;
+    this.playCount += 1;
+    const decide = this.core.logic && this.core.logic.playEndDecision
+      ? this.core.logic.playEndDecision : null;
+    const action = decide ? decide(layer, {
+      playCount: this.playCount,
+      elapsedSec: this.elapsedPlaySec(),
+    }) : 'freeze';
+    if (action === 'loop') return false;
+    this.finishFinal(action);
+    return true;
+  }
+
   expectedTime(duration) {
-    if (!this.core.logic || !this.state || !this.placement) return null;
+    if (!this.core.logic || !this.state || !this.placement ||
+        this.endedFinal) return null;
+    const layer = this.playLayer();
+    const wrap = layer.playMode === 'loop' || layer.playMode === 'times' ||
+      layer.playMode === 'duration' || this.placement.loop;
+    const syncLayer = wrap
+      ? Object.assign({}, layer, { playMode: 'loop', loop: true,
+          endAction: { type: 'loop' } })
+      : layer;
     return this.core.logic.expectedSyncTime(
-      this.state.sync, this.placement.syncLayer || this.placement,
-      duration, Date.now());
+      this.state.sync, syncLayer, duration, Date.now());
   }
 
   sync(placement, state) {
@@ -137,17 +261,36 @@ class NativeInstance {
     this.placement = placement;
     this.state = state;
     const filePath = placement.filePath;
+    const layer = this.playLayer();
+    const trimIn = Math.max(0, Number(
+      placement.trimIn != null ? placement.trimIn : layer.trimIn) || 0);
+    const trimOut = Math.max(0, Number(
+      placement.trimOut != null ? placement.trimOut : layer.trimOut) || 0);
+    const signature = [layer.playMode || '', layer.playTimes || '',
+      layer.playDurationSec || '',
+      layer.endAction && layer.endAction.type || ''].join('|');
+    if (this.playSignature && signature !== this.playSignature) {
+      this.resetPlayClock();
+    }
+    this.playSignature = signature;
     if (filePath && filePath !== this.currentSrc) {
       this.setHealthy(false); // 新源真帧确认前旧芯先播，不黑
       this.currentSrc = filePath;
       this.loadStartedAt = Date.now();
       this.lastFrameAt = 0;
       this.lastDrawnAt = 0;
+      this.lastOutputDrawnAt = 0;
+      this.loadWatermarkSeq = this.lastSentSeq; // 旧源帧回执不算新源
       this.timePos = null;
+      this.duration = 0;
+      this.resetPlayClock();
       this.core.diag('[' + this.layerId + '] loadfile ' + filePath);
+      this.setProp('start', trimIn > 0 ? trimIn : 'none');
+      this.setProp('end', trimOut > 0 ? trimOut : 'none');
+      this.setProp('loop-file', placement.loop ? 'inf' : 'no');
       this.command('loadfile', filePath, 'replace');
-      const exp0 = this.expectedTime(this.duration || 0);
-      const startAt = exp0 != null ? exp0 : (placement.trimIn || 0);
+      const exp0 = this.expectedTime(0);
+      const startAt = exp0 != null ? exp0 : trimIn;
       if (startAt > 0) this.command('seek', startAt, 'absolute', 'exact');
     }
     // 尺寸跟落位走（输出实际像素封顶 4K），变太多才重建纹理
@@ -159,19 +302,25 @@ class NativeInstance {
       try { this.addon.resize(this.playerId, wantW, wantH); } catch (_e) { /* 忽略 */ }
       this.core.diag('[' + this.layerId + '] resize ' + wantW + 'x' + wantH);
     }
-    this.setProp('pause', !placement.playing);
+    this.notePlaying(!!placement.playing && !this.endedFinal);
     // 未接管前原生芯静音，声音由旧芯出；接管后才交声音，避免双声
     this.setProp('mute', !this.healthy || !!placement.muted);
     this.setProp('volume', placement.volume);
     this.setProp('loop-file', placement.loop ? 'inf' : 'no');
-    // 时间裁剪出点：到点 eof 走同一套播完动作（循环由 loop-file）
-    this.setProp('end', placement.trimOut > 0 ? placement.trimOut : 'none');
+    this.setProp('start', trimIn > 0 ? trimIn : 'none');
+    this.setProp('end', trimOut > 0 ? trimOut : 'none');
     this.setProp('keepaspect', placement.fit !== 'fill');
     this.setProp('panscan', placement.fit === 'cover' ? 1 : 0);
     const seek = state && state.seek;
     if (seek && seek.counter !== this.lastSeekCounter) {
       this.lastSeekCounter = seek.counter;
       if (!seek.layerId || seek.layerId === this.layerId) {
+        this.resetPlayClock();
+        this.notePlaying(!!placement.playing);
+        if (!this.healthy) {
+          this.loadStartedAt = Date.now();
+          this.loadWatermarkSeq = this.lastSentSeq;
+        }
         this.command('seek', Math.max(0, Number(seek.time) || 0),
           'absolute', 'exact');
       }
@@ -180,12 +329,19 @@ class NativeInstance {
       const first = this.lastTakeCounter === undefined;
       this.lastTakeCounter = state.takeCounter;
       if (!first && filePath) {
+        this.resetPlayClock();
+        this.notePlaying(!!placement.playing);
+        if (!this.healthy) {
+          this.loadStartedAt = Date.now();
+          this.loadWatermarkSeq = this.lastSentSeq;
+        }
         const exp1 = this.expectedTime(this.duration || 0);
-        this.command('seek', exp1 != null ? exp1 : (placement.trimIn || 0),
+        this.command('seek', exp1 != null ? exp1 : trimIn,
           'absolute', 'exact');
         this.setProp('speed', 1);
       }
     }
+    this.setProp('pause', this.endedFinal || !placement.playing);
   }
 
   setHealthy(v) {
@@ -195,20 +351,35 @@ class NativeInstance {
     if (next) {
       this.core.diag('[' + this.layerId + '] HEALTHY 真帧已画出，接管' +
         ' hwdec=' + (this.hwdec || '?') + ' frames=' + this.framesDrawn);
-      // 接管才交声音
       if (this.placement) this.setProp('mute', !!this.placement.muted);
     }
     this.core.onHealth(this);
   }
 
-  /** renderer 真正画出这一帧的回执：这才算出画面 */
+  /** renderer 真正画出这一帧的回执：只认单调递增、且是换源后
+      发出的 frameSeq；重复/乱序/旧源回执不计数、不续 watchdog、
+      不冒充健康。返回是否接受（输出回执且为当前源帧）。 */
   noteDrawn(frameSeq, fromOutput) {
-    if (this.dead) return;
+    if (this.dead) return false;
+    const seq = Number(frameSeq);
+    if (!Number.isFinite(seq) || seq <= 0) return false;
+    if (fromOutput) {
+      if (seq <= this.lastOutputDrawnSeq) return false;
+      this.lastOutputDrawnSeq = seq;
+      if (seq <= this.loadWatermarkSeq) return false; // 旧源帧
+      this.framesDrawn += 1;
+      this.outputFramesDrawn += 1;
+      this.lastOutputDrawnAt = Date.now();
+      this.lastDrawnAt = Date.now();
+      if (!this.healthy) this.setHealthy(true);
+      return true;
+    }
+    if (seq <= this.lastDrawnSeq) return false;
+    this.lastDrawnSeq = seq;
+    if (seq <= this.loadWatermarkSeq) return false;
     this.framesDrawn += 1;
-    if (fromOutput) { this.outputFramesDrawn = (this.outputFramesDrawn || 0) + 1; this.lastOutputDrawnAt = Date.now(); }
-    // 清单162 OBS抓显示器黑：画布画出不算接管，必须输出窗口
-    // 真画出才 healthy；无输出窗口时主进程传 fromOutput=true 兜底
-    if (fromOutput) { this.lastDrawnAt = Date.now(); if (!this.healthy) this.setHealthy(true); }
+    // 画布画出不算输出接管（OBS 抓显示器黑的教训），不续 watchdog
+    return true;
   }
 
   fail(reason) {
@@ -216,16 +387,17 @@ class NativeInstance {
     this.failedReason = reason || '原生芯未出画面';
     this.core.diag('[' + this.layerId + '] FALLBACK ' + this.failedReason +
       '（旧芯继续出画面，不黑）');
-    const was = this.healthy;
     this.healthy = false;
     this.dead = true;
     try { this.addon.destroy(this.playerId); } catch (_e) { /* 忽略 */ }
-    this.core.onInstanceFailed(this, this.failedReason);
-    if (was) this.core.onHealth(this);
+    // onInstanceFailed 已发 status+health，不再重复发一遍
+    try { this.core.onInstanceFailed(this, this.failedReason); }
+    catch (_e) { /* 忽略 */ }
   }
 
   destroy() {
-    if (this.dead) return;
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.dead = true;
     this.healthy = false;
     try { this.addon.destroy(this.playerId); } catch (_e) { /* 忽略 */ }
@@ -246,6 +418,17 @@ class NativeCore {
     this.diagnosticLog = path.join(this.logDir, 'native-diagnostic.log');
     this.instances = new Map(); // layerId -> NativeInstance
     this.failed = new Map(); // layerId|src -> {until, reason}
+    this.endedKeys = new Map();
+    this.syncing = false;
+    this.pendingSync = null;
+    this.watchdogRunning = false;
+    this.calibrating = false;
+    this._lastSig = '';
+    this.diagBytes = this.logDir ? rotateLogFile(this.diagnosticLog) : 0;
+    this.diagDirReady = false;
+    this.diagWindowAt = 0;
+    this.diagWindowCount = 0;
+    this.diagDropped = 0;
     this.fallbackReason = '';
     this.lastError = '';
     this.addon = null;
@@ -294,17 +477,49 @@ class NativeCore {
 
   diag(line) {
     try {
-      fs.mkdirSync(this.logDir, { recursive: true });
-      try {
-        const st = fs.statSync(this.diagnosticLog);
-        if (st.size > 2 * 1024 * 1024) {
-          const tail = fs.readFileSync(this.diagnosticLog, 'utf8').slice(-512 * 1024);
-          fs.writeFileSync(this.diagnosticLog, tail);
+      if (!this.logDir) return;
+      // 节流+轮转同 mpv 芯：不每行 mkdir/stat/读全文，超 2MB 改名 .1，
+      // 每秒超 300 行丢弃汇总，关键行不丢。
+      const now = Date.now();
+      let prefix = '';
+      if (now - this.diagWindowAt >= 1000) {
+        if (this.diagDropped > 0) {
+          prefix = '[log throttled] dropped ' + this.diagDropped + ' lines\n';
+          this.diagDropped = 0;
         }
-      } catch (_e) { /* 首次无文件 */ }
-      fs.appendFileSync(this.diagnosticLog,
-        new Date().toISOString() + ' ' + line + '\n');
+        this.diagWindowAt = now;
+        this.diagWindowCount = 0;
+      }
+      const important = /FALLBACK|HEALTHY|诊断|真帧已画出/.test(line);
+      if (!important && ++this.diagWindowCount > 300) {
+        this.diagDropped += 1;
+        return;
+      }
+      if (!this.diagDirReady) {
+        fs.mkdirSync(this.logDir, { recursive: true });
+        this.diagDirReady = true;
+      }
+      const body = prefix + new Date().toISOString() + ' ' + line + '\n';
+      fs.appendFileSync(this.diagnosticLog, body);
+      this.diagBytes += Buffer.byteLength(body);
+      if (this.diagBytes > LOG_MAX_BYTES) {
+        rotateLogFile(this.diagnosticLog);
+        this.diagBytes = 0;
+      }
     } catch (_e) { /* 日志失败不拖垮播放 */ }
+  }
+  noteLayerEnded(layerId, meta) {
+    const m = meta || {};
+    const key = [layerId, m.src || '',
+      m.takeCounter == null ? '' : m.takeCounter,
+      m.seekCounter == null ? '' : m.seekCounter].join('|');
+    const now = Date.now();
+    for (const [k, at] of this.endedKeys) {
+      if (now - at > 30000) this.endedKeys.delete(k);
+    }
+    if (this.endedKeys.has(key)) return;
+    this.endedKeys.set(key, now);
+    this.onLayerEnded(layerId);
   }
 
   status() {
@@ -351,8 +566,8 @@ class NativeCore {
       this.fallbackReason = '';
       this.lastError = '';
     }
-    this.onStatus(this.status());
-    this.onHealthCb(inst);
+    try { this.onStatus(this.status()); } catch (_e) { /* 忽略 */ }
+    try { this.onHealthCb(inst); } catch (_e) { /* 忽略 */ }
   }
 
   onInstanceFailed(inst, reason) {
@@ -365,33 +580,58 @@ class NativeCore {
     if (this.instances.get(inst.layerId) === inst) {
       this.instances.delete(inst.layerId);
     }
-    this.onStatus(this.status());
-    this.onHealthCb(inst);
+    this._lastSig = ''; // 下次 sync 重新发 pending/healthy 集合
+    try { this.onStatus(this.status()); } catch (_e) { /* 忽略 */ }
+    try { this.onHealthCb(inst); } catch (_e) { /* 忽略 */ }
   }
 
-  /** 4 秒未确认真帧 / 接管后帧流断 -> 回退，旧芯一直在播不黑 */
+  /** 4 秒未确认真帧 / 接管后帧流断 -> 回退，旧芯一直在播不黑。
+      暂停/黑场/终局定格时冻结计时：暂停多久都不算帧流中断，
+      恢复播放后从暂停前剩余时间继续算，不一恢复就误杀。 */
   watchdog() {
-    const now = Date.now();
-    for (const inst of [...this.instances.values()]) {
-      if (inst.dead || !inst.currentSrc) continue;
-      const playing = !!(inst.placement && inst.placement.playing);
-      if (!inst.healthy && inst.loadStartedAt &&
-          now - inst.loadStartedAt > 4000) {
-        inst.fail('原生芯4秒未确认真画面（帧发出 ' + inst.framesSent +
-          '、画出回执 ' + inst.framesDrawn + '），已回退 mpv/原芯');
-      } else if (inst.healthy && playing && inst.lastDrawnAt &&
-                 now - inst.lastDrawnAt > 4000) {
-        inst.fail('原生芯帧流中断4秒，已回退 mpv/原芯');
+    if (this.watchdogRunning) return;
+    this.watchdogRunning = true;
+    try {
+      const now = Date.now();
+      for (const inst of [...this.instances.values()]) {
+        const delta = inst.lastWatchdogAt
+          ? Math.max(0, now - inst.lastWatchdogAt) : 0;
+        inst.lastWatchdogAt = now;
+        if (inst.dead || !inst.currentSrc) continue;
+        const playing = !!(inst.placement && inst.placement.playing &&
+          !(inst.state && (inst.state.transportPaused || inst.state.blackout)));
+        if (!playing || inst.endedFinal) {
+          if (inst.loadStartedAt) inst.loadStartedAt += delta;
+          if (inst.lastDrawnAt) inst.lastDrawnAt += delta;
+          if (inst.lastOutputDrawnAt) inst.lastOutputDrawnAt += delta;
+          continue;
+        }
+        if (!inst.healthy && inst.loadStartedAt &&
+            now - inst.loadStartedAt > 4000) {
+          inst.fail('原生芯4秒未确认真画面（帧发出 ' + inst.framesSent +
+            '、画出回执 ' + inst.framesDrawn + '），已回退 mpv/原芯');
+        } else if (inst.healthy && inst.lastDrawnAt &&
+                   now - inst.lastDrawnAt > 4000) {
+          inst.fail('原生芯帧流中断4秒，已回退 mpv/原芯');
+        }
       }
+    } finally {
+      this.watchdogRunning = false;
     }
   }
 
   calibrateAll() {
-    for (const inst of this.instances.values()) {
+    if (this.calibrating) return;
+    this.calibrating = true;
+    try {
+    for (const inst of [...this.instances.values()]) {
       if (inst.dead || !inst.placement || !inst.state) continue;
-      if (!inst.placement.playing || inst.state.transportPaused ||
+      if (inst.checkDurationEnd()) continue;
+      if (inst.endedFinal || !inst.placement.playing ||
+          inst.state.transportPaused ||
           inst.state.blackout || !inst.state.sync || !inst.state.sync.playing) {
         inst.setProp('speed', 1);
+        if (inst.endedFinal) inst.setProp('pause', true);
         const p0 = Number(inst.getProp('time-pos'));
         const d0 = Number(inst.getProp('duration'));
         if (Number.isFinite(p0) && d0 > 0) this.onFrameInfo({
@@ -406,10 +646,14 @@ class NativeCore {
       inst.duration = dur;
       const expected = inst.expectedTime(dur);
       if (expected == null) continue;
-      const loop = !!(inst.placement.syncLayer &&
-        inst.placement.syncLayer.endAction &&
-        inst.placement.syncLayer.endAction.type === 'loop');
-      const fix = this.logic.driftCorrection(pos, expected, dur, loop);
+      const layer = inst.playLayer();
+      const loop = layer.playMode === 'loop' || layer.playMode === 'times' ||
+        layer.playMode === 'duration' || !!inst.placement.loop;
+      const range = this.logic && this.logic.trimRange
+        ? this.logic.trimRange(layer, dur) : { start: 0, end: dur };
+      const span = range.end === Infinity ? dur : range.end - range.start;
+      const fix = this.logic.driftCorrection(
+        pos, expected, loop && span > 0 ? span : dur, loop);
       if (fix.action === 'seek') {
         inst.command('seek', Math.max(0, fix.target), 'absolute', 'exact');
         inst.setProp('speed', 1);
@@ -421,29 +665,53 @@ class NativeCore {
         healthy: inst.healthy, at: Date.now(),
       });
     }
+    } finally {
+      this.calibrating = false;
+    }
   }
 
   /**
-   * addon 渲染线程交来一帧共享纹理：导入并发给全部目标窗口
-   * （控制端画布/回显 + 各输出）。任一 renderer 画出回执才算
-   * 真画面。全部发送落定后才释放三缓冲槽位。
+   * addon 渲染线程交来一帧共享纹理：导入并发给全部目标窗口。
+   * 槽位释放只发生一次：全部发送落定、或 1 秒超时（某窗口
+   * 挂死 promise 永不落定也不能把三缓冲槽位全占死）。
+   * 乱序/重复 frameSeq 直接丢弃并释放槽位。
    */
   async onNativeFrame(inst, frame) {
-    if (inst.dead || !frame || !frame.handle) {
+    if (!frame || !frame.handle) {
       this.releaseSlot(inst, frame);
       return;
+    }
+    let released = false;
+    let slotTimer = null;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      if (slotTimer) clearTimeout(slotTimer);
+      this.releaseSlot(inst, frame);
+    };
+    if (inst.dead) { releaseOnce(); return; }
+    const seq = Number(frame.frameSeq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if (seq <= inst.lastSentSeq) { releaseOnce(); return; }
+      inst.lastSentSeq = seq;
     }
     inst.lastFrameAt = Date.now();
     inst.framesSent += 1;
-    const targets = this.getTargets().filter((w) => w && !w.isDestroyed());
-    if (!targets.length) {
-      this.releaseSlot(inst, frame);
-      return;
-    }
+    let targets = [];
+    try {
+      targets = this.getTargets().filter((w) => w && !w.isDestroyed());
+    } catch (_e) { targets = []; }
+    if (!targets.length) { releaseOnce(); return; }
+    slotTimer = setTimeout(() => {
+      this.diag('[' + inst.layerId + '] 共享纹理槽位超时释放 seq=' +
+        frame.frameSeq + '（有窗口发送未落定）');
+      releaseOnce();
+    }, 1000);
+    if (slotTimer.unref) slotTimer.unref();
     let settled = 0;
     const done = () => {
       settled += 1;
-      if (settled >= targets.length) this.releaseSlot(inst, frame);
+      if (settled >= targets.length) releaseOnce();
     };
     for (const win of targets) {
       let imported = null;
@@ -492,7 +760,7 @@ class NativeCore {
 
   noteDrawn(layerId, frameSeq, fromOutput) {
     const inst = this.instances.get(layerId);
-    if (inst) inst.noteDrawn(frameSeq, fromOutput);
+    return inst ? inst.noteDrawn(frameSeq, fromOutput) : false;
   }
 
   /**
@@ -500,10 +768,29 @@ class NativeCore {
    * 输出落位算好渲染尺寸/声音）。非原生/关闭输出时全部停。
    */
   sync(state, placements) {
+    // 重入保护：健康/失败回调经主进程立刻再 sync 时只排队最新
+    // 一份，当前轮结束后再跑，不交叉建/删实例。
+    if (this.syncing) {
+      this.pendingSync = { state, placements };
+      return this.status();
+    }
+    this.syncing = true;
+    try {
+      return this.syncInner(state, placements);
+    } finally {
+      this.syncing = false;
+      if (this.pendingSync) {
+        const next = this.pendingSync;
+        this.pendingSync = null;
+        this.sync(next.state, next.placements);
+      }
+    }
+  }
+  syncInner(state, placements) {
     const want = new Map();
     if (this.available && state && state.playbackCore === 'native' &&
         !state.blackout) {
-      for (const [layerId, p] of placements.entries()) want.set(layerId, p);
+      for (const [layerId, p] of (placements || new Map()).entries()) want.set(layerId, p);
     }
     for (const [layerId, inst] of [...this.instances.entries()]) {
       if (!want.has(layerId) || inst.dead) {
@@ -534,8 +821,8 @@ class NativeCore {
             until: Date.now() + 30000, reason,
           });
           this.diag('[' + layerId + '] FALLBACK ' + reason);
-          this.onStatus(this.status());
-          this.onHealthCb(null);
+          try { this.onStatus(this.status()); } catch (_e) { /* 忽略 */ }
+          try { this.onHealthCb(null); } catch (_e) { /* 忽略 */ }
           continue;
         }
       }
@@ -547,15 +834,17 @@ class NativeCore {
       [...this.pendingLayerIds()].sort().join(',');
     if (sig !== this._lastSig) {
       this._lastSig = sig;
-      this.onStatus(this.status());
+      try { this.onStatus(this.status()); } catch (_e) { /* 忽略 */ }
     }
     return this.status();
   }
 
   stopAll() {
+    this.pendingSync = null;
+    this._lastSig = '';
     for (const inst of this.instances.values()) inst.destroy();
     this.instances.clear();
   }
 }
 
-module.exports = { NativeCore, addonPath, libmpvPath };
+module.exports = { NativeCore, NativeInstance, addonPath, libmpvPath, rotateLogFile };

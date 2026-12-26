@@ -26,6 +26,7 @@
   let lastTakeCounter = -1;
   let lastTransitionId = null;
   let lastSeekCounter = 0;
+  let pendingSeek = null; // 元数据未到时排队的 seek，loadedmetadata 后补上
   let identifyTimer = null;
 
   /** 本输出的全部切片（按屏幕 z 升序，后画的在上层） */
@@ -37,7 +38,53 @@
       state.canvas || { x: 0, y: 0 });
   }
 
+  function layerForHost(host) {
+    const layers = (lastState && lastState.scene &&
+      Array.isArray(lastState.scene.layers)) ? lastState.scene.layers : [];
+    return layers.find((l) => l && host && l.id === host.dataset.layerId) ||
+      null;
+  }
+  function effectiveLayerId(layer) {
+    return layer ? (layer.cloneOf || layer.id) : '';
+  }
+  /** 输出 autoplay 该不该拉起这个媒体：playing/visible/定格已结束/
+      暂停/黑屏静音/mpv 接管全算，独立音乐不受传输暂停影响。 */
+  function mediaShouldPlay(el, host) {
+    if (!el || !host || !lastState || !el.getAttribute('src')) return false;
+    if (el.dataset.frameSync === 'slave' || el.ended) return false;
+    if (host.dataset.ended) return false; // freeze/next/goto 已结束
+    if (host.style.display === 'none' || el.style.display === 'none' ||
+        el.style.visibility === 'hidden') return false;
+    const layer = layerForHost(host);
+    if (!layer || layer.playing === false) return false;
+    if (layer.type !== 'audio' && !layer.visible) return false;
+    const mpvOwned = (lastState.playbackCore === 'native' ||
+        lastState.playbackCore === 'mpv') &&
+      (lastState.mpvLayerIds || []).includes(effectiveLayerId(layer));
+    if (mpvOwned) return false;
+    if (lastState.blackout && lastState.blackoutMute) return false;
+    if (lastState.blackout && layer.type !== 'audio') return false;
+    if (lastState.transportPaused) {
+      const independent = layer.type === 'audio' &&
+        (lastState.independentAudioLayerIds || []).includes(layer.id);
+      if (!independent) return false;
+    }
+    return true;
+  }
+  function resetRate(el) {
+    if (el && el.playbackRate !== 1) {
+      try { el.playbackRate = 1; } catch (_e) { /* ignore */ }
+    }
+  }
+
   function destroyView(view) {
+    // 帧同步监听先摘掉，销毁后 rVFC/timeupdate 不能再攥着元素回调
+    view.wrapEl.querySelectorAll('video').forEach((video) => {
+      if (typeof video._frameSyncDetach === 'function') {
+        video._frameSyncDetach();
+      }
+      resetRate(video);
+    });
     if (view.renderer && typeof view.renderer.destroy === 'function') {
       try { view.renderer.destroy(); } catch (_e) { /* 忽略销毁异常 */ }
     }
@@ -149,7 +196,8 @@
     const boxW = bw * pct(slaveVideo.style.width, 100) / 100;
     const boxH = bh * pct(slaveVideo.style.height, 100) / 100;
     const boxX = bw * pct(slaveVideo.style.marginLeft, 0) / 100;
-    const boxY = bh * pct(slaveVideo.style.marginTop, 0) / 100;
+    // CSS margin-top 百分比按容器宽度算，画布换算同样用 bw 不能用 bh
+    const boxY = bw * pct(slaveVideo.style.marginTop, 0) / 100;
     // clip-path inset（非拉伸裁剪）同样复刻
     const clip = /inset\(([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\)/
       .exec(slaveVideo.style.clipPath || '');
@@ -207,22 +255,35 @@
             master.style.display === 'none' ||
             video.style.display === 'none') {
           if (canvas) canvas.remove();
+          const wasSlave = video.dataset.frameSync === 'slave';
+          video.dataset.frameSync = videos.length > 1 &&
+            video === master && master.style.display !== 'none'
+            ? 'master' : '';
+          if (video.dataset.frameSync !== 'master' &&
+              typeof video._frameSyncDetach === 'function') {
+            video._frameSyncDetach();
+          }
           if (video.style.visibility === 'hidden') {
             video.style.visibility = '';
-            // 从从属恢复独立播放（切片数变少等）
-            if (lastState && !lastState.transportPaused &&
-                !lastState.blackout && video.paused &&
-                video.getAttribute('src')) {
+          }
+          if (wasSlave) {
+            // 从从属恢复独立播放（切片数变少等）：playing/隐藏/定格/
+            // 暂停全要尊重，不能无条件拉起来
+            resetRate(video);
+            if (video.paused && mediaShouldPlay(video, layerEl)) {
               video.play().catch(() => {});
             }
           }
-          video.dataset.frameSync = videos.length > 1 ? 'master' : '';
           return;
         }
         // 从属切片：停掉自己的解码，画面逐帧画主源同一帧
         shared += 1;
         video.dataset.frameSync = 'slave';
+        if (typeof video._frameSyncDetach === 'function') {
+          video._frameSyncDetach();
+        }
         if (!video.paused) video.pause();
+        resetRate(video);
         video.muted = true;
         video.style.visibility = 'hidden';
         if (!canvas) {
@@ -237,30 +298,53 @@
             String(Math.round(master.currentTime * 1000) / 1000);
         }
       });
-      if (videos.length > 1) {
+      if (videos.length > 1 && master.style.display !== 'none') {
         master.dataset.frameSync = 'master';
-        // 主源每呈现一帧就立刻把同一帧画给从属切片（定时器兜底）
-        if (!master.dataset.frameSyncWired) {
-          master.dataset.frameSyncWired = '1';
+        // 主源每呈现一帧就立刻把同一帧画给从属切片（定时器兜底）。
+        // 监听必须可摘：主源被移除/不再是主源时 detach，
+        // rVFC 不能无限自续攥着已销毁元素回调。
+        if (typeof master._frameSyncDetach !== 'function') {
           let lastDrawnTime = -1;
+          let stopped = false;
+          const detach = () => {
+            if (stopped) return;
+            stopped = true;
+            master.removeEventListener('timeupdate', redraw);
+            if (master._frameSyncDetach === detach) {
+              delete master._frameSyncDetach;
+            }
+            delete master.dataset.frameSyncWired;
+          };
           const redraw = () => {
+            if (stopped || !master.isConnected ||
+                master.dataset.frameSync !== 'master') {
+              detach();
+              return;
+            }
             // 同一帧不重复画；timeupdate 是窗口被遮挡时逐帧回调的兜底
             if (Math.abs(master.currentTime - lastDrawnTime) < 0.005) return;
             lastDrawnTime = master.currentTime;
             syncGeneration(screenViews);
             if (fading) syncGeneration(fading.views);
           };
+          master._frameSyncDetach = detach;
+          master.dataset.frameSyncWired = '1';
           master.addEventListener('timeupdate', redraw);
           if (typeof master.requestVideoFrameCallback === 'function') {
             const onFrame = () => {
+              if (stopped) return;
               redraw();
-              try { master.requestVideoFrameCallback(onFrame); }
-              catch (_e) { /* 忽略 */ }
+              if (!stopped) {
+                try { master.requestVideoFrameCallback(onFrame); }
+                catch (_e) { detach(); }
+              }
             };
             try { master.requestVideoFrameCallback(onFrame); }
-            catch (_e) { /* 忽略 */ }
+            catch (_e) { /* 忽略，timeupdate 兜底 */ }
           }
         }
+      } else if (typeof master._frameSyncDetach === 'function') {
+        master._frameSyncDetach();
       }
     });
     return shared;
@@ -269,30 +353,49 @@
   /** 跨输出窗口统一墙钟对齐：漂移 >0.15s 才 seek，不频繁打扰播放 */
   function alignToClock() {
     const sync = lastState && lastState.sync;
-    if (!sync || !sync.playing || lastState.transportPaused ||
-        lastState.blackout) return;
-    const layers = (lastState.scene && lastState.scene.layers) || [];
+    const active = !!(sync && sync.playing &&
+      !lastState.transportPaused && !lastState.blackout);
+    const layers = (lastState && lastState.scene &&
+      Array.isArray(lastState.scene.layers)) ? lastState.scene.layers : [];
     screenViews.forEach((view) => {
       view.wrapEl.querySelectorAll('.stage-layer').forEach((layerEl) => {
         const video = layerEl.querySelector(':scope > video');
-        if (!video || video.dataset.frameSync === 'slave' ||
-            video.paused || video.ended ||
-            !Number.isFinite(video.duration) || video.duration <= 0) return;
-        const layer = layers.find((l) => l.id === layerEl.dataset.layerId);
-        if (!layer || layer.type !== 'video') return;
+        if (!video) return;
+        const layer = layers.find((l) => l && l.id === layerEl.dataset.layerId);
+        if (!active || video.dataset.frameSync === 'slave' ||
+            video.paused || video.ended || layerEl.dataset.ended ||
+            !layer || layer.type !== 'video' ||
+            layer.playing === false || !layer.visible ||
+            !Number.isFinite(video.duration) || video.duration <= 0) {
+          // 校准停用/暂停/定格时倍速必须回 1，不能带着 0.94/1.06 一直漂
+          resetRate(video);
+          return;
+        }
+        // 克隆按源图层的 trim/时钟算应播时间，克隆自己的 trim
+        // 与源不一致时也不能把克隆 seek 离源
+        const sourceLayer = (layer.cloneOf &&
+          layers.find((l) => l && l.id === layer.cloneOf)) || layer;
         const expected = L.expectedSyncTime
-          ? L.expectedSyncTime(sync, layer, video.duration, Date.now())
+          ? L.expectedSyncTime(sync, sourceLayer, video.duration, Date.now())
           : null;
-        if (expected == null) return;
+        if (expected == null) { resetRate(video); return; }
+        const range = L.trimRange
+          ? L.trimRange(sourceLayer, video.duration)
+          : { start: 0, end: video.duration };
+        const span = range.end === Infinity
+          ? video.duration : range.end - range.start;
+        const loops = L.layerLoops ? L.layerLoops(sourceLayer)
+          : !!(sourceLayer.endAction &&
+              sourceLayer.endAction.type === 'loop');
         // 清单123 与画布/mpv 同一校准规则：小漂移微调倍速，
-        // 大漂移 seek；循环回绕按环形距离（driftCorrection 内）
+        // 大漂移 seek；循环回绕按裁剪区间环形距离
         const fix = L.driftCorrection
           ? L.driftCorrection(video.currentTime, expected, video.duration,
-              layer.endAction && layer.endAction.type === 'loop')
+              loops, span)
           : { action: 'none', rate: 1 };
         if (fix.action === 'seek') {
           try { video.currentTime = fix.target; } catch (_e) { /* 忽略 */ }
-          video.playbackRate = 1;
+          resetRate(video);
         } else {
           video.playbackRate = fix.rate;
         }
@@ -325,7 +428,13 @@
   }
 
   function applyScreens(state, restart) {
-    const slices = slicesForThisDisplay(state);
+    // 重复 screen id 只取第一块切片，不能两块共用同一视图互相覆盖
+    const seenScreens = new Set();
+    const slices = slicesForThisDisplay(state).filter((sl) => {
+      if (!sl.screen || seenScreens.has(sl.screen.id)) return false;
+      seenScreens.add(sl.screen.id);
+      return true;
+    });
     const wanted = new Set(slices.map((sl) => sl.screen.id));
     for (const id of [...screenViews.keys()]) {
       if (!wanted.has(id)) removeScreenView(id);
@@ -419,6 +528,49 @@
     }, remaining);
   }
 
+  /** 执行一次 seek：指定图层时源+克隆一起 seek（共用进度）；
+      元数据未到的元素排队，loadedmetadata 后补 seek 不能丢。 */
+  function runSeek(seek) {
+    if (!seek) return;
+    const layers = (lastState && lastState.scene &&
+      Array.isArray(lastState.scene.layers)) ? lastState.scene.layers : [];
+    const seekLayer = seek.layerId
+      ? layers.find((l) => l && l.id === seek.layerId) : null;
+    const seekEffective = seekLayer
+      ? effectiveLayerId(seekLayer) : (seek.layerId || '');
+    let stillPending = false;
+    screenViews.forEach((view) => {
+      view.wrapEl.querySelectorAll('video,audio').forEach((el) => {
+        const host = el.closest('[data-layer-id]');
+        if (!host || !el.getAttribute('src')) return;
+        if (el.dataset.frameSync === 'slave') return; // 主源 seek 后同帧
+        if (el.style.display === 'none') return; // 播放列表图片项
+        if (seekEffective) {
+          const layer = layerForHost(host);
+          const eff = layer ? effectiveLayerId(layer)
+            : host.dataset.layerId;
+          if (eff !== seekEffective) return;
+        }
+        if (!Number.isFinite(el.duration) || el.duration <= 0) {
+          stillPending = true;
+          if (!el.dataset.seekWired) {
+            el.dataset.seekWired = '1';
+            el.addEventListener('loadedmetadata', () => {
+              if (pendingSeek) runSeek(pendingSeek);
+            });
+          }
+          return;
+        }
+        resetRate(el);
+        try {
+          el.currentTime = Math.max(0,
+            Math.min(Number(seek.time) || 0, el.duration));
+        } catch (_e) { /* 未就绪忽略，pending 已排队 */ }
+      });
+    });
+    pendingSeek = stillPending ? seek : null;
+  }
+
   function apply() {
     if (!lastState) return;
     const restart = lastState.takeCounter !== lastTakeCounter;
@@ -436,23 +588,14 @@
     }
     if (lastState.blackout || lastState.transportPaused) finishTransition();
     applyScreens(lastState, restart);
-    // 控制端拖进度条：指定图层只 seek 该视频（清单77），未指定全部同步
+    // 控制端拖进度条：指定图层只 seek 该视频（清单77，克隆同 seek），
+    // 未指定全部同步；元数据未到排队补 seek
     const seek = lastState.seek || null;
     if (seek && seek.counter !== lastSeekCounter) {
       lastSeekCounter = seek.counter;
-      screenViews.forEach((view) => {
-        view.wrapEl.querySelectorAll('video,audio').forEach((el) => {
-          if (seek.layerId) {
-            const host = el.closest('[data-layer-id]');
-            if (!host || host.dataset.layerId !== seek.layerId) return;
-          }
-          if (!Number.isFinite(el.duration)) return;
-          try {
-            el.currentTime = Math.max(0,
-              Math.min(seek.time || 0, el.duration || seek.time || 0));
-          } catch (_e) { /* 未就绪忽略 */ }
-        });
-      });
+      runSeek(seek);
+    } else if (pendingSeek) {
+      runSeek(pendingSeek);
     }
     // 转场中途的重复推送（音量/亮度等）不要把新代增益重置为 1
     if (fading) {
@@ -460,20 +603,17 @@
       setViewsGain(screenViews, p);
       setViewsGain(fading.views, 1 - p);
     }
-    // 清单107：播出自动播放——未暂停未关闭输出时，停住的视频拉起来
-    if (!lastState.transportPaused && !lastState.blackout) {
-      screenViews.forEach((view) => {
-        view.wrapEl.querySelectorAll('video,audio').forEach((el) => {
-          const host = el.closest('[data-layer-id]');
-          const mpvOwned = (lastState.playbackCore === 'native' || lastState.playbackCore === 'mpv') && host &&
-            (lastState.mpvLayerIds || []).includes(host.dataset.layerId);
-          if (!mpvOwned && el.paused && el.getAttribute('src') &&
-              el.dataset.frameSync !== 'slave') {
-            el.play().catch(() => {});
-          }
-        });
+    // 清单107：播出自动播放——停住的媒体拉起来，但 playing=false/
+    // 隐藏/定格已结束/暂停/黑屏静音/mpv 接管的一律不拉，
+    // 独立音乐在传输暂停时照常拉起。
+    screenViews.forEach((view) => {
+      view.wrapEl.querySelectorAll('video,audio').forEach((el) => {
+        const host = el.closest('[data-layer-id]');
+        if (el.paused && mediaShouldPlay(el, host)) {
+          el.play().catch(() => {});
+        }
       });
-    }
+    });
     ensureSyncLoop();
     const b = 1 + (Number(lastState.outputBrightness) || 0) / 100;
     const c = 1 + (Number(lastState.outputContrast) || 0) / 100;

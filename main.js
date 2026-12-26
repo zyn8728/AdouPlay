@@ -54,7 +54,7 @@ function deliverProjectFile(filePath) {
   if (controlWindow && !controlWindow.isDestroyed() &&
       !controlWindow.webContents.isLoading()) {
     const payload = readProjectPayload(filePath);
-    if (payload) controlWindow.webContents.send('open-project-file', payload);
+    if (payload) safeSend(controlWindow, 'open-project-file', payload);
     if (controlWindow.isMinimized()) controlWindow.restore();
     controlWindow.focus();
   } else {
@@ -111,8 +111,50 @@ function registerFileAssociations() {
 
 let controlWindow = null;
 let allowControlClose = false; // v0.20.3 保存确认后放行关闭
+let controlReady = false; // 控制端加载完（close-requested 有人接）才算就绪
+let controlClosePending = false; // 已拦下一次关闭、等控制端确认保存
+let controlUnresponsive = false; // 控制端挂死时第二次点关闭可强制关，不卡死
 /** displayId(string) -> BrowserWindow */
 const outputWindows = new Map();
+/** 主进程主动关的输出窗（黑场/拔屏/识别结束/控制端关闭）：closed 时
+    不通知控制端取消启用，否则打开输出/插回显示器也恢复不了。 */
+const intentionalOutputClose = new WeakSet();
+/** displayId -> Set(layerId)：原生帧在该输出窗真画出过才对该路接管，
+    一路画出不代表另一路不黑（per-output 健康）。 */
+const nativeDrawnByDisplay = new Map();
+
+function isControlSender(event) {
+  try {
+    return !!(event && controlWindow && !controlWindow.isDestroyed() &&
+      event.sender === controlWindow.webContents);
+  } catch (_e) { return false; }
+}
+function outputIdForSender(event) {
+  if (!event || !event.sender) return '';
+  for (const [id, win] of outputWindows.entries()) {
+    try {
+      if (win && !win.isDestroyed() && win.webContents === event.sender) {
+        return id;
+      }
+    } catch (_e) { /* 继续找 */ }
+  }
+  return '';
+}
+function closeOutputWindowInternal(win) {
+  if (!win) return;
+  intentionalOutputClose.add(win);
+  try { if (!win.isDestroyed()) win.close(); } catch (_e) { /* 忽略 */ }
+}
+function safeSend(win, channel, payload) {
+  try {
+    if (win && !win.isDestroyed() && win.webContents &&
+        !win.webContents.isDestroyed()) {
+      win.webContents.send(channel, payload);
+      return true;
+    }
+  } catch (_e) { /* 窗口正在销毁，忽略 */ }
+  return false;
+}
 
 /* ---- mpv 播放芯（清单129 默认 mpv）：接管输出视频图层，
    mpv 进程/子窗口由 mpv-core.js 管理；清单127 纹理芯已隐藏。 ---- */
@@ -141,12 +183,12 @@ function ensureNativeCore() {
       },
       onLayerEnded: (layerId) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-layer-ended', layerId);
+          safeSend(controlWindow, 'mpv-layer-ended', layerId);
         }
       },
       onStatus: () => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+          safeSend(controlWindow, 'mpv-status', mpvStatusPayload());
         }
       },
       onHealth: () => {
@@ -154,12 +196,12 @@ function ensureNativeCore() {
         syncMpvCore();
         sendProgramToOutputs();
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+          safeSend(controlWindow, 'mpv-status', mpvStatusPayload());
         }
       },
       onFrameInfo: (info) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('native-frame-info', info);
+          safeSend(controlWindow, 'native-frame-info', info);
         }
       },
     });
@@ -230,23 +272,23 @@ function ensureMpvCore() {
       },
       onLayerEnded: (layerId) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-layer-ended', layerId);
+          safeSend(controlWindow, 'mpv-layer-ended', layerId);
         }
       },
       onStatus: (status) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+          safeSend(controlWindow, 'mpv-status', mpvStatusPayload());
         }
       },
       // 清单125 只解一份：mpv 抓帧小图给画布/回显预览共用
       onPreviewFrame: (frame) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-preview-frame', frame);
+          safeSend(controlWindow, 'mpv-preview-frame', frame);
         }
       },
       onAudioLevel: (level) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('audio-level', level);
+          safeSend(controlWindow, 'audio-level', level);
         }
       },
       // 清单128 mpv 健康变化立刻重发输出状态：确认出画面才停
@@ -254,7 +296,7 @@ function ensureMpvCore() {
       onHealth: () => {
         sendProgramToOutputs();
         if (controlWindow && !controlWindow.isDestroyed()) {
-          controlWindow.webContents.send('mpv-status', mpvStatusPayload());
+          safeSend(controlWindow, 'mpv-status', mpvStatusPayload());
         }
       },
     });
@@ -285,18 +327,52 @@ function syncMpvCore() {
 let lastCoreEpoch = null;
 /** 清单128 输出实际状态：mpv 只接管已确认出画面的图层，
     其余图层原芯照常播；纹理芯强制关（清单127 更卡隐藏）。 */
-function effectiveProgramState(state) {
+function effectiveProgramState(state, displayId) {
   if (!state) return state;
   const core = ensureMpvCore();
   const healthy = core ? core.healthyLayerIds() : new Set();
   const native = ensureNativeCore();
-  const nativeHealthy = native && state.playbackCore === 'native'
+  let nativeHealthy = native && state.playbackCore === 'native'
     ? [...native.healthyLayerIds()] : [];
   const nativePending = native && state.playbackCore === 'native'
     ? [...native.pendingLayerIds()] : [];
-  const mpvIds = (state.playbackCore === 'native' || state.playbackCore === 'mpv')
+  let mpvIds = (state.playbackCore === 'native' || state.playbackCore === 'mpv')
     ? (state.mpvLayerIds || []).filter((id) => healthy.has(id) &&
         !nativeHealthy.includes(id) && !nativePending.includes(id)) : []; // pending不让mpv空窗盖黑块
+  if (displayId != null && String(displayId) !== '') {
+    const id = String(displayId);
+    // 原生芯 per-output：一路输出真画出不代表另一路也画出了；
+    // 没在这路画出的图层这路继续原芯播，不黑。
+    const drawn = nativeDrawnByDisplay.get(id);
+    nativeHealthy = nativeHealthy.filter((layerId) => drawn && drawn.has(layerId));
+    // mpv per-slice：同图层在这路输出的每个切片实例都健康才停
+    // 原芯；任一切片未健康，这路原芯照播（健康切片由 mpv 子窗
+    // 盖在上面），绝不因一片健康就让另一片黑。
+    if (mpvIds.length && core && typeof core.healthyKeys === 'function') {
+      try {
+        const win = outputWindows.get(id);
+        const bounds = win && !win.isDestroyed() ? win.getBounds() : null;
+        const logic = require('./renderer/logic.js');
+        const placements = bounds ? logic.mpvPlacements(
+          Object.assign({}, state, {
+            mpvExcludeLayerIds: [...nativeHealthy, ...nativePending],
+          }), id, { width: bounds.width, height: bounds.height }) : [];
+        const keysByLayer = new Map();
+        for (const pl of placements) {
+          if (!keysByLayer.has(pl.layerId)) keysByLayer.set(pl.layerId, []);
+          keysByLayer.get(pl.layerId).push(pl.key);
+        }
+        const healthyKeys = core.healthyKeys();
+        mpvIds = mpvIds.filter((layerId) => {
+          const keys = keysByLayer.get(layerId);
+          return !!(keys && keys.length &&
+            keys.every((k) => healthyKeys.has(k)));
+        });
+      } catch (_e) {
+        mpvIds = []; // 算不出落位就原芯播，mpv 健康子窗仍盖在上面，不黑
+      }
+    }
+  }
   const ids = [...new Set([...nativeHealthy, ...mpvIds])];
   return Object.assign({}, state, {
     textureCore: false,
@@ -308,9 +384,9 @@ function effectiveProgramState(state) {
 }
 function sendProgramToOutputs() {
   if (!lastProgramState) return;
-  const effective = effectiveProgramState(lastProgramState);
-  for (const win of outputWindows.values()) {
-    if (!win.isDestroyed()) win.webContents.send('program-state', effective);
+  for (const [id, win] of outputWindows.entries()) {
+    safeSend(win, 'program-state',
+      effectiveProgramState(lastProgramState, id));
   }
 }
 
@@ -415,7 +491,7 @@ function serializeDisplays() {
 function broadcastDisplays() {
   const displays = serializeDisplays();
   if (controlWindow && !controlWindow.isDestroyed()) {
-    controlWindow.webContents.send('displays-changed', displays);
+    safeSend(controlWindow, 'displays-changed', displays);
   }
   reconcileOutputWindows(displays);
   return displays;
@@ -443,9 +519,16 @@ function reconcileOutputWindows(displays) {
   const wanted = effectiveOutputs(present);
 
   for (const [id, win] of [...outputWindows.entries()]) {
+    if (!win || win.isDestroyed()) {
+      // 已销毁却还占着表：不清掉就永远不重开这一路
+      outputWindows.delete(id);
+      nativeDrawnByDisplay.delete(id);
+      continue;
+    }
     if (!wanted.has(id) || !present.has(id)) {
       outputWindows.delete(id);
-      if (!win.isDestroyed()) win.close();
+      nativeDrawnByDisplay.delete(id);
+      closeOutputWindowInternal(win); // 主动关：不通知控制端取消启用
     }
   }
   for (const id of wanted) {
@@ -487,24 +570,47 @@ function openOutputWindow(display) {
     },
   });
   outputWindows.set(display.id, win);
+  nativeDrawnByDisplay.delete(display.id); // 新窗没画出过原生帧，重新确认
   win.loadFile(path.join(__dirname, 'renderer', 'output.html'), {
     query: { displayId: display.id },
   });
-  win.once('ready-to-show', () => win.show());
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
   win.webContents.once('did-finish-load', () => {
     if (lastProgramState && !win.isDestroyed()) {
-      win.webContents.send('program-state', effectiveProgramState(lastProgramState));
+      safeSend(win, 'program-state',
+        effectiveProgramState(lastProgramState, display.id));
     }
     syncMpvCore();
   });
+  // 输出渲染进程崩了：关窗走 closed 的统一对账/通知，不留黑窗占表
+  win.webContents.on('render-process-gone', () => {
+    try { if (!win.isDestroyed()) win.close(); } catch (_e) { /* 忽略 */ }
+  });
   win.on('closed', () => {
-    if (outputWindows.get(display.id) === win) outputWindows.delete(display.id);
+    const wasCurrent = outputWindows.get(display.id) === win;
+    if (wasCurrent) outputWindows.delete(display.id);
+    nativeDrawnByDisplay.delete(display.id);
+    if (wasCurrent && !intentionalOutputClose.has(win) && controlWindow &&
+        !controlWindow.isDestroyed()) {
+      // 外部关窗（Alt+F4/崩溃等）：取消这一路启用、通知控制端、
+      // 再对账其余输出；不通知的话界面还以为在播、也不会重开。
+      desiredOutputs.delete(display.id);
+      if (identifyUntil > Date.now()) stopIdentify();
+      reconcileOutputWindows();
+      safeSend(controlWindow, 'output-closed', display.id);
+    }
     syncMpvCore(); // 输出关了，mpv 子窗口/进程跟着停
   });
   return win;
 }
 
 function createControlWindow() {
+  // 新窗口一律重置关闭放行/就绪状态：上一个窗口确认过关闭，
+  // 不能让下一个窗口绕过未保存提示直接关。
+  allowControlClose = false;
+  controlReady = false;
+  controlClosePending = false;
+  controlUnresponsive = false;
   controlWindow = new BrowserWindow({
     width: 1600,
     height: 980,
@@ -524,30 +630,78 @@ function createControlWindow() {
     },
   });
   controlWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  // v0.20.3 关软件先问控制端是否保存，未确认不关
+  const thisControl = controlWindow;
+  thisControl.on('unresponsive', () => { controlUnresponsive = true; });
+  thisControl.on('responsive', () => { controlUnresponsive = false; });
+  // v0.20.3 关软件先问控制端是否保存，未确认不关；但不能卡死：
+  // 加载失败/渲染崩溃/挂死后再次点关闭直接放行。
   controlWindow.on('close', (event) => {
     if (allowControlClose) return;
+    let crashed = false;
+    try { crashed = thisControl.webContents.isCrashed(); } catch (_e) { /* 忽略 */ }
+    if (crashed || (controlClosePending && controlUnresponsive)) {
+      allowControlClose = true;
+      return;
+    }
     event.preventDefault();
-    if (!controlWindow.isDestroyed()) {
-      controlWindow.webContents.send('close-requested');
+    controlClosePending = true;
+    if (controlReady) {
+      safeSend(thisControl, 'close-requested');
+      try { thisControl.focus(); } catch (_e) { /* 忽略 */ }
+    }
+    // 未就绪：先排队，did-finish-load 后补发，不丢也不绕过保存确认
+  });
+  controlWindow.webContents.on('render-process-gone', () => {
+    controlReady = false;
+    if (controlClosePending) {
+      allowControlClose = true;
+      try { if (!thisControl.isDestroyed()) thisControl.close(); }
+      catch (_e) { /* 忽略 */ }
+    }
+  });
+  controlWindow.webContents.once('did-fail-load', (_e, _code, _desc, _url, isMainFrame) => {
+    if (isMainFrame === false) return;
+    controlReady = false;
+    if (controlClosePending) {
+      allowControlClose = true;
+      try { if (!thisControl.isDestroyed()) thisControl.close(); }
+      catch (_e2) { /* 忽略 */ }
     }
   });
   controlWindow.webContents.once('did-finish-load', () => {
+    controlReady = true;
     broadcastDisplays();
+    if (controlClosePending && !allowControlClose) {
+      safeSend(thisControl, 'close-requested');
+    }
     if (pendingProjectPath) {
       const filePath = pendingProjectPath;
       pendingProjectPath = '';
       const payload = readProjectPayload(filePath);
       if (payload) {
-        controlWindow.webContents.send('open-project-file', payload);
+        safeSend(controlWindow, 'open-project-file', payload);
       }
     }
   });
   controlWindow.on('closed', () => {
-    controlWindow = null;
+    if (controlWindow === thisControl) controlWindow = null;
+    // 全量重置：放行标记/节目/启用集合不带进下一个窗口（macOS
+    // activate 重建时旧节目不能自己把输出打开）。
+    allowControlClose = false;
+    controlReady = false;
+    controlClosePending = false;
+    controlUnresponsive = false;
     stopIdentify();
+    desiredOutputs = new Set();
+    lastProgramState = null;
+    lastProgramBlackout = null;
+    lastCoreEpoch = null;
+    nativeDrawnByDisplay.clear();
+    if (textureCore) textureCore.stop();
+    if (nativeCore) nativeCore.stopAll();
+    if (mpvCore) mpvCore.stopAll();
     for (const win of outputWindows.values()) {
-      if (!win.isDestroyed()) win.close();
+      closeOutputWindowInternal(win);
     }
     outputWindows.clear();
   });
@@ -594,26 +748,84 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  allowControlClose = false;
+  controlClosePending = false;
   if (textureCore) textureCore.stop();
   if (nativeCore) nativeCore.stopAll();
   if (mpvCore) mpvCore.stopAll();
   if (process.platform !== 'darwin') app.quit();
 });
 app.on('before-quit', () => {
+  // 控制窗还在且未确认保存时，关闭会被拦下问保存；这时先停芯
+  // 会让软件活着但画面芯死了。等确认关闭后 window-all-closed 再停。
+  if (controlWindow && !controlWindow.isDestroyed() && !allowControlClose) {
+    return;
+  }
   if (textureCore) textureCore.stop();
   if (nativeCore) nativeCore.stopAll();
   if (mpvCore) mpvCore.stopAll();
 });
 
-/* ---------------- IPC ---------------- */
+/* ---- 原子写：唯一临时名 + 写后读回校验 + 校验过才 rename ----
+   固定 .tmp 名在并发保存/备份时会互相踩；先 rename 后校验则
+   坏 JSON 已经覆盖了原工程，校验失败也救不回来。 */
+let atomicTmpCounter = 0;
+function uniqueTmpPath(filePath) {
+  atomicTmpCounter += 1;
+  return filePath + '.tmp-' + process.pid + '-' + Date.now() + '-' +
+    atomicTmpCounter + '-' + Math.random().toString(36).slice(2, 8);
+}
+function validateProjectJson(text) {
+  const parsed = JSON.parse(String(text || ''));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('工程数据不是对象，已取消保存（原文件未动）');
+  }
+  if (parsed.scenes != null && !Array.isArray(parsed.scenes)) {
+    throw new Error('工程数据 scenes 不是数组，已取消保存（原文件未动）');
+  }
+  if (parsed.media != null && !Array.isArray(parsed.media)) {
+    throw new Error('工程数据 media 不是数组，已取消保存（原文件未动）');
+  }
+  if (!Array.isArray(parsed.scenes) && !parsed.previewScene &&
+      !parsed.programSnapshot) {
+    throw new Error('工程数据缺少预案，已取消保存（原文件未动）');
+  }
+  return parsed;
+}
+async function atomicWriteText(filePath, text, validate) {
+  const body = String(text == null ? '' : text);
+  if (validate) validate(body); // 写盘前先校验，坏数据不落盘
+  const tmp = uniqueTmpPath(filePath);
+  try {
+    await fs.promises.writeFile(tmp, body, 'utf8');
+    const back = await fs.promises.readFile(tmp, 'utf8');
+    if (back !== body) throw new Error('写入校验不一致，已取消保存（原文件未动）');
+    const parsed = validate ? validate(back) : null; // rename 前再校验读回内容
+    await fs.promises.rename(tmp, filePath);
+    return parsed;
+  } catch (e) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    throw e;
+  }
+}
 
-ipcMain.handle('get-displays', () => serializeDisplays());
+/* ---------------- IPC ---------------- */
+/* 发送方校验：除 output-close-request（输出窗关自己）与
+   native-frame-drawn（控制/输出回执）外，全部只认控制窗。
+   输出窗/网页图层不能借 IPC 保存工程、关软件、改节目状态。 */
+
+ipcMain.handle('get-displays', (event) =>
+  isControlSender(event) ? serializeDisplays() : []);
 /* 清单138 顶栏窗口按钮 */
-ipcMain.on('confirm-close', () => {
+ipcMain.on('confirm-close', (event) => {
+  if (!isControlSender(event)) return;
   allowControlClose = true;
+  controlClosePending = false;
   if (controlWindow && !controlWindow.isDestroyed()) controlWindow.close();
+  else allowControlClose = false; // 没窗可关不留放行标记
 });
-ipcMain.on('window-control', (_event, action) => {
+ipcMain.on('window-control', (event, action) => {
+  if (!isControlSender(event)) return;
   if (!controlWindow || controlWindow.isDestroyed()) return;
   if (action === 'minimize') controlWindow.minimize();
   else if (action === 'maximize') {
@@ -623,7 +835,8 @@ ipcMain.on('window-control', (_event, action) => {
 });
 
 /** 启动参数带工程文件时，渲染端取待打开工程（与推送二选一，先到先得） */
-ipcMain.handle('get-pending-project', () => {
+ipcMain.handle('get-pending-project', (event) => {
+  if (!isControlSender(event)) return null;
   if (!pendingProjectPath) return null;
   const filePath = pendingProjectPath;
   pendingProjectPath = '';
@@ -631,15 +844,18 @@ ipcMain.handle('get-pending-project', () => {
 });
 
 /** 控制端同步「打开哪些输出窗口」（已绑定且已映射的 displayId 数组） */
-ipcMain.on('sync-outputs', (_event, enabledIds) => {
-  desiredOutputs = new Set((enabledIds || []).map(String));
+ipcMain.on('sync-outputs', (event, enabledIds) => {
+  if (!isControlSender(event) || !Array.isArray(enabledIds)) return;
+  desiredOutputs = new Set(enabledIds.map(String));
   reconcileOutputWindows();
   syncMpvCore();
 });
 
 /** 控制端推送节目状态 -> 转发给全部输出窗口 */
 let lastProgramBlackout = null;
-ipcMain.on('program-state', (_event, state) => {
+ipcMain.on('program-state', (event, state) => {
+  if (!isControlSender(event)) return;
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return;
   lastProgramState = state;
   // 清单120：只有关闭/打开输出变化才重排输出窗口，日常推送不反复
   // setBounds/全屏校验（清单102 行为不变）
@@ -665,39 +881,53 @@ ipcMain.on('program-state', (_event, state) => {
 });
 
 /** v0.15.0 mpv 原型状态（设置界面显示可用性/进程数/错误） */
-ipcMain.handle('mpv-status', () => mpvStatusPayload());
+ipcMain.handle('mpv-status', (event) =>
+  isControlSender(event) ? mpvStatusPayload() : null);
 
 /** 清单154 renderer 真正画出原生帧的回执：这才算真画面接管 */
 ipcMain.on('native-frame-drawn', (event, payload) => {
   const core = ensureNativeCore();
-  if (!core || !payload) return;
-  const fromOutput = outputWindows.size === 0 ||
-    [...outputWindows.values()].some((w) => !w.isDestroyed() &&
-      w.webContents === event.sender);
-  core.noteDrawn(payload.layerId, payload.frameSeq, fromOutput);
+  if (!core || !payload || typeof payload !== 'object') return;
+  const outputId = outputIdForSender(event);
+  const fromControl = isControlSender(event);
+  if (!outputId && !fromControl) return; // 只认控制窗/输出窗回执
+  // 无输出窗时控制端画出不算输出接管（否则后来开输出可能黑）
+  const accepted = core.noteDrawn(payload.layerId, payload.frameSeq, !!outputId);
+  if (accepted && outputId) {
+    let drawn = nativeDrawnByDisplay.get(outputId);
+    if (!drawn) { drawn = new Set(); nativeDrawnByDisplay.set(outputId, drawn); }
+    if (!drawn.has(payload.layerId)) {
+      drawn.add(payload.layerId);
+      sendProgramToOutputs(); // 这路首次真画出，立刻切原生接管
+    }
+  }
 });
 
 /** 清单126 纹理芯覆盖矩形（画布/回显图层框，DIP 屏幕坐标） */
-ipcMain.on('texture-rects', (_event, items) => {
+ipcMain.on('texture-rects', (event, items) => {
+  if (!isControlSender(event) || !Array.isArray(items)) return;
   try { syncTextureRects(items); } catch (_e) { /* 原型不拖垮主流程 */ }
 });
 
 /** 识别显示器：全部显示设备临时打开输出窗口，返回截止时间戳 */
-ipcMain.handle('identify-displays', (_event, durationMs) => startIdentify(durationMs));
+ipcMain.handle('identify-displays', (event, durationMs) =>
+  isControlSender(event) ? startIdentify(durationMs) : 0);
 
 /** 输出窗口里按 Esc / 双击：请求关闭该显示器输出，并通知控制端取消启用 */
-ipcMain.on('output-close-request', (_event, displayId) => {
+ipcMain.on('output-close-request', (event, displayId) => {
   const id = String(displayId);
+  // 只认该输出窗自己关自己，不能借 IPC 关别的路/控制端伪造
+  if (outputIdForSender(event) !== id) return;
   desiredOutputs.delete(id);
   // 识别期间按 Esc 视为安全退出：结束识别，避免 reconcile 把窗口重新打开
   if (identifyUntil > Date.now()) stopIdentify();
   const win = outputWindows.get(id);
   outputWindows.delete(id);
-  if (win && !win.isDestroyed()) win.close();
+  nativeDrawnByDisplay.delete(id);
+  closeOutputWindowInternal(win); // 通知只发下面这一次，closed 不重复
   reconcileOutputWindows();
-  if (controlWindow && !controlWindow.isDestroyed()) {
-    controlWindow.webContents.send('output-closed', id);
-  }
+  safeSend(controlWindow, 'output-closed', id);
+  syncMpvCore();
 });
 
 const MEDIA_EXTENSIONS = [
@@ -708,7 +938,8 @@ const MEDIA_EXTENSIONS = [
 ];
 
 /** 打开文件位置：在资源管理器里选中素材源文件；不存在返回 {ok:false,path} */
-ipcMain.handle('show-item-in-folder', async (_event, filePath) => {
+ipcMain.handle('show-item-in-folder', async (event, filePath) => {
+  if (!isControlSender(event)) return { ok: false, path: '' };
   // 清单140：规范化路径后在资源管理器选中文件；文件不在也打开所在文件夹
   let p = typeof filePath === 'string' ? filePath.trim() : '';
   if (/^file:/i.test(p)) {
@@ -734,7 +965,8 @@ ipcMain.handle('show-item-in-folder', async (_event, filePath) => {
   }
 });
 
-ipcMain.handle('import-media', async () => {
+ipcMain.handle('import-media', async (event) => {
+  if (!isControlSender(event)) return [];
   const result = await dialog.showOpenDialog(controlWindow, {
     title: '导入素材（视频 / 音乐 / 图片 / PDF）',
     properties: ['openFile', 'multiSelections'],
@@ -748,7 +980,8 @@ ipcMain.handle('import-media', async () => {
 });
 
 /** 清单84 音乐波形：读音乐文件字节给渲染端解码画波形（限音频扩展名/200MB） */
-ipcMain.handle('read-audio-file', async (_event, filePath) => {
+ipcMain.handle('read-audio-file', async (event, filePath) => {
+  if (!isControlSender(event)) return null;
   const p = typeof filePath === 'string' ? filePath : '';
   if (!/\.(mp3|wav|m4a|aac|ogg|oga|flac|opus)$/i.test(p)) return null;
   try {
@@ -758,7 +991,11 @@ ipcMain.handle('read-audio-file', async (_event, filePath) => {
   } catch (_e) { return null; }
 });
 
-ipcMain.handle('save-project', async (_event, jsonText, defaultName, existingPath) => {
+ipcMain.handle('save-project', async (event, jsonText, defaultName, existingPath) => {
+  if (!isControlSender(event)) return { error: '非控制窗口不能保存工程' };
+  try { validateProjectJson(jsonText); } catch (e) {
+    return { error: (e && e.message) || String(e) }; // 坏数据连保存框都不弹
+  }
   // v0.9.0 清单65：默认名 Adou+月日+时间（如 Adou1222-1541，不要年份），可改
   let name = String(defaultName || '');
   if (!/^Adou\d{4}-\d{4}$/.test(name)) {
@@ -782,13 +1019,10 @@ ipcMain.handle('save-project', async (_event, jsonText, defaultName, existingPat
     filePath = result.filePath;
   }
   try {
-    // 先写临时文件再改名，写一半崩溃不毁原工程；写完读回校验，
-    // 确认预案/素材真的在文件里（清单64：保存打开空白的防线）。
-    const tmp = filePath + '.tmp';
-    await fs.promises.writeFile(tmp, String(jsonText || ''), 'utf8');
-    await fs.promises.rename(tmp, filePath);
-    const back = JSON.parse(
-      await fs.promises.readFile(filePath, 'utf8'));
+    // 唯一临时名写、读回校验通过才 rename 覆盖原工程；
+    // 校验失败原文件原样保留（清单64 保存打开空白的防线）。
+    const back = await atomicWriteText(
+      filePath, String(jsonText || ''), validateProjectJson);
     return {
       path: filePath,
       scenes: Array.isArray(back.scenes) ? back.scenes.length : 0,
@@ -800,7 +1034,8 @@ ipcMain.handle('save-project', async (_event, jsonText, defaultName, existingPat
 });
 
 /** 打开工程：返回 {text, dir, path}；dir 为工程文件所在目录（工程包相对素材以此为基准） */
-ipcMain.handle('open-project', async () => {
+ipcMain.handle('open-project', async (event) => {
+  if (!isControlSender(event)) return null;
   const result = await dialog.showOpenDialog(controlWindow, {
     title: '打开工程',
     properties: ['openFile'],
@@ -813,7 +1048,8 @@ ipcMain.handle('open-project', async () => {
 });
 
 /** 批量检查素材文件是否存在：paths 数组 -> {path: boolean} */
-ipcMain.handle('check-files', async (_event, paths) => {
+ipcMain.handle('check-files', async (event, paths) => {
+  if (!isControlSender(event)) return {};
   const result = {};
   await Promise.all((Array.isArray(paths) ? paths : []).map(async (p) => {
     if (typeof p !== 'string' || !p) {
@@ -843,8 +1079,10 @@ function packageFolderName(now) {
  * 工程本身写为包根目录的 project.json。
  * 返回 {dir, fileCount, missing:[源路径]}；取消返回 null；出错返回 {error}。
  */
-ipcMain.handle('package-project', async (_event, jsonText) => {
+ipcMain.handle('package-project', async (event, jsonText) => {
+  if (!isControlSender(event)) return { error: '非控制窗口不能打包工程' };
   try {
+    validateProjectJson(jsonText);
     const result = await dialog.showOpenDialog(controlWindow, {
       title: '选择工程包存放位置',
       properties: ['openDirectory', 'createDirectory'],
@@ -897,11 +1135,8 @@ ipcMain.handle('package-project', async (_event, jsonText) => {
     }
 
     const projectFile = path.join(packageDir, 'project.json');
-    await fs.promises.writeFile(
-      projectFile,
-      JSON.stringify(project, null, 2),
-      'utf8'
-    );
+    await atomicWriteText(projectFile,
+      JSON.stringify(project, null, 2), validateProjectJson);
     // 清单145：包里带说明，换电脑照着打开；网页图层网址在工程里，不用拷
     await fs.promises.writeFile(
       path.join(packageDir, '打开说明.txt'),
@@ -919,7 +1154,8 @@ ipcMain.handle('package-project', async (_event, jsonText) => {
 /* ---------------- v0.4.0 素材重链 / 工程备份 / 日志导出 ---------------- */
 
 /** 选一个文件夹，递归收集其中媒体文件路径（重链匹配用，限深限量防卡死） */
-ipcMain.handle('pick-relink-folder', async () => {
+ipcMain.handle('pick-relink-folder', async (event) => {
+  if (!isControlSender(event)) return null;
   const result = await dialog.showOpenDialog(controlWindow, {
     title: '选择素材所在文件夹（批量重新链接）',
     properties: ['openDirectory'],
@@ -954,15 +1190,16 @@ function backupDir() {
  * 只保留最近 5 份（轮转规则在 logic.backupRotation，与单测一致）。
  * 先写临时文件再改名，写一半崩溃也不会毁掉已有备份；绝不覆盖唯一副本。
  */
-ipcMain.handle('backup-project', async (_event, jsonText) => {
+ipcMain.handle('backup-project', async (event, jsonText) => {
+  if (!isControlSender(event)) return { error: '非控制窗口不能备份工程' };
   try {
+    validateProjectJson(jsonText);
     const logic = require('./renderer/logic.js');
     const dir = backupDir();
     await fs.promises.mkdir(dir, { recursive: true });
     const name = logic.backupFileName(new Date());
-    const tmp = path.join(dir, name + '.tmp');
-    await fs.promises.writeFile(tmp, String(jsonText || ''), 'utf8');
-    await fs.promises.rename(tmp, path.join(dir, name));
+    await atomicWriteText(path.join(dir, name),
+      String(jsonText || ''), validateProjectJson);
     const names = await fs.promises.readdir(dir);
     for (const old of logic.backupRotation(names, 5)) {
       await fs.promises.unlink(path.join(dir, old)).catch(() => {});
@@ -973,7 +1210,8 @@ ipcMain.handle('backup-project', async (_event, jsonText) => {
   }
 });
 /** 备份列表（新到旧）：[{name, mtime, size}] */
-ipcMain.handle('list-backups', async () => {
+ipcMain.handle('list-backups', async (event) => {
+  if (!isControlSender(event)) return [];
   try {
     const dir = backupDir();
     const names = (await fs.promises.readdir(dir))
@@ -990,7 +1228,8 @@ ipcMain.handle('list-backups', async () => {
   }
 });
 /** 读取一份备份文本；文件名严格校验，防路径穿越 */
-ipcMain.handle('read-backup', async (_event, name) => {
+ipcMain.handle('read-backup', async (event, name) => {
+  if (!isControlSender(event)) return null;
   if (!/^autosave-\d{8}-\d{6}\\.json$/.test(String(name || ''))) return null;
   try {
     return await fs.promises.readFile(path.join(backupDir(), name), 'utf8');
@@ -999,7 +1238,8 @@ ipcMain.handle('read-backup', async (_event, name) => {
   }
 });
 /** 保存文本文件（操作日志导出 .txt/.csv），返回路径或 null */
-ipcMain.handle('save-text-file', async (_event, payload) => {
+ipcMain.handle('save-text-file', async (event, payload) => {
+  if (!isControlSender(event)) return null;
   const p = payload || {};
   const result = await dialog.showSaveDialog(controlWindow, {
     title: '导出操作日志',
@@ -1010,6 +1250,6 @@ ipcMain.handle('save-text-file', async (_event, payload) => {
     ],
   });
   if (result.canceled || !result.filePath) return null;
-  await fs.promises.writeFile(result.filePath, String(p.text || ''), 'utf8');
+  await atomicWriteText(result.filePath, String(p.text || ''));
   return result.filePath;
 });

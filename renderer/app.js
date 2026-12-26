@@ -42,8 +42,12 @@
   });
   // 鼠标抬起会把光标放回点击处取消全选，点击后再次全选直接打字
   document.addEventListener('click', (e) => {
-    if (!isNumberInput(e.target)) return;
+    if (!isNumberInput(e.target) || e.target.dataset.numClicked) return;
+    e.target.dataset.numClicked = '1';
     setTimeout(() => { try { e.target.select(); } catch (_err) {} }, 0);
+  });
+  document.addEventListener('focusout', (e) => {
+    if (isNumberInput(e.target)) delete e.target.dataset.numClicked;
   });
   document.addEventListener('input', (e) => {
     if (!isNumberInput(e.target)) return;
@@ -73,8 +77,9 @@
     const v = L.parseNumberInput(el.value, fallback, opts);
     if (v == null || !Number.isFinite(v)) return;
     if (String(v) !== el.value) el.value = String(v);
+    const changed = committed == null || String(v) !== String(committed);
     el.dataset.numCommitted = el.value;
-    // 派发 input+change 让各参数处理按最终值生效一次（幂等）
+    if (!changed) return;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   });
@@ -366,7 +371,7 @@
       回车/确定回调输入值，Esc/取消回调 null。 */
   function askText(title, defaultValue, onOk) {
     const old = document.getElementById('ask-dialog');
-    if (old) old.remove();
+    if (old && old._askDone) old._askDone(null); else if (old) old.remove();
     const box = document.createElement('div');
     box.id = 'ask-dialog';
     box.className = 'ask-dialog';
@@ -379,13 +384,16 @@
     const input = box.querySelector('#ask-dialog-input');
     input.value = defaultValue || '';
     input.focus(); input.select();
-    const done = (value) => { box.remove(); if (onOk) onOk(value); };
+    let finished = false;
+    const done = (value) => { if (finished) return; finished = true; box.remove(); if (onOk) onOk(value); };
+    box._askDone = done;
     box.querySelector('#ask-dialog-ok').addEventListener('click',
       () => done(input.value));
     box.querySelector('#ask-dialog-cancel').addEventListener('click',
       () => done(null));
     input.addEventListener('keydown', (e) => {
       e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') done(input.value);
       else if (e.key === 'Escape') done(null);
     });
@@ -725,6 +733,7 @@
   function stripTimerRuntime(layers) {
     return (layers || []).map((l) => {
       const c = Object.assign({}, l);
+      delete c.id; delete c.cloneOf;
       delete c.countdownEndsAt; delete c.countdownRemainingSec;
       delete c.countupStartedAt; delete c.countupElapsedSec;
       return c;
@@ -736,7 +745,8 @@
     const pv = state.previewScene;
     return src.name !== pv.name ||
       (src.shortcut || '') !== (pv.shortcut || '') ||
-      (src.soundLayerId || null) !== (pv.soundLayerId || null) ||
+      src.layers.findIndex((l) => l.id === src.soundLayerId) !==
+        pv.layers.findIndex((l) => l.id === pv.soundLayerId) ||
       (src.fadeInMs == null ? null : src.fadeInMs) !==
         (pv.fadeInMs == null ? null : pv.fadeInMs) ||
       (src.fadeOutMs == null ? null : src.fadeOutMs) !==
@@ -1300,9 +1310,8 @@
     if (!sourceScene()) applyPendingPresetName();
     const thumb = captureCanvasThumbnail();
     if (thumb) state.previewScene.thumbnail = thumb;
-    state.previewScene.fadeInMs = state.takeFadeMs;
-    state.previewScene.fadeOutMs = state.fadeOutMs == null
-      ? state.takeFadeMs : state.fadeOutMs;
+    if (state.previewScene.fadeInMs == null) state.previewScene.fadeInMs = state.takeFadeMs;
+    if (state.previewScene.fadeOutMs == null) state.previewScene.fadeOutMs = state.fadeOutMs == null ? state.takeFadeMs : state.fadeOutMs;
     if (state.previewScene.outputVolume == null) {
       state.previewScene.outputVolume = state.settings.outputVolume;
     }
@@ -1324,9 +1333,8 @@
     applyPendingPresetName();
     const thumb = captureCanvasThumbnail();
     if (thumb) state.previewScene.thumbnail = thumb;
-    state.previewScene.fadeInMs = state.takeFadeMs;
-    state.previewScene.fadeOutMs = state.fadeOutMs == null
-      ? state.takeFadeMs : state.fadeOutMs;
+    if (state.previewScene.fadeInMs == null) state.previewScene.fadeInMs = state.takeFadeMs;
+    if (state.previewScene.fadeOutMs == null) state.previewScene.fadeOutMs = state.fadeOutMs == null ? state.takeFadeMs : state.fadeOutMs;
     if (state.previewScene.outputVolume == null) {
       state.previewScene.outputVolume = state.settings.outputVolume;
     }
@@ -1337,6 +1345,8 @@
     // 新预案不抢旧预案快捷键（logic 已清空 copy.shortcut），互不冲突
     state.previewSceneId = saved.id;
     state.previewScene.id = saved.id;
+    saved.layers.forEach((l, i) => { if (state.previewScene.layers[i]) state.previewScene.layers[i].id = l.id; });
+    state.previewScene.soundLayerId = saved.soundLayerId;
     state.previewScene.name = saved.name;
     state.previewScene.shortcut = '';
     renderPresets();
@@ -1349,16 +1359,23 @@
   }
   /** 右键更新预案：用当前画布覆盖该预案，不播出、不切换。 */
   function updatePreset(scene) {
+    if (scene.id !== state.previewSceneId &&
+        !window.confirm('用当前画布覆盖预案「' + scene.name + '」？')) return;
+    if (!state.previewScene.layers.length && scene.layers.length &&
+        !window.confirm('当前画布是空的，覆盖后预案「' + scene.name + '」会变空。继续吗？')) return;
     const thumb = captureCanvasThumbnail();
     if (thumb) state.previewScene.thumbnail = thumb;
-    state.previewScene.fadeInMs = state.takeFadeMs;
-    state.previewScene.fadeOutMs = state.fadeOutMs == null
-      ? state.takeFadeMs : state.fadeOutMs;
+    if (state.previewScene.fadeInMs == null) state.previewScene.fadeInMs = state.takeFadeMs;
+    if (state.previewScene.fadeOutMs == null) state.previewScene.fadeOutMs = state.fadeOutMs == null ? state.takeFadeMs : state.fadeOutMs;
     normalizeAudio(state.previewScene);
     const updated = L.updatePresetFromCanvas(state.scenes, scene.id, state.previewScene);
     if (!updated) return;
     ensureSceneDefaults(updated);
-    if (scene.id === state.previewSceneId) state.previewScene.name = updated.name;
+    if (scene.id === state.previewSceneId) {
+      state.previewScene.name = updated.name;
+      updated.layers.forEach((l, i) => { if (state.previewScene.layers[i]) state.previewScene.layers[i].id = l.id; });
+      state.previewScene.soundLayerId = updated.soundLayerId;
+    }
     renderPresets();
     renderMainKV();
     updateDirtyUI();
@@ -1905,11 +1922,11 @@
      不影响单击选中/双击编辑），手柄拖角缩放，几何走 logic.dragLayerRect。 */
   let layerDrag = null;
   function beginLayerDrag(e, layer, mode) {
-    if (!layer || layer.locked) return false;
+    if (!layer || layer.locked || e.button !== 0) return false;
     layerDrag = {
       layerId: layer.id, mode: mode,
       startX: e.clientX, startY: e.clientY, moved: false,
-      orig: { x: layer.x, y: layer.y, width: layer.width, height: layer.height },
+      pointerId: e.pointerId, orig: { x: layer.x, y: layer.y, width: layer.width, height: layer.height },
     };
     return true;
   }
@@ -1928,7 +1945,7 @@
     let guideX = null, guideY = null;
     const others = previewScene().layers.filter((l) =>
       l.id !== layer.id && l.visible !== false);
-    const th = Math.max(6, 12 / Math.max(0.05, previewScale));
+    const th = Math.min(40, 10 / Math.max(0.05, previewScale));
     if (layerDrag.mode === 'move') {
       const r = L.dragLayerRect(o, 'move', dx, dy);
       const snapped = L.snapLayerRect(o, r, 'move', others, snapGuideRects(), th);
@@ -1942,6 +1959,7 @@
         { width: o.width, height: o.height, aspectRatio: layer.aspectRatio }, media);
       const r = L.aspectResize(o, corner, dx, dy, ratio);
       layer.x = r.x; layer.y = r.y; layer.width = r.width; layer.height = r.height;
+      if (layer.type === 'audio') layer.height = Math.round(layer.width / 2);
     } else {
       const r = L.dragLayerRect(o, layerDrag.mode, dx, dy);
       const snapped = L.snapLayerRect(o, r, layerDrag.mode, others, snapGuideRects(), th);
@@ -1978,11 +1996,15 @@
   }
   window.addEventListener('pointermove', (e) => {
     if (!handDrag) return;
-    state.canvasPanX = handDrag.panX + (e.clientX - handDrag.startX);
-    state.canvasPanY = handDrag.panY + (e.clientY - handDrag.startY);
+    const mon = $('preview-monitor');
+    const limX = mon ? mon.clientWidth : 2000, limY = mon ? mon.clientHeight : 1200;
+    state.canvasPanX = Math.max(-limX, Math.min(limX, handDrag.panX + (e.clientX - handDrag.startX)));
+    state.canvasPanY = Math.max(-limY, Math.min(limY, handDrag.panY + (e.clientY - handDrag.startY)));
     fitMonitors(); renderVirtualOverlay();
   });
   window.addEventListener('pointerup', () => { handDrag = null; });
+  window.addEventListener('pointercancel', () => { handDrag = null; });
+  window.addEventListener('blur', () => { handDrag = null; endLayerDrag(); });
   window.addEventListener('pointerup', endLayerDrag);
   window.addEventListener('pointercancel', endLayerDrag);
 
@@ -2005,7 +2027,7 @@
     // 清单116 手形工具：拖拽平移画布，不选图层不移动图层
     if ((state.handMode || e.button === 1) && e.button !== 2) {
       e.preventDefault();
-      handDrag = { startX: e.clientX, startY: e.clientY,
+      handDrag = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY,
         panX: state.canvasPanX, panY: state.canvasPanY };
       return;
     }
@@ -3532,6 +3554,7 @@
               const r = wrap.getBoundingClientRect();
               wrap.classList.toggle('flip',
                 r.right + 210 > window.innerWidth);
+              sub.style.top = Math.min(-3, window.innerHeight - r.top - sub.offsetHeight - 8) + 'px';
             }
           });
           wrap.appendChild(btn);
@@ -3997,7 +4020,9 @@
       : '没有可导入的视频/音乐/图片/PDF 文件。');
   });
 
+  let missingCheckSeq = 0;
   function checkMissingFiles() {
+    const seq = ++missingCheckSeq;
     const pathSet = new Set(state.media.map((m) => m.path).filter(Boolean));
     const collect = (scene) => ((scene && scene.layers) || []).forEach((layer) => {
       const p = layer.src && L.fileUrlToPath ? L.fileUrlToPath(layer.src) : null;
@@ -4011,14 +4036,13 @@
     const paths = [...pathSet];
     if (!api || !api.checkFiles || !paths.length) return;
     Promise.resolve(api.checkFiles(paths)).then((result) => {
-      if (!result) return;
+      if (!result || seq !== missingCheckSeq) return;
       const before = state.missingPaths || new Set();
       const next = new Set(paths.filter((p) => result[p] === false));
       const newly = [...next].filter((p) => !before.has(p));
       const recovered = [...before].filter((p) => !next.has(p));
       state.missingPaths = next;
-      renderMedia();
-      renderPresets(); // 清单143/165 缺失预案格变红，U盘拔掉也提示
+      if (newly.length || recovered.length) { renderMedia(); renderPresets(); }
       if (newly.length) {
         const names = newly.map((p) => L.fileNameOf ? L.fileNameOf(p) : p);
         const msg = '素材缺失：' + names.join('、') +
@@ -4028,7 +4052,6 @@
         logOp('系统', '素材缺失', names.join('、'), 'U盘拔掉/文件找不到');
       } else if (recovered.length && !next.size) {
         setStatus('素材已找回，缺失提示已清除。');
-        renderPresets();
       }
     }).catch(() => { /* 检查失败不打扰操作 */ });
   }
@@ -4352,6 +4375,7 @@
     resetSceneTimers(state.previewScene);
     state.previewSceneId = scene.id;
     state.selectedPresetId = scene.id;
+    if (scene.groupId) state.activePresetGroupId = scene.groupId;
     state.presetParamsOnly = false;
     state.selectedLayerId = null;
     if (!state.settings.realtime) {
@@ -4466,6 +4490,13 @@
   }
   /** 右键「快捷键」：按键捕获绑定。Esc 取消，Delete/Backspace 清除，
       同一按键只归一个预案（旧绑定自动解绑），格子小标即时同步。 */
+  const RESERVED_KEYS = ['Shift','Control','Alt','Meta',' ','Spacebar','PageDown','PageUp','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Enter','Tab','Escape','Delete','Backspace','Home','End'];
+  function validShortcutKey(key) {
+    if (!key || RESERVED_KEYS.includes(key)) return '';
+    if (key.length === 1 && /[A-Za-z0-9]/.test(key)) return key.toUpperCase();
+    if (/^F([1-9]|1[0-2])$/.test(key)) return key;
+    return '';
+  }
   function capturePresetShortcut(scene) {
     const old = document.getElementById('shortcut-capture');
     if (old) old.remove();
@@ -4493,8 +4524,9 @@
         setStatus('预案「' + scene.name + '」快捷键已清除。');
         return;
       }
-      if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
-      const key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      if (e.isComposing || e.keyCode === 229) return;
+      const key = validShortcutKey(e.key);
+      if (!key) { setStatus('这个键不能绑，换个字母 / 数字 / F 键。'); return; }
       const cleared = L.assignShortcut(state.scenes, scene.id, key);
       if (scene.id === state.previewSceneId) state.previewScene.shortcut = key;
       if (cleared && cleared.id === state.previewSceneId && scene.id !== state.previewSceneId) {
@@ -4549,6 +4581,9 @@
         ? ' is-preview' : '') +
       (scene.id === state.programSceneId ? ' is-program' : '');
     card.dataset.sceneId = scene.id;
+    card.tabIndex = 0; card.setAttribute('role', 'button');
+    card.setAttribute('aria-label', '预案 ' + scene.name);
+    card.setAttribute('aria-current', scene.id === state.programSceneId ? 'true' : 'false');
     const presetIndex = state.scenes.indexOf(scene);
     card.title = isMissing ? '素材缺失：文件找不到，文件菜单可批量重新链接' : '实时单击只选中 · 预编单击载入排版 · 双击播出 · 拖拽排序 · 右键更多';
     const kvBadges = '';
@@ -4590,7 +4625,7 @@
         '<span class="preset-missing-mark" title="素材缺失">!</span>' : '') +
       '<div class="preset-name-row"><span class="preset-num">' +
         String(presetIndex + 1).padStart(2, '0') + '</span>' +
-        '<span class="preset-name">' + escapeHtml(scene.name) + '</span>' +
+        '<span class="preset-name" title="' + escapeHtml(scene.name) + '">' + escapeHtml(scene.name) + '</span>' +
         kvBadges +
         '<span class="tag tag-dirty hidden">● 未保存</span></div>' +
       '<div class="preset-meta">' + scene.layers.length + ' 个图层 · ' + videoCount + ' 路视频</div>' +
@@ -4616,6 +4651,10 @@
         state.selectedPresetId = scene.id; renderPresets(); return;
       }
       loadPreview(scene);
+    });
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); recallScene(scene, '键盘'); }
+      if (e.key === ' ') { e.preventDefault(); card.click(); }
     });
     card.addEventListener('dblclick', (e) => {
       if (shortcutSetMode) { e.preventDefault(); return; }
@@ -4644,8 +4683,11 @@
       if (!draggedId || draggedId === scene.id) return;
       e.preventDefault(); e.stopPropagation();
       const from = state.scenes.findIndex((sc) => sc.id === draggedId);
-      const to = state.scenes.findIndex((sc) => sc.id === scene.id);
-      L.reorderItem(state.scenes, from, to);
+      let to = state.scenes.findIndex((sc) => sc.id === scene.id);
+      const rect = card.getBoundingClientRect();
+      if (e.clientX > rect.left + rect.width / 2 && from > to) to += 1;
+      if (e.clientX <= rect.left + rect.width / 2 && from < to) to -= 1;
+      L.reorderItem(state.scenes, from, Math.max(0, Math.min(state.scenes.length - 1, to)));
       renderPresets(); touch({ realtime: false });
       setStatus('预案顺序已调整。');
     });
@@ -4692,7 +4734,11 @@
     state.cues = state.cues.filter((c) => c.sceneId !== scene.id);
     state.mainKVSlots = state.mainKVSlots.map((id) => (id === scene.id ? null : id));
     syncMainKVFlags();
-    if (state.programSceneId === scene.id) state.programSceneId = null;
+    if (state.programSceneId === scene.id) {
+      const next = state.scenes[0];
+      if (next) { state.programSceneId = next.id; state.programSnapshot = L.clone(next); }
+      else { state.programSceneId = null; state.programSnapshot = { id: '', name: '', layers: [] }; }
+    }
     if (state.selectedPresetId === scene.id) state.selectedPresetId = state.previewSceneId;
     if (state.previewSceneId === scene.id) {
       if (state.scenes.length) {
@@ -4844,6 +4890,9 @@
     if (list) list.style.setProperty('--preset-card-w', w + 'px');
     const range = $('preset-size-range');
     if (range && Number(range.value) !== w) range.value = w;
+    const minus = $('preset-size-minus'), plus = $('preset-size-plus');
+    if (minus) minus.disabled = w <= 140;
+    if (plus) plus.disabled = w >= 320;
     return w;
   }
   if ($('btn-shortcut-set')) {
@@ -5992,7 +6041,10 @@
     applyLayoutForMode();
     if (state.settings.realtime) {
       state.canvasPaused = state.programPaused;
-      // 清单81：实时模式画布即输出，切回实时画布画面直达输出
+      const progScene = state.scenes.find((sc) => sc.id === state.programSceneId);
+      if (progScene && progScene.id !== state.previewSceneId) {
+        loadPreview(progScene, { force: true, quiet: true });
+      }
       syncRealtimeProgram(true);
       showToast('实时模式：画布画面就是输出画面');
       setStatus('实时模式：画布所见即输出所见，编辑直达输出；单击预案只选中，双击照保存版播出，编辑去预编。');
@@ -6227,7 +6279,13 @@
      页签 / 快捷键 / 时钟
      ============================================================ */
   /* ---------------- 快捷键（翻页笔零设置） ---------------- */
+  function anyModalOpen() {
+    return ['screen-modal','settings-modal','help-modal','widget-modal','log-modal','recovery-modal','close-modal']
+      .some((id) => { const el = $(id); return el && !el.classList.contains('hidden'); }) ||
+      !!document.getElementById('ask-dialog') || !!document.getElementById('shortcut-capture');
+  }
   window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
     // 清单110 快捷键设置模式：按键直接绑到刚点的预案框
     if (shortcutSetMode) {
       if (e.key === 'Escape') {
@@ -6238,16 +6296,13 @@
         if (e.key === 'Delete') {
           e.preventDefault(); applyShortcutKey(target, ''); return;
         }
-        if (['Shift', 'Control', 'Alt', 'Meta', ' ', 'PageDown', 'PageUp',
-          'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']
-            .includes(e.key)) {
+        if (!validShortcutKey(e.key)) {
           e.preventDefault();
           setStatus('这个键是系统播控键，换个字母 / 数字 / F 键。');
           return;
         }
         e.preventDefault(); e.stopPropagation();
-        applyShortcutKey(target,
-          e.key.length === 1 ? e.key.toUpperCase() : e.key);
+        applyShortcutKey(target, validShortcutKey(e.key));
         shortcutSetTargetId = null;
         renderPresets();
         return;
@@ -6291,18 +6346,27 @@
       if (!$('help-modal').classList.contains('hidden')) {
         $('help-modal').classList.add('hidden'); return;
       }
+      for (const id of ['widget-modal','log-modal','recovery-modal','close-modal']) {
+        const el = $(id);
+        if (el && !el.classList.contains('hidden')) { el.classList.add('hidden'); return; }
+      }
+      const cm = $('context-menu');
+      if (cm && !cm.classList.contains('hidden')) { cm.classList.add('hidden'); return; }
+      document.querySelectorAll('.menu-dropdown,.submenu').forEach((el) => el.classList.add('hidden'));
+      if (state.handMode) { state.handTool = false; document.body.classList.remove('hand-mode'); return; }
       if ($('program-monitor').classList.contains('enlarged')) {
         $('program-monitor').classList.remove('enlarged'); fitMonitors(); return;
       }
-      return; // 清单111：Esc 只关弹窗，不再是播控快捷键
+      return;
     }
+    if (anyModalOpen()) return;
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
       if (inField && e.target.blur) e.target.blur();
       savePreset();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && !inField) {
+    if ((e.ctrlKey || e.metaKey) && !inTextField) {
       const key = e.key.toLowerCase();
       if (key === 'z' && !e.shiftKey) { e.preventDefault(); undo(); return; }
       if (key === 'y') { e.preventDefault(); redo(); return; }
@@ -6310,14 +6374,18 @@
       if (key === 'n') { e.preventDefault(); newProject(); return; }
       if (key === 'o') { e.preventDefault(); openProjectFile(); return; }
       if (key === 's') { e.preventDefault(); saveProjectFile(); return; }
-      if (key === 'd') { e.preventDefault(); if (!blackoutEditBlocked()) duplicateSelectedLayer(); return; }
-      if (key === 'c') { e.preventDefault(); copySelectedLayer(); return; }
-      if (key === 'v') { e.preventDefault(); pasteLayer(); return; }
+      if (key === 'd') { e.preventDefault(); if (!state.presetParamsOnly && !blackoutEditBlocked()) duplicateSelectedLayer(); return; }
+      if (key === 'c') { e.preventDefault(); if (!state.presetParamsOnly) copySelectedLayer(); return; }
+      if (key === 'v') { e.preventDefault(); if (!state.presetParamsOnly) pasteLayer(); return; }
       if (key === '=' || key === '+') { e.preventDefault(); setCanvasZoom(state.canvasZoom * 1.2); return; }
       if (key === '-') { e.preventDefault(); setCanvasZoom(state.canvasZoom / 1.2); return; }
       if (key === '0') { e.preventDefault(); setCanvasZoom(1); return; }
     }
     if (inTextField) return;
+    if (e.repeat && !e.key.startsWith('Arrow')) return;
+    const formCtl = tag === 'button' || tag === 'select' ||
+      (tag === 'input' && ['range','checkbox','radio','button','color'].includes(inputType));
+    if (formCtl && (e.code === 'Space' || e.key.startsWith('Arrow') || e.key === 'Enter')) return;
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
       const hit = state.scenes.find((sc) => sc.shortcut &&
         sc.shortcut.toLowerCase() === String(e.key).toLowerCase());
@@ -6363,7 +6431,7 @@
     }
     if (inField) return;
     if (e.key === 'Delete') {
-      if (!blackoutEditBlocked()) deleteSelectedLayer();
+      if (!state.presetParamsOnly && !blackoutEditBlocked()) deleteSelectedLayer();
     }
   });
 
@@ -6912,8 +6980,11 @@
       remaining: Math.max(0, el.duration - (el.currentTime || 0)) };
   }
   /** 把某渲染器场景里全部视频/音乐 seek 到同一时刻（暂停状态保持） */
-  function seekRendererScene(renderer, scene, targetSec) {
-    mediaLayersOf(scene).forEach((layer) => {
+  function seekRendererScene(renderer, scene, targetSec, onlyLayerId) {
+    mediaLayersOf(scene).filter((layer) => !onlyLayerId ||
+      layer.id === onlyLayerId || layer.cloneOf === onlyLayerId ||
+      (scene.layers.find((l) => l.id === onlyLayerId) || {}).cloneOf === layer.id)
+    .forEach((layer) => {
       const el = mediaElementOf(renderer, layer);
       if (!el || !Number.isFinite(el.duration)) return;
       try {
@@ -6953,20 +7024,26 @@
     if (scope === 'program' || state.settings.realtime) {
       const prog = sceneProgress(state.programSnapshot, programMediaRenderer());
       if (!prog.duration) return;
-      target = frac * prog.duration;
-      seekRendererScene(programMediaRenderer(), state.programSnapshot, target);
-      seekRendererScene(previewRenderer, state.previewScene, target);
-      seekEchoViews(target, '');
+      const tin = (prog.layer && prog.layer.trimIn) || 0;
+      const tout = (prog.layer && prog.layer.trimOut) || prog.duration;
+      target = tin + frac * Math.max(0, tout - tin);
+      const lid = prog.layer ? (prog.layer.cloneOf || prog.layer.id) : '';
+      seekRendererScene(programMediaRenderer(), state.programSnapshot, target, lid);
+      seekRendererScene(previewRenderer, state.previewScene, target, lid);
+      seekEchoViews(target, lid);
       state.seekCounter = (state.seekCounter || 0) + 1;
       state.seekTime = target;
-      state.seekLayerId = '';
+      state.seekLayerId = lid;
       stampSyncClock(target - ((prog.layer && prog.layer.trimIn) || 0));
       pushProgram(false); // 输出窗口同步 seek
     } else {
       const prog = sceneProgress(state.previewScene, previewRenderer);
       if (!prog.duration) return;
-      target = frac * prog.duration;
-      seekRendererScene(previewRenderer, state.previewScene, target);
+      const tin = (prog.layer && prog.layer.trimIn) || 0;
+      const tout = (prog.layer && prog.layer.trimOut) || prog.duration;
+      target = tin + frac * Math.max(0, tout - tin);
+      seekRendererScene(previewRenderer, state.previewScene, target,
+        prog.layer ? (prog.layer.cloneOf || prog.layer.id) : '');
     }
     updateProgressUI();
     syncProgressBars();
@@ -7797,13 +7874,15 @@
       (isPreviewDirty() ? '，点「保存预案」保存。' : '。'));
   });
   if ($('preset-shortcut')) $('preset-shortcut').addEventListener('change', (e) => {
-    const key = e.target.value.trim();
+    const raw = e.target.value.trim();
+    const key = raw ? validShortcutKey(raw.length === 1 ? raw : raw.toUpperCase()) : '';
+    if (raw && !key) { e.target.value = ''; setStatus('快捷键只能是单个字母 / 数字 / F 键。'); return; }
+    e.target.value = key;
     const targetId = state.selectedPresetId || state.previewSceneId;
-    if (targetId === state.previewSceneId) state.previewScene.shortcut = key;
     let cleared = null;
-    if (targetId) {
-      cleared = L.assignShortcut(state.scenes, targetId, key);
-    }
+    if (targetId) cleared = L.assignShortcut(state.scenes, targetId, key);
+    if (targetId === state.previewSceneId) state.previewScene.shortcut = key;
+    if (cleared && cleared.id === state.previewSceneId && targetId !== state.previewSceneId) state.previewScene.shortcut = '';
     renderPresets();
     touch({ realtime: false });
     setStatus((key ? '预案快捷键已设为「' + key.toUpperCase() +
@@ -7843,14 +7922,10 @@
     // 总音量只缩放主声音一路，绝不把所有视频/音乐取消静音
     state.settings.outputVolume = clampNum(e.target.value, 0, 100, 80);
     // 清单85：当前预案单独记音量，切走再切回自动恢复
-    state.previewScene.outputVolume = state.settings.outputVolume;
-    if (state.programSnapshot) {
-      state.programSnapshot.outputVolume = state.settings.outputVolume;
-    }
-    const src = sourceScene();
-    if (src) src.outputVolume = state.settings.outputVolume;
+    if (state.programSnapshot) state.programSnapshot.outputVolume = state.settings.outputVolume;
     const progSrc = state.scenes.find((sc) => sc.id === state.programSceneId);
     if (progSrc) progSrc.outputVolume = state.settings.outputVolume;
+    if (state.previewSceneId === state.programSceneId) state.previewScene.outputVolume = state.settings.outputVolume;
     renderMonitors();
     pushProgram(false);
   });

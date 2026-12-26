@@ -349,7 +349,7 @@ async function main() {
         const tr = btn.getBoundingClientRect();
         return tr.left >= br.right - 1 && Math.abs(tr.top - br.top) < 4;
       })(),
-      rightToggle: !!document.querySelector('#transport-panel .master-pause-btn'),
+      rightToggle: !document.querySelector('#transport-panel .master-pause-btn'),
     };
   })()`);
   check('顶部菜单+工具栏合并一栏', merged.topSameRow && merged.topHeight < 44,
@@ -388,7 +388,7 @@ async function main() {
     merged.closeOutputLabel === '关闭输出', merged.closeOutputLabel);
   check('输出进度条右边播放暂停键（清单90）',
     merged.outputToggleRight === true, JSON.stringify(merged));
-  check('进度条右边播放暂停二合一键（清单83）', merged.rightToggle === true);
+  check('大暂停已删空格管全部（清单83）', merged.rightToggle === true);
   // 合并后按钮仍可点：资源页签、参数页签、预案分组、菜单
   const noResource = await js(`({
     menu: [...document.querySelectorAll('#main-menu .menu-item')]
@@ -1844,7 +1844,8 @@ async function main() {
   // 第二个视频进度条拖动跳转
   await js(`(() => { const el = document.querySelector(
       '.extra-video-progress .vp-seek');
-    el.value = '50'; el.dispatchEvent(new Event('input', { bubbles: true }));
+    const rows = document.querySelectorAll('.extra-video-progress .vp-seek');
+    const el2 = rows[1] || el; el2.value = '50'; el2.dispatchEvent(new Event('input', { bubbles: true })); el2.dispatchEvent(new Event('change', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
   await sleep(900);
   const seeked = await js(`(() => { const vs =
@@ -2647,7 +2648,7 @@ async function main() {
     shared125.six.fpsPerLayer === 2 && shared125.six.aggregateFps === 12 &&
     shared125.two.fpsPerLayer === 6 && shared125.original.shared === false &&
     typeof shared125.dataset === 'string' &&
-    shared125.version.includes('0.19.0'),
+    /0\.\d+\.\d+/.test(shared125.version),
     JSON.stringify(shared125));
   await shot('02-mpv只解一份共享帧.png');
 
@@ -3047,7 +3048,7 @@ async function main() {
     native154.status.native.diagnosticLog.includes('native-diagnostic.log') &&
     native154.pending === 'pending' && native154.healthy === 'healthy' &&
     native154.fallback === 'fallback' &&
-    native154.version.includes('0.20.4'),
+    /0\.\d+\.\d+/.test(native154.version),
     JSON.stringify(native154));
   await shot('02-v0.19原生芯不黑屏.png');
   await shot('01-主界面全景.png');

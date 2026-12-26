@@ -1375,3 +1375,147 @@ body.shortcut-set-mode .preset-card.shortcut-target{outline:3px solid #f08c1a;ba
 .audio-meter{position:relative;flex:none;width:16px;border:1px solid #454545;border-radius:3px;background:linear-gradient(to top,#173d1e 0 62%,#4d3d10 62% 84%,#4d1710 84% 100%);overflow:hidden}
 .audio-meter-fill{position:absolute;left:0;right:0;bottom:0;height:0%;background:linear-gradient(to top,#35c759 0 62%,#ffd60a 62% 84%,#ff453a 84% 100%);transition:height 60ms linear}
 .audio-meter-peak{position:absolute;left:0;right:0;bottom:0;height:2px;background:#fff;opacity:0}
+
+/* ============ UI 审计修复（无障碍/溢出/目标尺寸，不改操作与布局模型） ============ */
+/* 1 焦点可见：双圈（深底+亮橙）在橙色按钮上也看得见；输入框聚焦即亮边 */
+:focus-visible{outline:2px solid #ffb25e;outline-offset:2px;
+  box-shadow:0 0 0 4px rgba(35,35,35,.9)}
+input:focus,select:focus,textarea:focus{outline:2px solid #ffb25e;outline-offset:1px;
+  border-color:#ffb25e}
+.preset-card:focus-visible,.media-item:focus-visible,.layer-item:focus-visible,
+.sm-item:focus-visible,.output-card:focus-visible{outline-offset:-2px}
+.sr-only{position:absolute!important;width:1px;height:1px;overflow:hidden;
+  clip:rect(0 0 0 0);white-space:nowrap}
+/* 2 对比度：次要文字提亮到 #b8b8b8 级；橙/绿底改深字（白字在橙底仅约2.7:1） */
+:root{--muted:#b8b8b8}
+.module-sub,.module-subtitle,.panel-hint,.lib-hint,.settings-row small,.modal-sub,
+.media-meta,.layer-meta,.output-summary,.prog-meta,.prog-label,.monitor-meta,
+.blackout-sub,.transport-hint,.canvas-status-row,.sm-param-note,.sm-empty,
+.pt-trim-hint,.shortcut-capture-hint,.midi-status,.midi-inputs,.empty-note,
+.group-head,.media-group-head,.canvas-size-label,.status-ver,.perf{color:#b8b8b8}
+::placeholder{color:#a8a8a8;opacity:1}
+.btn-accent,.mini-btn.accent,.mini-btn.active,.mode-tab.active,
+.mode-tab.preedit-active,.btn-save-preset.has-unsaved,.sm-add,
+.preset-shortcut-badge,.preset-kv-badge,#btn-push-preedit,
+#btn-shortcut-set.active,.canvas-rail button.active,.chip-row button.active,
+.monitor-view-tab.active,.context-menu button:hover,#context-menu button:hover,
+.menu-dropdown button:hover,#menu-dropdown button:hover,.btn-save-preset:hover,
+.tool-btn.tool-screen:hover,.stage-audio-toggle,.web-exit-btn{color:#1a1205}
+.menu-dropdown button:hover .menu-shortcut{color:#3a2a10}
+.lib-tab.active,.param-tab.active,.preset-group-btn.active{color:#ffb25e}
+.live-badge{color:#8fe388}.live-badge.idle{color:#b8b8b8}
+.mini-btn.danger,.btn-danger,.context-menu button.danger{color:#ff9a9e}
+.context-menu button.danger:hover{color:#fff}
+#btn-blackout.active{color:#9aa3b2}
+/* 3 禁用态：统一变淡+不可点光标（保留 title 提示，故不用 pointer-events:none） */
+button:disabled,input:disabled,select:disabled,textarea:disabled,
+[aria-disabled="true"]{opacity:.55;cursor:not-allowed;filter:grayscale(.35)}
+button:disabled:hover{border-color:var(--line);background:inherit;color:inherit}
+.btn-kv:disabled,.tool-btn:disabled{opacity:.5}
+/* 4 减少动态：关脉冲/滚动名字/过渡，名字改省略号静态显示 */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;
+    transition-duration:.01ms!important;scroll-behavior:auto!important}
+  .btn-save-preset.has-unsaved{animation:none}
+  .prog-name.scrolling .prog-name-inner,.prog-name.scrolling .prog-name-gap{animation:none}
+  .prog-name{text-overflow:ellipsis}
+  .audio-meter-fill{transition:none}
+}
+.prog-name:hover .prog-name-inner,.prog-name:hover .prog-name-gap{animation-play-state:paused}
+/* 5 顶栏溢出：工程名可缩省略，按钮/窗口键不被挤出 */
+.top-row{min-width:0}
+.top-row .menu-spacer{flex:1 1 4px;min-width:4px}
+.top-row .project-name{flex:0 1 auto;min-width:0;white-space:nowrap}
+.top-row .brand,.top-row #main-menu,.top-row .tool-btn,.top-row .lock-btn,
+.top-row .win-controls{flex:none}
+@media(max-width:1000px){.top-row .project-name{max-width:90px}
+  .top-row .menu-item{padding:4px 5px}}
+@media(max-width:760px){.top-row .project-name{display:none}}
+/* 6 预案分组溢出：分组行自己横滚，不顶走格子大小/快捷键设置 */
+#module-presets .module-title{min-width:0}
+.preset-groups-inline{flex:0 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;
+  scrollbar-width:thin}
+.preset-groups-inline::-webkit-scrollbar{height:6px}
+.preset-group-btn{flex:none;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preset-size-ctl{flex:none;min-width:0}
+.preset-size-ctl input[type=range]{width:clamp(56px,9vw,110px)}
+#btn-shortcut-set{flex:none}
+@media(max-width:900px){.preset-size-ctl label{display:none}}
+/* 7 输出区溢出：标题行可缩、亮度对比度不溢出、进度名不压时间 */
+#module-monitor .module-title{min-width:0;overflow:hidden}
+#module-monitor .module-name,#module-monitor .live-badge,
+#module-monitor .monitor-transport-inline{flex:none;white-space:nowrap}
+.out-adjust{flex:0 1 auto;min-width:0;overflow:hidden}
+.out-adjust>span{white-space:nowrap}
+.out-adjust input{width:42px}
+.output-body,.output-main,.monitor-progress,.prog-row{min-width:0;max-width:100%}
+.prog-bar{min-width:0}
+.prog-name{overflow:hidden}
+.prog-time{white-space:nowrap}
+@media(max-width:900px){.out-adjust{gap:4px;font-size:11px}.out-adjust input{width:38px}}
+/* 8 播放条溢出：网格列可缩到下限，长名省略，音量/时间不被挤出 */
+.transport-panel,.transport-rows,.extra-video-progress{min-width:0;max-width:100%}
+.transport-rows .video-progress-row{
+  grid-template-columns:36px minmax(80px,230px) minmax(80px,1fr) minmax(100px,128px) minmax(104px,154px)}
+.transport-rows .vp-name,.transport-rows .vp-time{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.transport-rows .vp-volume{min-width:0}
+@media(max-width:1050px){.transport-rows .video-progress-row{
+  grid-template-columns:32px minmax(60px,1fr) minmax(70px,1.2fr) 104px 112px;gap:6px}}
+/* 画布标题：模式页签居中时脏标记/推送键不重叠溢出 */
+#module-canvas .module-title{min-width:0}
+.dirty-badge{max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#btn-push-preedit{flex:none;white-space:nowrap}
+@media(max-width:1100px){.mode-tab{padding:3px 9px}.dirty-badge{max-width:90px}}
+/* 9 toast 溢出：限宽换行，长文可滚 */
+.toast{max-width:min(92vw,720px);max-height:40vh;overflow-y:auto;white-space:normal;
+  overflow-wrap:anywhere;text-align:center;line-height:1.5}
+/* 10 右键/下拉菜单溢出：限宽限高可滚，长项换行，子菜单同样受限 */
+.context-menu,#context-menu,.menu-dropdown,#menu-dropdown{
+  max-width:min(92vw,380px);max-height:calc(100vh - 16px);overflow:visible}
+.context-menu button,#context-menu button,.menu-dropdown button,#menu-dropdown button{
+  min-width:0;overflow-wrap:anywhere}
+.context-menu .menu-sub{max-width:min(92vw,320px);max-height:calc(100vh - 16px);
+  overflow-y:auto;overflow-x:hidden}
+.menu-shortcut{flex:none}
+/* 弹窗/状态栏溢出兜底 */
+.modal-box{max-width:calc(100vw - 24px)}
+.modal-head,.modal-foot{flex-wrap:wrap;min-width:0}
+.settings-box,.help-box,.log-box,.recovery-box,.widget-box{width:min(760px,94vw)}
+.settings-box,.help-box{width:min(560px,94vw)}
+.recovery-box{width:min(480px,94vw)}
+.log-list{overflow-x:auto}
+.log-row{min-width:640px}
+#statusbar{min-width:0}
+#status-line{flex:1 1 auto;min-width:0}
+#perf-readout{max-width:28vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}
+#clock,.status-ver{flex:none;white-space:nowrap}
+@media(max-width:900px){.sm-zones{flex-direction:column;overflow-y:auto}
+  .sm-left{flex:0 1 180px;min-width:0}.sm-body{min-width:0}}
+/* 11 更大点击目标（标题行内 26px 保紧凑，其余 28-32px） */
+.mini-btn,.btn-small,.menu-item,.mode-tab,.lib-tab,.param-tab,.preset-group-btn,
+.monitor-view-tab,.chip-row button,.pt-small-btn,.context-menu button,
+#context-menu button,.menu-dropdown button,#menu-dropdown button{min-height:28px}
+.module-title .mini-btn,.module-title .preset-group-btn{min-height:26px}
+.icon-btn,.sm-zoom,.canvas-rail button,.layer-item button,.media-actions button{
+  min-width:28px;min-height:28px}
+.canvas-rail button{width:32px;height:32px}
+.win-btn{height:32px}
+.tool-btn{min-height:32px}
+.sm-add{width:28px;height:28px}
+.preset-play-badge{width:36px;height:36px}
+input[type=checkbox],input[type=radio]{width:16px;height:16px;flex:none;cursor:pointer}
+input[type=range]{min-height:24px;cursor:pointer}
+.sel-handle{width:14px;height:14px}
+.sm-handle{width:14px;height:14px}
+/* 12 预案全名：CSS 无法给 JS 生成的节点加 title 属性，改悬停/聚焦时展开全名
+      （覆盖缩略图下沿显示，不改格子尺寸、不挡点击） */
+.preset-name-row{position:relative;overflow:visible}
+.preset-card:hover .preset-name,.preset-card:focus-within .preset-name{
+  white-space:normal;overflow:visible;overflow-wrap:anywhere;position:relative;z-index:9;
+  background:#2e2e2e;box-shadow:0 4px 14px rgba(0,0,0,.55);padding:2px 4px;border-radius:2px;
+  pointer-events:none}
+/* 高对比度（Windows 强制颜色）下焦点与边框仍可见 */
+@media (forced-colors:active){
+  :focus-visible{outline:2px solid Highlight;box-shadow:none}
+  button,input,select,textarea,.preset-card,.context-menu,.menu-dropdown{border:1px solid ButtonText}
+}

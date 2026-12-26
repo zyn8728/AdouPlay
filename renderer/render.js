@@ -35,8 +35,11 @@
     container.classList.add('stage-canvas');
     /** layerId -> {el, type, playlistState} */
     const elements = new Map();
-    /** 延续进度池：src -> 被移除的视频图层元素（切回同源素材时复用其进度） */
+    /** 延续进度池：src -> 被移除的视频图层元素（切回同源素材时复用其进度）。
+        有上限+过期：池子无限涨会攥着一堆解码器/旧元素不放（stale）。 */
     const continuePool = new Map();
+    const CONTINUE_POOL_MAX = 8;
+    const CONTINUE_POOL_TTL_MS = 30 * 60 * 1000;
     let lastSceneId = null;
     let widgetTimer = null;
     /** 最近一次 render 的 options：{restartVideosOnSceneChange, blackout, blackoutMute, onLayerEnded} */
@@ -66,8 +69,9 @@
         由控制端按主时钟定期跳帧，画面仍在、时钟仍准。 */
     function isLowFpsVideo(layer) {
       const ids = currentOptions.lowFpsVideoLayerIds;
+      const effId = layer && (layer.cloneOf || layer.id);
       return !!(layer && layer.type === 'video' && ids &&
-        (typeof ids.has === 'function' ? ids.has(layer.id) : ids.includes(layer.id)));
+        (typeof ids.has === 'function' ? ids.has(effId) : ids.includes(effId)));
     }
     function isSlaveVideo(layer) {
       const ids = currentOptions.slaveVideoLayerIds;
@@ -117,6 +121,67 @@
     function mediaEl(entry) {
       return entry.el.querySelector('video,audio');
     }
+    /** 媒体此刻应不应该播：playing/visible/ended/传输暂停全算。
+        音乐图层不可见也要出声（visible 只管标记）。 */
+    function shouldPlayMedia(layer, entry) {
+      return !!(layer && layer.playing !== false &&
+        (layer.visible || layer.type === 'audio') &&
+        !(entry && entry.ended) && !transportStopped(layer));
+    }
+    function resetRate(v) {
+      if (v && v.playbackRate !== 1) {
+        try { v.playbackRate = 1; } catch (_e) { /* ignore */ }
+      }
+    }
+    function destroyEntryMedia(entry) {
+      if (!entry || !entry.el) return;
+      entry.el.querySelectorAll('video,audio').forEach(function (v) {
+        try { v.pause(); } catch (_e) { /* ignore */ }
+        v.muted = true;
+        resetRate(v);
+        if (v.getAttribute('src')) {
+          v.removeAttribute('src');
+          try { v.load(); } catch (_e) { /* ignore */ }
+        }
+      });
+      entry.el.remove();
+    }
+    function pruneContinuePool(now) {
+      const t = now || performance.now();
+      for (const [key, entry] of [...continuePool.entries()]) {
+        if (t - (entry.pooledAt || 0) > CONTINUE_POOL_TTL_MS) {
+          continuePool.delete(key);
+          destroyEntryMedia(entry);
+        }
+      }
+      while (continuePool.size > CONTINUE_POOL_MAX) {
+        const oldestKey = continuePool.keys().next().value;
+        const oldest = continuePool.get(oldestKey);
+        continuePool.delete(oldestKey);
+        destroyEntryMedia(oldest);
+      }
+    }
+    function poolPut(key, entry) {
+      const old = continuePool.get(key);
+      if (old && old !== entry) destroyEntryMedia(old);
+      continuePool.delete(key); // 刷新 LRU 顺序
+      entry.pooledAt = performance.now();
+      continuePool.set(key, entry);
+      pruneContinuePool(entry.pooledAt);
+    }
+    function poolTake(key, layer) {
+      pruneContinuePool();
+      const entry = continuePool.get(key);
+      if (!entry) return null;
+      continuePool.delete(key);
+      // stale 校验：类型/源对不上就销毁，不能拿旧元素顶新图层
+      if (entry.type !== layer.type ||
+          !entry.layer || entry.layer.src !== layer.src) {
+        destroyEntryMedia(entry);
+        return null;
+      }
+      return entry;
+    }
 
     function buildElement(layer) {
       const el = document.createElement('div');
@@ -124,7 +189,7 @@
       el.dataset.layerId = layer.id;
       if (layer.type === 'video') {
         const v = document.createElement('video');
-        v.autoplay = true;
+        v.autoplay = false;
         v.playsInline = true;
         v.preload = 'auto';
         el.appendChild(v);
@@ -143,7 +208,7 @@
         el.appendChild(t);
       } else if (layer.type === 'playlist') {
         const v = document.createElement('video');
-        v.autoplay = true;
+        v.autoplay = false;
         v.playsInline = true;
         v.preload = 'auto';
         const img = document.createElement('img');
@@ -156,7 +221,7 @@
         el.appendChild(black);
       } else if (layer.type === 'audio') {
         const a = document.createElement('audio');
-        a.autoplay = true;
+        a.autoplay = false;
         a.preload = 'auto';
         el.appendChild(a);
         const badge = document.createElement('div');
@@ -208,19 +273,39 @@
     }
 
     /* ---------- 视频结束/裁剪处理 ---------- */
-    // duration 模式的计时是简单墙钟：从首次播放/重启动作起算，
-    // 暂停与黑场期间也继续累计（不做暂停扣除），到时由 200ms tick 触发结束。
+    // duration 模式计时只累计真正在播的时间：暂停/黑场/隐藏/定格
+    // 期间冻结（同图片停留计时），不能暂停一会儿回来就到时跳走。
+    function durationActive(entry, layer) {
+      return !!(layer && !currentOptions.blackout &&
+        shouldPlayMedia(layer, entry) &&
+        (layer.type === 'video' || layer.type === 'audio' ||
+         layer.type === 'playlist'));
+    }
+    function syncPlayClock(entry, layer) {
+      const now = performance.now();
+      if (durationActive(entry, layer)) {
+        if (!entry.playSince) {
+          entry.playSince = now;
+          if (!entry.playStartedAt) entry.playStartedAt = now;
+        }
+      } else if (entry.playSince) {
+        entry.playAccSec = (entry.playAccSec || 0) +
+          (now - entry.playSince) / 1000;
+        entry.playSince = 0;
+      }
+    }
     function elapsedSecOf(entry) {
-      return entry.playStartedAt ? (performance.now() - entry.playStartedAt) / 1000 : 0;
+      return (entry.playAccSec || 0) + (entry.playSince
+        ? (performance.now() - entry.playSince) / 1000 : 0);
     }
     function markPlayStarted(entry, layer) {
-      if (!entry.playStartedAt && layer.playing && layer.visible) {
-        entry.playStartedAt = performance.now();
-      }
+      syncPlayClock(entry, layer);
     }
     function resetPlayState(entry) {
       entry.playCount = 0;
       entry.playStartedAt = 0;
+      entry.playAccSec = 0;
+      entry.playSince = 0;
       entry.endNotified = false;
     }
     function notifyLayerEnded(entry, layer, action) {
@@ -239,6 +324,9 @@
     function handleVideoEnd(entry, layer, reason) {
       if (entry.ended) return;
       const v = mediaEl(entry);
+      if (!v) return;
+      syncPlayClock(entry, layer);
+      resetRate(v); // 漂移微调的倍速不能带进下一轮/定格
       entry.playCount = (entry.playCount || 0) + 1;
       const action = endDecisionOf(layer, {
         playCount: entry.playCount,
@@ -248,11 +336,12 @@
       if (action === 'loop') {
         entry.ended = false;
         entry.endNotified = false;
-        try { v.currentTime = range.start; } catch (_e) { /* 未就绪忽略 */ }
-        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) && layer.playing &&
-            (layer.visible || layer.type === 'audio') && !transportStopped(layer)) {
+        entry.pendingPosition = range.start;
+        try { v.currentTime = range.start; } catch (_e) { /* 元数据未到，loadedmetadata 再 seek */ }
+        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) &&
+            shouldPlayMedia(layer, entry)) {
           v.play().catch(function () {});
-        }
+        } else v.pause();
       } else {
         entry.ended = action;
         v.pause();
@@ -269,6 +358,8 @@
       const black = entry.el.querySelector('.stage-blackout-layer');
       if (black) black.style.display = entry.ended === 'black' ? '' : 'none';
       entry.el.style.visibility = entry.ended === 'hide' ? 'hidden' : '';
+      // 输出窗口 autoplay 靠这个判断定格/已结束，不能把 freeze 拉起来重播
+      entry.el.dataset.ended = entry.ended ? String(entry.ended) : '';
     }
 
     function wireVideo(entry, layerRef) {
@@ -277,9 +368,22 @@
       v.dataset.wired = '1';
       v.addEventListener('timeupdate', function () {
         const layer = entry.layer;
-        if (!layer || (layer.type !== 'video' && layer.type !== 'audio') ||
-            entry.ended) return;
+        if (!layer || (layer.type !== 'video' && layer.type !== 'audio')) return;
         const range = trimRangeOf(layer, v.duration || 0);
+        if (entry.ended) {
+          // 定格/跳转后用户把进度拖回去：解除 ended 才能重播，
+          // endNotified 一并清，下次播完还能再通知一次
+          const end = range.end === Infinity ? (v.duration || 0) : range.end;
+          if (end > 0 && v.currentTime < end - 0.25 &&
+              !isSlaveVideo(layer)) {
+            entry.ended = false;
+            entry.endNotified = false;
+            applyEndedVisibility(entry, layer);
+            if (!isLowFpsVideo(layer) && shouldPlayMedia(layer, entry) &&
+                v.paused) v.play().catch(function () {});
+          }
+          return;
+        }
         if (range.end !== Infinity && v.currentTime >= range.end - 0.03 && !v.paused) {
           handleVideoEnd(entry, layer);
         }
@@ -295,7 +399,18 @@
       });
       v.addEventListener('loadedmetadata', function () {
         const layer = entry.layer;
-        if (!layer || (layer.type !== 'video' && layer.type !== 'audio')) return;
+        if (!layer || (layer.type !== 'video' && layer.type !== 'audio' &&
+            layer.type !== 'playlist')) return;
+        // 元数据没到时排队的 seek（重启/回退恢复位置）优先于入点
+        if (entry.pendingPosition != null &&
+            Number.isFinite(v.duration) && v.duration > 0) {
+          const target = Math.max(0,
+            Math.min(entry.pendingPosition, Math.max(0, v.duration - 0.04)));
+          entry.pendingPosition = null;
+          try { v.currentTime = target; } catch (_e) { /* ignore */ }
+          return;
+        }
+        if (layer.type === 'playlist') return;
         const range = trimRangeOf(layer, v.duration || 0);
         if (range.start > 0 && v.currentTime < range.start) {
           try { v.currentTime = range.start; } catch (_e) { /* ignore */ }
@@ -305,44 +420,72 @@
 
     /* ---------- 播放列表 ---------- */
     function playlistShow(entry, layer) {
-      const items = layer.items || [];
+      const items = Array.isArray(layer.items) ? layer.items : [];
       const st = entry.playlistState;
       const v = entry.el.querySelector('video');
       const img = entry.el.querySelector('img');
       if (!items.length) {
+        v.pause();
+        resetRate(v);
         v.style.display = 'none';
         img.style.display = 'none';
+        st.shownIndex = -1;
         return;
       }
-      const item = items[Math.min(st.index, items.length - 1)];
-      st.shownSrc = item.src;
+      const index = Math.max(0, Math.min(st.index || 0, items.length - 1));
+      st.index = index;
+      const item = items[index] || {};
+      // 切到另一项（哪怕同 src 的重复项/整轮循环回第一项）必须从头播，
+      // 不能因为 src 没变就停在上一遍的结尾
+      const indexChanged = st.shownIndex !== index;
+      st.shownIndex = index;
+      st.shownSrc = item.src || '';
       if (item.type === 'image') {
         markPlayStarted(entry, layer);
         v.pause();
+        resetRate(v);
         v.style.display = 'none';
         img.style.display = '';
-        if (img.getAttribute('src') !== item.src) img.src = item.src;
+        if (item.src) {
+          if (img.getAttribute('src') !== item.src) img.src = item.src;
+        } else img.removeAttribute('src');
         img.style.objectFit = layer.fit;
       } else {
         img.style.display = 'none';
         v.style.display = '';
-        if (v.getAttribute('src') !== item.src) {
+        if (!item.src) {
+          v.pause();
+          if (v.getAttribute('src')) {
+            v.removeAttribute('src');
+            try { v.load(); } catch (_e) { /* ignore */ }
+          }
+        } else if (v.getAttribute('src') !== item.src) {
           v.src = item.src;
+          entry.pendingPosition = 0;
+          resetRate(v);
+          try { v.currentTime = 0; } catch (_e) { /* 元数据未到时排队 */ }
+        } else if (indexChanged) {
+          entry.pendingPosition = 0;
+          resetRate(v);
           try { v.currentTime = 0; } catch (_e) { /* ignore */ }
         }
         v.style.objectFit = layer.fit;
         v.muted = effMuted(layer);
         v.volume = effVolume(layer);
         markPlayStarted(entry, layer);
-        if (layer.playing && layer.visible && !entry.ended && !transportStopped(layer)) {
-          v.play().catch(function () {});
-        } else v.pause();
+        if (item.src && shouldPlayMedia(layer, entry)) {
+          if (v.paused) v.play().catch(function () {});
+        } else {
+          v.pause();
+          resetRate(v);
+        }
       }
     }
 
     /** 播放列表整轮播完（或 duration 到时）：按 playEndDecision 重播或结束 */
     function finishPlaylist(entry, layer) {
       if (entry.ended) return;
+      syncPlayClock(entry, layer);
       entry.playCount = (entry.playCount || 0) + 1;
       const action = endDecisionOf(layer, {
         playCount: entry.playCount,
@@ -354,19 +497,22 @@
         entry.playlistState.index = 0;
         entry.playlistState.elapsed = 0;
         entry.playlistState.since = performance.now();
+        entry.playlistState.shownIndex = -1; // 回第一项从头播
         applyEndedVisibility(entry, layer);
         playlistShow(entry, layer);
         return;
       }
       entry.ended = action; // freeze/hide/black/next/goto（跳转视觉先定格）
       const v = entry.el.querySelector('video');
-      if (v) v.pause();
+      if (v) { v.pause(); resetRate(v); }
       applyEndedVisibility(entry, layer);
       if (action === 'nextCue' || action === 'next' || action === 'goto') notifyLayerEnded(entry, layer, action);
     }
 
     function advancePlaylistItem(entry, layer, force) {
-      if (!L.advancePlaylist) return;
+      if (!L.advancePlaylist || entry.ended) return;
+      // 暂停/黑场/隐藏时不推进：ended 事件迟到也不能跳过下一项
+      if (!shouldPlayMedia(layer, entry) || currentOptions.blackout) return;
       const items = layer.items || [];
       const st = entry.playlistState;
       const item = items[st.index];
@@ -394,8 +540,10 @@
       elements.forEach(function (entry) {
         const layer = entry.layer;
         if (!layer || layer.type !== 'playlist' || entry.ended) return;
-        if (!layer.playing || !layer.visible || currentOptions.blackout) {
+        // 传输暂停（空格）同样冻结播放列表，不能图片项自己往下走
+        if (!shouldPlayMedia(layer, entry) || currentOptions.blackout) {
           entry.playlistState.since = now;
+          syncPlayClock(entry, layer);
           return;
         }
         const st = entry.playlistState;
@@ -434,10 +582,11 @@
 
     /** duration 播放模式到时触发结束（墙钟计时，见 elapsedSecOf 注释） */
     function tickDurations() {
-      if (currentOptions.blackout) return; // 黑场期间不触发，解除后立即结算
       elements.forEach(function (entry) {
         const layer = entry.layer;
-        if (!layer || entry.ended) return;
+        if (!layer) return;
+        syncPlayClock(entry, layer); // 暂停/黑场冻结累计
+        if (entry.ended || currentOptions.blackout) return;
         if (layer.type !== 'video' && layer.type !== 'playlist' &&
             layer.type !== 'audio') return;
         if (layer.playMode !== 'duration' || !(layer.playDurationSec > 0)) return;
@@ -469,7 +618,7 @@
           entry.stayKey = key; entry.stayAcc = 0; entry.staySince = now;
           entry.endNotified = false;
         }
-        if (!layer.playing || !layer.visible || transportStopped() ||
+        if (!layer.playing || !layer.visible || transportStopped(layer) ||
             currentOptions.blackout) {
           entry.staySince = now; return;
         }
@@ -482,6 +631,85 @@
             notifyLayerEnded(entry, layer, action);
           }
         }
+      });
+    }
+
+    /** 清单156 克隆同步：克隆与源共用一份进度。浏览器芯下克隆有
+        自己元素时按源位置校准（大漂移 seek、小漂移微调倍速）；
+        源定格/结束克隆跟着定格且不重复通知播完。 */
+    function tickCloneSync() {
+      elements.forEach(function (entry) {
+        const layer = entry.layer;
+        if (!layer || !layer.cloneOf) return;
+        const source = elements.get(layer.cloneOf);
+        if (!source || source === entry || !source.layer) return;
+        if (layer.type === 'playlist' && source.layer.type === 'playlist') {
+          const st = entry.playlistState;
+          const sst = source.playlistState;
+          if (sst && (st.index !== sst.index ||
+              st.itemsKey !== sst.itemsKey)) {
+            st.index = sst.index;
+            st.elapsed = sst.elapsed;
+            st.since = sst.since;
+            st.itemsKey = sst.itemsKey;
+            entry.ended = source.ended;
+            entry.endNotified = !!source.ended;
+            playlistShow(entry, layer);
+          }
+          return;
+        }
+        if (layer.type !== 'video' && layer.type !== 'audio') return;
+        if (isSlaveVideo(layer)) return;
+        const v = mediaEl(entry);
+        const sv = mediaEl(source);
+        if (!v || !sv || !v.getAttribute('src') ||
+            !sv.getAttribute('src')) return;
+        if (isLowFpsVideo(layer)) {
+          // 低帧步进：克隆跟源同帧跳，不自己连续解码
+          if (Math.abs(v.currentTime - sv.currentTime) > 0.1) {
+            try { v.currentTime = sv.currentTime; } catch (_e) { /* ignore */ }
+          }
+          if (!v.paused) v.pause();
+          resetRate(v);
+          return;
+        }
+        if (source.ended) {
+          entry.ended = source.ended;
+          entry.endNotified = true; // 播完只由源通知一次
+          if (Math.abs(v.currentTime - sv.currentTime) > 0.1) {
+            try { v.currentTime = sv.currentTime; } catch (_e) { /* ignore */ }
+          }
+          v.pause();
+          resetRate(v);
+          applyEndedVisibility(entry, layer);
+          return;
+        }
+        if (entry.ended) {
+          entry.ended = false;
+          entry.endNotified = false;
+          applyEndedVisibility(entry, layer);
+        }
+        if (!shouldPlayMedia(layer, entry) || sv.paused) {
+          if (!v.paused) v.pause();
+          resetRate(v);
+          return;
+        }
+        if (v.paused) v.play().catch(function () {});
+        let diff = sv.currentTime - v.currentTime;
+        const range = trimRangeOf(source.layer, sv.duration || v.duration || 0);
+        const span = range.end === Infinity
+          ? (sv.duration || 0) : range.end - range.start;
+        const loops = L.layerLoops ? L.layerLoops(source.layer)
+          : source.layer.playMode === 'loop';
+        if (loops && span > 0) {
+          diff = ((diff % span) + span * 1.5) % span - span / 2;
+        }
+        if (Math.abs(diff) > 0.35) {
+          try { v.currentTime = sv.currentTime; } catch (_e) { /* ignore */ }
+          resetRate(v);
+        } else if (Math.abs(diff) > 0.04) {
+          v.playbackRate = Math.max(0.94, Math.min(1.06, 1 + diff * 0.15));
+        } else resetRate(v);
       });
     }
 
@@ -498,6 +726,7 @@
       tickPlaylists();
       tickDurations();
       tickImageStay();
+      tickCloneSync();
     }
 
     function ensureTimer() {
@@ -521,6 +750,7 @@
     function applyLayer(entry, layer) {
       const el = entry.el;
       entry.layer = layer;
+      el.dataset.layerId = layer.id; // 延续池复用元素时 id 跟着新图层走
       // 清单121 播放芯：按实际显示像素建框（renderScale<=1），
       // 不按画布原尺寸光栅 4K 图层再缩小；坐标语义不变。
       const rs = currentOptions.renderScale > 0
@@ -555,12 +785,14 @@
       } else {
         el.style.webkitMaskImage = ''; el.style.maskImage = '';
       }
+      // 透明通道关掉垫黑底；顺序不能反——先垫黑再无条件清掉等于没垫。
+      // 重新打开透明时也要清掉旧黑底。
       if (layer.alphaEnabled === false && ['video','image','playlist','web','pdf'].includes(layer.type)) {
         el.style.background = '#000';
+      } else if (layer.type !== 'text' && layer.type !== 'widget' &&
+          layer.type !== 'color') {
+        el.style.background = '';
       }
-
-      if (layer.type !== 'text' && layer.type !== 'widget' &&
-          layer.type !== 'color') el.style.background = '';
       if (layer.type === 'color') {
         el.style.background = layer.color2
           ? 'linear-gradient(135deg,' + layer.color + ',' + layer.color2 + ')'
@@ -588,27 +820,104 @@
         span.style.whiteSpace = scrolling ? 'nowrap' : '';
       } else if (layer.type === 'image') {
         const img = el.firstChild;
-        if (img.getAttribute('src') !== layer.src) img.src = layer.src;
+        if (layer.src) {
+          if (img.getAttribute('src') !== layer.src) img.src = layer.src;
+        } else img.removeAttribute('src');
         img.style.objectFit = layer.fit;
         applyCrop(img, layer);
       } else if (layer.type === 'video') {
         const v = el.querySelector('video');
-        if (isSlaveVideo(layer) || isLowFpsVideo(layer)) v.autoplay = false;
+        v.autoplay = false;
         if (isSlaveVideo(layer)) {
           // 清单125 从属视频彻底不解码：连 src 都摘掉释放解码器，
           // 画面由共享帧小图/同帧 canvas 画（只解一份）。
+          // 进从属前记下位置/时长，ended/endNotified/playCount 保留：
+          // mpv/native 回退原芯时要接着原位置播，不能从头重播、
+          // 更不能把已通知过的播完再通知一遍。
+          const nowSlave = performance.now();
+          if (!entry.wasSlave) {
+            entry.wasSlave = true;
+            entry.slaveSrc = layer.src || '';
+            entry.slaveDuration = v.duration || 0;
+            entry.slaveBaseTime = v.getAttribute('src')
+              ? (v.currentTime || 0)
+              : trimRangeOf(layer, entry.slaveDuration).start;
+            entry.slaveSince = nowSlave;
+          } else {
+            if (shouldPlayMedia(layer, entry)) {
+              entry.slaveBaseTime = (entry.slaveBaseTime || 0) +
+                (nowSlave - (entry.slaveSince || nowSlave)) / 1000;
+            }
+            entry.slaveSince = nowSlave;
+            if (entry.slaveSrc !== (layer.src || '')) {
+              // 从属期间换了源：回退时按新源从入点播
+              entry.slaveSrc = layer.src || '';
+              entry.slaveBaseTime =
+                trimRangeOf(layer, entry.slaveDuration).start;
+              entry.ended = false;
+              resetPlayState(entry);
+            }
+          }
           if (v.getAttribute('src')) {
+            v.pause();
+            resetRate(v);
             v.removeAttribute('src');
             v.preload = 'none';
             try { v.load(); } catch (_e) { /* 忽略 */ }
           }
-          entry.ended = false;
-        } else if (v.getAttribute('src') !== layer.src) {
-          v.preload = 'auto';
-          v.src = layer.src;
-          entry.ended = false;
-          resetPlayState(entry);
-          applyEndedVisibility(entry, layer);
+        } else {
+          let restoring = false;
+          if (entry.wasSlave) {
+            entry.wasSlave = false;
+            restoring = !!layer.src && entry.slaveSrc === layer.src;
+            if (restoring) {
+              const nowSlave = performance.now();
+              let pos = entry.slaveBaseTime || 0;
+              if (shouldPlayMedia(layer, entry)) {
+                pos += (nowSlave - (entry.slaveSince || nowSlave)) / 1000;
+              }
+              const range = trimRangeOf(layer, entry.slaveDuration || 0);
+              const end = range.end === Infinity
+                ? (entry.slaveDuration || 0) : range.end;
+              const loops = L.layerLoops ? L.layerLoops(layer)
+                : layer.playMode === 'loop';
+              if (entry.ended && end > 0) {
+                pos = Math.max(range.start, end - 0.04);
+              } else if (loops && end > range.start) {
+                const span = end - range.start;
+                pos = range.start +
+                  (((pos - range.start) % span) + span) % span;
+              } else if (end > 0) {
+                pos = Math.min(pos, Math.max(range.start, end - 0.04));
+              }
+              entry.pendingPosition = Math.max(0, pos);
+            }
+          }
+          if ((v.getAttribute('src') || '') !== (layer.src || '')) {
+            v.preload = 'auto';
+            resetRate(v);
+            if (layer.src) v.src = layer.src;
+            else {
+              v.pause();
+              v.removeAttribute('src');
+              try { v.load(); } catch (_e) { /* ignore */ }
+            }
+            if (!restoring) {
+              entry.ended = false;
+              resetPlayState(entry);
+              entry.pendingPosition = layer.src
+                ? trimRangeOf(layer, 0).start : null;
+            }
+            applyEndedVisibility(entry, layer);
+          }
+          if (restoring && entry.pendingPosition != null &&
+              Number.isFinite(v.duration) && v.duration > 0) {
+            try {
+              v.currentTime = Math.min(entry.pendingPosition,
+                Math.max(0, v.duration - 0.04));
+              entry.pendingPosition = null;
+            } catch (_e) { /* 元数据未到，loadedmetadata 再 seek */ }
+          }
         }
         v.style.objectFit = layer.fit;
         applyCrop(v, layer);
@@ -627,28 +936,41 @@
           v.muted = true;
           v.style.visibility = 'hidden';
           if (!v.paused) v.pause();
+          resetRate(v);
         } else if (isLowFpsVideo(layer)) {
           // 低帧预览：画面可见但暂停连续解码，控制端跳帧校准
           v.style.visibility = '';
           v.muted = true;
           if (!v.paused) v.pause();
+          resetRate(v);
         } else {
           v.style.visibility = '';
           v.muted = effMuted(layer);
           v.volume = effVolume(layer);
         }
         markPlayStarted(entry, layer);
-        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) && layer.playing && layer.visible && !entry.ended && !transportStopped(layer)) {
+        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) &&
+            layer.src && shouldPlayMedia(layer, entry)) {
           if (v.paused) v.play().catch(function () { /* 自动播放被拦时静默 */ });
-        } else if (!v.paused) {
-          v.pause();
+        } else {
+          if (!v.paused) v.pause();
+          if (!shouldPlayMedia(layer, entry)) resetRate(v);
         }
       } else if (layer.type === 'audio') {
         const a = el.querySelector('audio');
-        if (a.getAttribute('src') !== layer.src) {
-          a.src = layer.src;
+        a.autoplay = false;
+        if ((a.getAttribute('src') || '') !== (layer.src || '')) {
+          resetRate(a);
+          if (layer.src) a.src = layer.src;
+          else {
+            a.pause();
+            a.removeAttribute('src');
+            try { a.load(); } catch (_e) { /* ignore */ }
+          }
           entry.ended = false;
           resetPlayState(entry);
+          entry.pendingPosition = layer.src
+            ? trimRangeOf(layer, 0).start : null;
           applyEndedVisibility(entry, layer);
         }
         a.muted = effMuted(layer);
@@ -678,19 +1000,37 @@
           }
         }
         markPlayStarted(entry, layer);
-        if (layer.playing && !entry.ended && !transportStopped(layer)) {
+        if (layer.src && shouldPlayMedia(layer, entry)) {
           if (a.paused) a.play().catch(function () { /* 自动播放被拦时静默 */ });
-        } else if (!a.paused) {
-          a.pause();
+        } else {
+          if (!a.paused) a.pause();
+          resetRate(a);
         }
       } else if (layer.type === 'playlist') {
         const st = entry.playlistState;
-        const itemsKey = (layer.items || []).map(function (i) { return i.src; }).join('|');
-        if (st.itemsKey !== itemsKey) {
+        // itemsKey 带类型/时长：只改时长或图片换视频也要重置，
+        // 只比 src 会拿旧进度播新列表
+        const itemsKey = (Array.isArray(layer.items) ? layer.items : [])
+          .map(function (i) {
+            return [i && i.type, i && i.src, i && i.duration].join(':');
+          }).join('|');
+        const cloneSource = layer.cloneOf
+          ? elements.get(layer.cloneOf) : null;
+        if (cloneSource && cloneSource.playlistState &&
+            cloneSource.layer && cloneSource.layer.type === 'playlist') {
+          // 克隆播放列表跟源同项同进度，不自己从第一项播
+          st.itemsKey = itemsKey;
+          st.index = cloneSource.playlistState.index;
+          st.elapsed = cloneSource.playlistState.elapsed;
+          st.since = cloneSource.playlistState.since;
+          entry.ended = cloneSource.ended;
+          entry.endNotified = !!cloneSource.ended;
+        } else if (st.itemsKey !== itemsKey) {
           st.itemsKey = itemsKey;
           st.index = 0;
           st.elapsed = 0;
           st.since = performance.now();
+          st.shownIndex = -1;
           entry.ended = false;
           resetPlayState(entry);
           applyEndedVisibility(entry, layer);
@@ -743,21 +1083,29 @@
       applyEndedVisibility(entry, layer);
       if (layer.type === 'video' || layer.type === 'audio') {
         const v = mediaEl(entry);
+        if (!v) return;
         const range = trimRangeOf(layer, v.duration || 0);
-        try { v.currentTime = range.start; } catch (_e) { /* 未就绪忽略 */ }
+        entry.pendingPosition = range.start; // 元数据未到时排队 seek
+        resetRate(v);
+        try { v.currentTime = range.start; } catch (_e) { /* loadedmetadata 再 seek */ }
         markPlayStarted(entry, layer);
-        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) && layer.playing &&
-            (layer.visible || layer.type === 'audio') && !transportStopped(layer)) {
+        if (!isSlaveVideo(layer) && !isLowFpsVideo(layer) &&
+            layer.src && shouldPlayMedia(layer, entry)) {
           v.play().catch(function () {});
-        }
+        } else v.pause();
       } else if (layer.type === 'image') {
         entry.stayAcc = 0; entry.staySince = performance.now(); entry.stayKey = '';
       } else if (layer.type === 'playlist') {
         entry.playlistState.index = 0;
         entry.playlistState.elapsed = 0;
         entry.playlistState.since = performance.now();
+        entry.playlistState.shownIndex = -1;
         const v = entry.el.querySelector('video');
-        if (v) { try { v.currentTime = 0; } catch (_e) { /* ignore */ } }
+        if (v) {
+          resetRate(v);
+          entry.pendingPosition = 0;
+          try { v.currentTime = 0; } catch (_e) { /* ignore */ }
+        }
         playlistShow(entry, layer);
       }
     }
@@ -783,28 +1131,42 @@
       currentOptions = opts;
       const rs = opts.renderScale > 0 ? Math.min(1, opts.renderScale) : 1;
       container.dataset.renderScale = String(rs);
-      container.style.width = canvas.width * rs + 'px';
-      container.style.height = canvas.height * rs + 'px';
+      const cw = canvas && canvas.width > 0 ? canvas.width : 1920;
+      const ch = canvas && canvas.height > 0 ? canvas.height : 1080;
+      container.style.width = cw * rs + 'px';
+      container.style.height = ch * rs + 'px';
       ensureTimer();
+      pruneContinuePool();
 
       lastSceneId = scene ? scene.id : null;
 
       const seen = new Set();
-      const layers = scene ? scene.layers : [];
+      const layers = (scene && Array.isArray(scene.layers))
+        ? scene.layers : [];
       layers.forEach(function (layer, i) {
+        // 畸形/重复 id 图层跳过，不能按 id 串到同一元素上
+        if (!layer || typeof layer.id !== 'string' || !layer.id ||
+            seen.has(layer.id)) return;
         seen.add(layer.id);
         let entry = elements.get(layer.id);
         if (!entry || entry.type !== layer.type) {
-          if (entry) entry.el.remove();
+          if (entry) destroyEntryMedia(entry);
           entry = null;
           // 清单139 延续进度：勾了的图层切回同源素材复用旧元素续播；
-          // 没勾照旧从入点重播。
+          // 没勾照旧从入点重播。复用只续位置，ended/endNotified/
+          // playCount/倍速全清——旧轮次的定格和通知不能带进新一轮。
           const poolKey = layer.type + '|' + (layer.src || '');
-          if (layer.restartOnTake === false && continuePool.has(poolKey)) {
-            entry = continuePool.get(poolKey);
-            continuePool.delete(poolKey);
+          if (layer.restartOnTake === false && layer.src) {
+            entry = poolTake(poolKey, layer);
+          }
+          if (entry) {
             entry.layer = layer;
             entry.ended = false;
+            // wasSlave 保留：applyLayer 靠它估算回退位置续播
+            entry.pendingPosition = null;
+            resetPlayState(entry);
+            resetRate(mediaEl(entry));
+            applyEndedVisibility(entry, layer);
           } else {
             entry = {
               el: buildElement(layer),
@@ -815,7 +1177,7 @@
               playStartedAt: 0,
               endNotified: false,
               pdfKey: '',
-              playlistState: { index: 0, elapsed: 0, since: performance.now(), itemsKey: '' },
+              playlistState: { index: 0, elapsed: 0, since: performance.now(), itemsKey: '', shownIndex: -1 },
             };
           }
           elements.set(layer.id, entry);
@@ -834,32 +1196,38 @@
       // 黑场：暂停并（按需）静音所有视频元素，不销毁；解除时 applyLayer 已恢复
       // playing && visible && !ended 的图层播放与原静音状态。
       if (opts.transportPaused || (opts.blackout && opts.blackoutMute)) {
-        // 黑屏/传输暂停：视频与音乐一并暂停并静音（解除后自动恢复），
-        // 包括延续进度池里的元素——暂停了绝不能还有声音。
+        // 传输暂停停视频不误停独立音乐（清单137）；黑屏静音才全停。
+        // 延续池里的元素一并停——暂停了绝不能还有声音。
+        const blackoutMute = !!(opts.blackout && opts.blackoutMute);
         elements.forEach(function (entry) {
+          if (!blackoutMute && entry.layer &&
+              isIndependentAudio(entry.layer)) return;
           const v = mediaEl(entry);
           if (!v) return;
           v.pause();
           v.muted = true;
+          resetRate(v);
+          if (entry.layer) syncPlayClock(entry, entry.layer);
         });
         continuePool.forEach(function (entry) {
           const v = mediaEl(entry);
-          if (v) { v.pause(); v.muted = true; }
+          if (v) { v.pause(); v.muted = true; resetRate(v); }
         });
       }
       for (const [id, entry] of [...elements.entries()]) {
         if (!seen.has(id)) {
           const v = mediaEl(entry);
           // 切走的预案立即静音暂停，旧音乐/视频声音不与新预案重叠
-          if (v) v.muted = true;
+          if (v) { v.muted = true; resetRate(v); }
+          if (entry.layer) syncPlayClock(entry, entry.layer);
           if (entry.layer && entry.layer.restartOnTake === false &&
+              entry.layer.src &&
               (entry.type === 'video' || entry.type === 'audio')) {
             if (v) v.pause();
             entry.el.remove();
-            continuePool.set(entry.type + '|' + (entry.layer.src || ''), entry);
+            poolPut(entry.type + '|' + entry.layer.src, entry);
           } else {
-            if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
-            entry.el.remove();
+            destroyEntryMedia(entry);
           }
           elements.delete(id);
         }
@@ -876,27 +1244,24 @@
     function pauseAll() {
       elements.forEach(function (entry) {
         const v = mediaEl(entry);
-        if (v) { v.pause(); v.muted = true; }
+        if (v) { v.pause(); v.muted = true; resetRate(v); }
+        if (entry.playSince) {
+          entry.playAccSec = (entry.playAccSec || 0) +
+            (performance.now() - entry.playSince) / 1000;
+          entry.playSince = 0;
+        }
       });
       continuePool.forEach(function (entry) {
         const v = mediaEl(entry);
-        if (v) { v.pause(); v.muted = true; }
+        if (v) { v.pause(); v.muted = true; resetRate(v); }
       });
     }
     /** 销毁渲染器：停声并释放全部媒体（输出窗口关屏时必须调用，
         否则被移除的 video/audio 元素会在后台继续出声） */
     function destroy() {
       pauseAll();
-      elements.forEach(function (entry) {
-        const v = mediaEl(entry);
-        if (v) { v.removeAttribute('src'); v.load(); }
-        entry.el.remove();
-      });
-      continuePool.forEach(function (entry) {
-        const v = mediaEl(entry);
-        if (v) { v.removeAttribute('src'); v.load(); }
-        entry.el.remove();
-      });
+      elements.forEach(destroyEntryMedia);
+      continuePool.forEach(destroyEntryMedia);
       elements.clear();
       continuePool.clear();
       if (widgetTimer) { clearInterval(widgetTimer); widgetTimer = null; }

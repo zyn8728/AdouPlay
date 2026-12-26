@@ -12,43 +12,43 @@
     <div class="menu-row top-row">
       <div class="brand"><span class="brand-name">AdouPlay</span></div>
       <nav id="main-menu" aria-label="主菜单">
-        <button class="menu-item" data-menu="file">文件</button>
-        <button class="menu-item" data-menu="settings">设置</button>
+        <button type="button" class="menu-item" data-menu="file" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown">文件</button>
+        <button type="button" class="menu-item" data-menu="settings" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown">设置</button>
       </nav>
       <span class="tool-sep"></span>
-      <button id="btn-screen-manager" class="tool-btn text-btn tool-screen" title="屏幕管理：添加显示器和屏幕，把画面映射到大屏">🖥 屏幕管理</button>
-      <button id="btn-blackout" class="tool-btn tool-black" title="关闭输出：只关输出画面，显示器回桌面" aria-label="关闭输出"><svg class="display-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect class="display-icon-screen" x="5" y="6.5" width="14" height="7.5" rx="0.8" fill="currentColor"/><path d="M12 16.5v3M8 21h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg></button>
+      <button type="button" id="btn-screen-manager" class="tool-btn text-btn tool-screen" title="屏幕管理：添加显示器和屏幕，把画面映射到大屏">🖥 屏幕管理</button>
+      <button type="button" id="btn-blackout" class="tool-btn tool-black" title="关闭输出：只关输出画面，显示器回桌面" aria-label="关闭输出" aria-pressed="false"><svg class="display-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect class="display-icon-screen" x="5" y="6.5" width="14" height="7.5" rx="0.8" fill="currentColor"/><path d="M12 16.5v3M8 21h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg></button>
       <div class="menu-spacer"></div>
       <span id="project-name" class="project-name">未命名工程</span>
-      <button id="btn-lock" class="lock-btn hidden" title="锁屏">🔒 锁屏</button>
-      <button id="btn-layout-menu" class="tool-btn" title="模块布局：移动/调大小/恢复默认">布局 ▾</button>
-      <button id="btn-lock-toolbar" class="tool-btn" title="锁屏">🔒</button>
+      <button type="button" id="btn-lock" class="lock-btn hidden" title="锁屏" aria-label="锁屏">🔒 锁屏</button>
+      <button type="button" id="btn-layout-menu" class="tool-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="context-menu" title="模块布局：移动/调大小/恢复默认">布局 ▾</button>
+      <button type="button" id="btn-lock-toolbar" class="tool-btn" title="锁屏" aria-label="锁屏">🔒</button>
       <span class="win-controls">
-        <button id="btn-win-min" class="win-btn" title="缩小">—</button>
-        <button id="btn-win-max" class="win-btn" title="放大 / 还原">☐</button>
-        <button id="btn-win-close" class="win-btn win-close" title="关闭">✕</button>
+        <button type="button" id="btn-win-min" class="win-btn" title="缩小" aria-label="缩小窗口">—</button>
+        <button type="button" id="btn-win-max" class="win-btn" title="放大 / 还原" aria-label="放大或还原窗口">☐</button>
+        <button type="button" id="btn-win-close" class="win-btn win-close" title="关闭" aria-label="关闭窗口">✕</button>
       </span>
     </div>
-    <div id="menu-dropdown" class="menu-dropdown hidden"></div>
+    <div id="menu-dropdown" class="menu-dropdown hidden" role="menu" aria-label="菜单"></div>
   </header>
 
   <div id="workspace">
     <div id="zone-left" class="dock-zone dock-zone-side"></div>
-    <div class="splitter splitter-v" data-split="leftWidth"></div>
+    <div class="splitter splitter-v" data-split="leftWidth" role="separator" aria-orientation="vertical" aria-label="调整左侧区域宽度"></div>
 
     <section id="module-canvas" class="module module-canvas">
       <div class="module-title canvas-title">
-        <span class="module-name">画布</span>
+        <span class="module-name" role="heading" aria-level="2">画布</span>
         <span id="preview-dirty" class="dirty-badge hidden">● 已修改，未保存到预案</span>
         <div class="mode-tabs" role="tablist" aria-label="播出模式">
-          <button id="mode-realtime" class="mode-tab active" title="实时模式：单击预案只选中，画布与输出一致；双击播出，编辑去预编模式">实时模式</button>
-          <button id="mode-preedit" class="mode-tab" title="预编模式：先编辑，不影响正在播出的画面，确认后点「预编到输出」">预编模式</button>
+          <button type="button" id="mode-realtime" class="mode-tab active" role="tab" aria-selected="true" title="实时模式：单击预案只选中，画布与输出一致；双击播出，编辑去预编模式">实时模式</button>
+          <button type="button" id="mode-preedit" class="mode-tab" role="tab" aria-selected="false" title="预编模式：先编辑，不影响正在播出的画面，确认后点「预编到输出」">预编模式</button>
         </div>
         <span id="mode-badge" class="hidden">实时模式</span>
         <span class="menu-spacer"></span>
-        <button id="btn-push-preedit" class="mini-btn accent hidden" title="把预编画布推送到输出">⇥ 预编到输出</button>
+        <button type="button" id="btn-push-preedit" class="mini-btn accent hidden" title="把预编画布推送到输出">⇥ 预编到输出</button>
       </div>
-      <div class="monitor" id="preview-monitor">
+      <div class="monitor" id="preview-monitor" role="region" aria-label="编辑画布">
         <div class="monitor-stage" id="preview-stage"></div>
         <div id="virtual-screen-overlay"></div>
         <div class="monitor-overlay" id="preview-overlay"></div>
@@ -59,47 +59,47 @@
           <div>⬛ 输出已关闭，已禁止编辑<small>打开输出后可继续编辑；切到预编模式可后台编辑</small></div>
         </div>
         <div class="canvas-rail">
-          <button id="btn-hand" title="手形拖拽平移画布（再点一次退出）">✋</button>
-          <button id="btn-zoom-fit" title="适应窗口">⛶</button>
-          <button id="btn-zoom-in" title="放大画布">＋</button>
-          <button id="btn-zoom-out" title="缩小画布">－</button>
+          <button type="button" id="btn-hand" title="手形拖拽平移画布（再点一次退出）" aria-label="手形拖拽平移画布" aria-pressed="false">✋</button>
+          <button type="button" id="btn-zoom-fit" title="适应窗口" aria-label="画布适应窗口">⛶</button>
+          <button type="button" id="btn-zoom-in" title="放大画布" aria-label="放大画布">＋</button>
+          <button type="button" id="btn-zoom-out" title="缩小画布" aria-label="缩小画布">－</button>
         </div>
       </div>
-      <div class="transport-panel" id="transport-panel">
+      <div class="transport-panel" id="transport-panel" role="region" aria-label="播放控制">
         <div id="extra-video-progress" class="extra-video-progress transport-rows"></div>
       </div>
       <div class="hidden" aria-hidden="true">
-        <button id="btn-prev-preset"></button>
-        <button id="btn-progress-play"></button>
-        <button id="btn-restart-all"></button>
-        <button id="btn-next-preset"></button>
-        <input id="volume-slider" type="range" min="0" max="100" value="80">
+        <button type="button" id="btn-prev-preset"></button>
+        <button type="button" id="btn-progress-play"></button>
+        <button type="button" id="btn-restart-all"></button>
+        <button type="button" id="btn-next-preset"></button>
+        <input id="volume-slider" type="range" aria-label="音量" tabindex="-1" min="0" max="100" value="80">
         <span id="progress-current">00:00</span>
-        <input id="global-seek" type="range" min="0" max="100" step="0.1" value="0">
+        <input id="global-seek" type="range" aria-label="播放进度" tabindex="-1" min="0" max="100" step="0.1" value="0">
         <span id="progress-duration">00:00</span>
         <span id="progress-name"></span>
-        <button id="btn-progress-play-right"></button>
+        <button type="button" id="btn-progress-play-right"></button>
         <span id="selected-info"></span>
         <span id="zoom-label"></span>
       </div>
       <div class="hidden">
-        <button id="btn-play-all"></button><button id="btn-stop-all"></button>
+        <button type="button" id="btn-play-all"></button><button type="button" id="btn-stop-all"></button>
       </div>
     </section>
 
-    <div class="splitter splitter-v" data-split="rightWidth"></div>
+    <div class="splitter splitter-v" data-split="rightWidth" role="separator" aria-orientation="vertical" aria-label="调整右侧区域宽度"></div>
     <div id="zone-right" class="dock-zone dock-zone-side"></div>
   </div>
 
-  <div class="splitter splitter-h" data-split="bottomHeight"></div>
+  <div class="splitter splitter-h" data-split="bottomHeight" role="separator" aria-orientation="horizontal" aria-label="调整底部区域高度"></div>
   <div id="zone-bottom" class="dock-zone dock-zone-bottom"></div>
 
   <footer id="statusbar">
-    <span class="status-ver">版本：0.20.4</span><span id="status-line">正在启动…</span>
+    <span class="status-ver">版本：0.20.5</span><span id="status-line" role="status" aria-live="polite" aria-atomic="true">正在启动…</span>
     <span class="menu-spacer"></span>
     <span id="perf-readout" class="perf"></span>
     
-    <span class="status-sep">|</span><span id="clock" class="clock"></span>
+    <span class="status-sep">|</span><span id="clock" class="clock" aria-hidden="true"></span>
   </footer>
 </div>
 
@@ -107,15 +107,15 @@
 <div id="module-store" class="hidden">
   <section id="module-monitor" class="module" data-module="monitor">
     <div class="module-title module-drag" title="拖动标题栏可移动模块">
-      <span class="module-grip">⠿</span><span class="module-name">输出</span>
-      <span id="monitor-live-badge" class="live-badge">● 播出中</span>
+      <span class="module-grip" aria-hidden="true">⠿</span><span class="module-name" role="heading" aria-level="2">输出</span>
+      <span id="monitor-live-badge" class="live-badge" role="status" aria-live="polite">● 播出中</span>
       <span class="monitor-transport monitor-transport-inline">
-        <button id="mon-full" title="放大实时画面">⛶</button>
+        <button type="button" id="mon-full" title="放大实时画面" aria-label="放大实时画面" aria-pressed="false">⛶</button>
       </span>
       <span class="menu-spacer"></span>
       <span class="out-adjust" title="输出亮度 / 对比度">
-        <span>☀ 亮度 <input id="out-brightness" type="number" min="-100" max="100" step="5" value="0"></span>
-        <span>◐ 对比度 <input id="out-contrast" type="number" min="-100" max="100" step="5" value="0"></span>
+        <span>☀ 亮度 <input id="out-brightness" type="number" aria-label="输出亮度" min="-100" max="100" step="5" value="0"></span>
+        <span>◐ 对比度 <input id="out-contrast" type="number" aria-label="输出对比度" min="-100" max="100" step="5" value="0"></span>
       </span>
       <span id="monitor-preset-name" class="hidden"></span>
       <span id="monitor-time" class="hidden"></span><span id="program-scene-name" class="hidden"></span>
@@ -123,7 +123,7 @@
     </div>
     <div class="module-body output-body">
       <div class="output-main">
-      <div class="monitor monitor-program" id="program-monitor" title="大屏上正在播出的画面（双击放大/还原）">
+      <div class="monitor monitor-program" id="program-monitor" role="region" aria-label="输出画面" title="大屏上正在播出的画面（双击放大/还原）">
         <div class="monitor-stage" id="program-stage"></div>
         <div class="monitor-stage program-stage-old hidden" id="program-stage-old"></div>
         <div id="program-echo" class="program-echo hidden"></div>
@@ -134,7 +134,7 @@
       </div>
       <div class="monitor-progress" id="monitor-progress-list"></div>
       </div>
-      <div class="audio-meter" id="audio-meter" title="实时输出音量" aria-label="实时输出音量">
+      <div class="audio-meter" id="audio-meter" title="实时输出音量" role="meter" aria-label="实时输出音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
         <div class="audio-meter-fill" id="audio-meter-fill"></div>
         <div class="audio-meter-peak" id="audio-meter-peak"></div>
       </div>
@@ -144,71 +144,71 @@
 
   <section id="module-params" class="module" data-module="params">
     <div class="module-title module-drag" title="拖动标题栏可移动模块">
-      <span class="module-grip">⠿</span>
-      <div class="param-tabs param-tabs-inline">
-        <button class="param-tab active" data-param-tab="params">▦ 参数设置</button>
+      <span class="module-grip" aria-hidden="true">⠿</span>
+      <div class="param-tabs param-tabs-inline" role="tablist" aria-label="参数">
+        <button type="button" class="param-tab active" data-param-tab="params" role="tab" aria-selected="true">▦ 参数设置</button>
       </div>
       <span class="menu-spacer"></span>
     </div>
     <div class="module-body">
       <div class="preset-props hidden" aria-hidden="true">
-        <div class="prop-row"><label>预案名称</label>
+        <div class="prop-row"><label for="preset-name-input">预案名称</label>
           <input id="preset-name-input" type="text">
           <span id="current-preset-name" class="hidden"></span></div>
-        <div class="prop-row"><label>快捷键</label>
+        <div class="prop-row"><label for="preset-shortcut">快捷键</label>
           <input id="preset-shortcut" type="text" maxlength="12" placeholder="如 F2 / 1（留空不用）">
           <span class="warn-icon" title="按下该键直接播出此预案（输入框内打字时不触发）">⚠</span></div>
-        <div class="prop-row fade-row"><label>淡入</label>
+        <div class="prop-row fade-row"><label for="fade-in-sec">淡入</label>
           <input id="fade-in-sec" type="number" min="0" max="5" step="0.1" value="0.5"><span>秒</span>
-          <label class="fade-label">淡出</label>
+          <label class="fade-label" for="fade-out-sec">淡出</label>
           <input id="fade-out-sec" type="number" min="0" max="5" step="0.1" value="0.5"><span>秒</span>
           <input id="take-fade-ms" type="number" class="hidden" value="500"></div>
         <div class="prop-row">
-          <button id="btn-update-preset" class="mini-btn btn-save-preset" title="保存预案：把画布修改保存回当前预案 (Ctrl+Shift+S)">💾 保存预案</button>
-          <button id="btn-save-as-preset" class="mini-btn" title="把画布另存为一个新预案">另存为预案</button>
+          <button type="button" id="btn-update-preset" class="mini-btn btn-save-preset" title="保存预案：把画布修改保存回当前预案 (Ctrl+Shift+S)">💾 保存预案</button>
+          <button type="button" id="btn-save-as-preset" class="mini-btn" title="把画布另存为一个新预案">另存为预案</button>
         </div>
       </div>
-      <div id="layer-props" class="props scroll-list"></div>
+      <div id="layer-props" class="props scroll-list" role="region" aria-label="图层参数"></div>
     </div>
   </section>
 
   <section id="module-presets" class="module" data-module="presets">
     <div class="module-title module-drag" title="拖动标题栏可移动模块">
-      <span class="module-grip">⠿</span><span class="module-name" title="实时单击只选中 · 预编单击载入排版 · 双击播出 · 拖拽排序 · 右键更多">预案</span>
-      <div id="preset-groups" class="preset-groups-col preset-groups-inline"></div>
+      <span class="module-grip" aria-hidden="true">⠿</span><span class="module-name" role="heading" aria-level="2" title="实时单击只选中 · 预编单击载入排版 · 双击播出 · 拖拽排序 · 右键更多">预案</span>
+      <div id="preset-groups" class="preset-groups-col preset-groups-inline" role="tablist" aria-label="预案分组"></div>
       <span class="menu-spacer"></span>
       <span class="preset-size-ctl" title="调整预案格子大小（保持 16:9）">
         <label for="preset-size-range">格子大小</label>
-        <button id="preset-size-minus" class="mini-btn" title="格子变小">－</button>
+        <button type="button" id="preset-size-minus" class="mini-btn" title="格子变小" aria-label="预案格子变小">－</button>
         <input id="preset-size-range" type="range" min="140" max="320" step="4" value="208">
-        <button id="preset-size-plus" class="mini-btn" title="格子变大">＋</button>
+        <button type="button" id="preset-size-plus" class="mini-btn" title="格子变大" aria-label="预案格子变大">＋</button>
       </span>
-      <button id="btn-shortcut-set" class="mini-btn" title="快捷键设置：点开后直接点预案框，再按键盘按键设定">快捷键设置</button>
+      <button type="button" id="btn-shortcut-set" class="mini-btn" aria-pressed="false" title="快捷键设置：点开后直接点预案框，再按键盘按键设定">快捷键设置</button>
     </div>
     <div class="module-body preset-body">
-      <div id="preset-list" class="preset-scroll"></div>
+      <div id="preset-list" class="preset-scroll" role="region" aria-label="预案列表"></div>
     </div>
   </section>
 
 </div>
 
-<div id="screen-modal" class="modal hidden" role="dialog" aria-label="屏幕管理">
+<div id="screen-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="屏幕管理">
   <div class="modal-box screen-modal-box">
     <div class="modal-head"><span>屏幕管理</span><span class="modal-sub">新显示器点 ＋ 手动添加；左边是屏幕映射到显示器上占的位置，右边是实际舞台的样子，左右各改各的</span>
       <span class="menu-spacer"></span>
-      <button id="btn-identify-3" class="btn btn-small" title="在每块输出画面上短暂显示编号，核对哪块是哪块">显示标识</button>
-      <button id="btn-screen-fullscreen" class="btn btn-small" title="放大铺满窗口 / 恢复">⛶ 放大</button>
-      <button id="btn-screen-close" class="icon-btn" title="取消本次修改并关闭">✕</button></div>
+      <button type="button" id="btn-identify-3" class="btn btn-small" title="在每块输出画面上短暂显示编号，核对哪块是哪块">显示标识</button>
+      <button type="button" id="btn-screen-fullscreen" class="btn btn-small" title="放大铺满窗口 / 恢复">⛶ 放大</button>
+      <button type="button" id="btn-screen-close" class="icon-btn" title="取消本次修改并关闭" aria-label="取消并关闭屏幕管理">✕</button></div>
     <div class="sm-body">
       <div class="sm-left">
         <div class="sm-group">
           <div class="sm-group-head"><span>显示器</span>
-            <button id="btn-add-port" class="sm-add" title="添加显示器">＋</button></div>
+            <button type="button" id="btn-add-port" class="sm-add" title="添加显示器">＋</button></div>
           <div id="sm-port-list" class="sm-list"></div>
         </div>
         <div class="sm-group">
           <div class="sm-group-head"><span>屏幕</span>
-            <button id="btn-add-screen" class="sm-add" title="添加屏幕">＋</button></div>
+            <button type="button" id="btn-add-screen" class="sm-add" title="添加屏幕">＋</button></div>
           <div id="sm-screen-list" class="sm-list"></div>
         </div>
       </div>
@@ -218,18 +218,18 @@
             <div class="sm-zone-title"><b>① 屏幕映射到显示器</b>
               <span class="modal-sub">拖屏幕位置/大小 · 可跨显示器</span>
               <span class="menu-spacer"></span>
-              <button class="sm-zoom" data-zoom="map:-" title="缩小">－</button>
-              <button class="sm-zoom" data-zoom="map:+" title="放大">＋</button>
-              <button class="sm-zoom sm-zoom-fit" data-zoom="map:fit" title="适应窗口">适应</button></div>
+              <button type="button" class="sm-zoom" data-zoom="map:-" title="缩小" aria-label="缩小映射区">－</button>
+              <button type="button" class="sm-zoom" data-zoom="map:+" title="放大" aria-label="放大映射区">＋</button>
+              <button type="button" class="sm-zoom sm-zoom-fit" data-zoom="map:fit" title="适应窗口" aria-label="映射区适应窗口">适应</button></div>
             <div id="sm-map-zone" class="sm-zone"></div>
           </div>
           <div class="sm-zone-wrap">
             <div class="sm-zone-title"><b>② 实际舞台</b>
               <span class="modal-sub">实际舞台屏幕大小/位置/旋转</span>
               <span class="menu-spacer"></span>
-              <button class="sm-zoom" data-zoom="layout:-" title="缩小">－</button>
-              <button class="sm-zoom" data-zoom="layout:+" title="放大">＋</button>
-              <button class="sm-zoom sm-zoom-fit" data-zoom="layout:fit" title="适应窗口">适应</button></div>
+              <button type="button" class="sm-zoom" data-zoom="layout:-" title="缩小" aria-label="缩小实际舞台区">－</button>
+              <button type="button" class="sm-zoom" data-zoom="layout:+" title="放大" aria-label="放大实际舞台区">＋</button>
+              <button type="button" class="sm-zoom sm-zoom-fit" data-zoom="layout:fit" title="适应窗口" aria-label="实际舞台区适应窗口">适应</button></div>
             <div id="sm-layout-zone" class="sm-zone"></div>
           </div>
         </div>
@@ -242,65 +242,65 @@
     <div class="modal-foot sm-foot">
       <span class="panel-hint">删除在列表每一项右边；取消撤销本次修改（自动检测的显示器保留）。</span>
       <span class="menu-spacer"></span>
-      <button id="btn-screen-apply" class="btn btn-small">应用</button>
-      <button id="btn-screen-confirm" class="btn btn-small btn-accent">确认</button>
-      <button id="btn-screen-cancel" class="btn btn-small">取消</button>
+      <button type="button" id="btn-screen-apply" class="btn btn-small">应用</button>
+      <button type="button" id="btn-screen-confirm" class="btn btn-small btn-accent">确认</button>
+      <button type="button" id="btn-screen-cancel" class="btn btn-small">取消</button>
     </div>
-    <div id="add-port-popup" class="sm-popup hidden" role="dialog" aria-label="添加显示器">
+    <div id="add-port-popup" class="sm-popup hidden" role="dialog" aria-modal="true" aria-label="添加显示器">
       <div class="sm-popup-box">
         <div class="sm-popup-head"><span>添加显示器</span>
-          <button id="add-port-close" class="icon-btn">✕</button></div>
-        <div class="sm-popup-row"><label>名称</label>
+          <button type="button" id="add-port-close" class="icon-btn" aria-label="关闭添加显示器">✕</button></div>
+        <div class="sm-popup-row"><label for="add-port-name">名称</label>
           <input type="text" id="add-port-name"></div>
         <div class="sm-popup-row sm-popup-outputs"><label>显卡输出</label>
           <div id="add-port-output-list" class="sm-output-list"></div></div>
         <div class="sm-popup-row"><label>分辨率</label>
           <span id="add-port-resolution">—（选显示器后自动）</span></div>
         <div class="sm-popup-row"><label>物理尺寸</label>
-          <span>宽 <input type="number" id="add-port-w" min="16" step="1"></span>
-          <span>高 <input type="number" id="add-port-h" min="16" step="1"></span></div>
+          <span><label for="add-port-w">宽</label> <input type="number" id="add-port-w" min="16" step="1"></span>
+          <span><label for="add-port-h">高</label> <input type="number" id="add-port-h" min="16" step="1"></span></div>
         <div class="sm-popup-row"><span class="modal-sub">物理尺寸 = 在这个显示器上显示的画布大小，可改；分辨率是多少就是多少</span></div>
         <div class="sm-popup-foot">
-          <button id="add-port-cancel" class="btn btn-small">取消</button>
-          <button id="add-port-confirm" class="btn btn-small btn-accent">确认</button>
+          <button type="button" id="add-port-cancel" class="btn btn-small">取消</button>
+          <button type="button" id="add-port-confirm" class="btn btn-small btn-accent">确认</button>
         </div>
       </div>
     </div>
   </div>
 </div>
 
-<div id="widget-modal" class="modal hidden" role="dialog" aria-label="小工具设置">
+<div id="widget-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="小工具设置">
   <div class="modal-box widget-box">
     <div class="modal-head"><span id="widget-modal-title">倒计时设置</span>
       <span class="modal-sub">改完马上能看到</span>
       <span class="menu-spacer"></span>
-      <button id="btn-widget-close" class="icon-btn">✕</button></div>
+      <button type="button" id="btn-widget-close" class="icon-btn" aria-label="关闭小工具设置">✕</button></div>
     <div class="settings-body" id="widget-modal-body"></div>
     <div class="modal-foot">
-      <button id="btn-widget-reset" class="btn btn-small">重置计时</button>
+      <button type="button" id="btn-widget-reset" class="btn btn-small">重置计时</button>
       <span class="menu-spacer"></span>
-      <button id="btn-widget-done" class="btn btn-small btn-accent">完成</button>
+      <button type="button" id="btn-widget-done" class="btn btn-small btn-accent">完成</button>
     </div>
   </div>
 </div>
 
-<div id="lock-overlay" class="hidden">
+<div id="lock-overlay" class="hidden" role="dialog" aria-modal="true" aria-label="锁屏">
   <div class="lock-box">
-    <div class="lock-icon">🔒</div>
+    <div class="lock-icon" aria-hidden="true">🔒</div>
     <div class="lock-title">画面正常播放</div>
     <div class="lock-clock" id="lock-clock"></div>
-    <button id="btn-unlock" class="btn btn-accent">解锁</button>
+    <button type="button" id="btn-unlock" class="btn btn-accent">解锁</button>
     <div id="unlock-confirm" class="hidden">
       <div class="lock-sub">确认解锁？</div>
-      <button id="btn-unlock-yes" class="btn btn-accent">确认解锁</button>
-      <button id="btn-unlock-no" class="btn">取消</button>
+      <button type="button" id="btn-unlock-yes" class="btn btn-accent">确认解锁</button>
+      <button type="button" id="btn-unlock-no" class="btn">取消</button>
     </div>
   </div>
 </div>
 
-<div id="settings-modal" class="modal hidden">
+<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="设置">
   <div class="modal-box settings-box">
-    <div class="modal-head"><span>设置</span><button id="btn-settings-close" class="icon-btn">✕</button></div>
+    <div class="modal-head"><span>设置</span><button type="button" id="btn-settings-close" class="icon-btn" aria-label="关闭设置">✕</button></div>
     <div class="settings-body">
       <div class="prop-section">播出</div>
       <label class="settings-row"><input type="checkbox" id="set-realtime">
@@ -310,20 +310,20 @@
         <span>允许多路声音<small>默认关：多个视频/音乐只有一个有声音（主声音），点图层旁喇叭切换；打开后可多路同时出声</small></span></label>
       <div class="settings-row settings-select-row"><span>播放芯
         <small id="mpv-status-text">默认 MPV；确认出画面才切换，绝不黑屏。</small></span>
-        <select id="set-playback-core">
+        <select id="set-playback-core" aria-label="播放芯">
           <option value="mpv">MPV（默认）</option>
           <option value="browser">浏览器核心</option>
         </select></div>
       <div class="prop-section">转场</div>
       <div class="settings-row settings-select-row"><span>特效类型
         <small>切预案时大屏与监视器一起淡入淡出；直切为立即切换</small></span>
-        <select id="set-transition-type">
+        <select id="set-transition-type" aria-label="特效类型">
           <option value="fade">淡入淡出</option>
           <option value="cut">直切</option>
         </select></div>
       <div class="settings-row settings-select-row"><span>转场时长
         <small>秒；每个预案可在右侧参数里单独设淡入/淡出覆盖</small></span>
-        <input id="set-transition-sec" type="number" min="0" max="5" step="0.1" value="0.5"></div>
+        <input id="set-transition-sec" aria-label="转场时长（秒）" type="number" min="0" max="5" step="0.1" value="0.5"></div>
       <div class="prop-section">关闭输出</div>
       <label class="settings-row"><input type="checkbox" id="set-blackout-noedit">
         <span>关闭输出时禁止编辑<small>输出关闭期间实时编辑被拦住防误操作；预编模式仍可后台编辑</small></span></label>
@@ -332,42 +332,42 @@
       <label class="settings-row"><input type="checkbox" id="set-blackout-autoexit">
         <span>调用预案自动打开输出<small>点预案/预编到输出时自动恢复画面</small></span></label>
       <div class="prop-section">工程</div>
-      <div class="prop-actions"><button id="btn-package-project" class="btn btn-small">工程打包（工程＋素材带走）</button></div>
+      <div class="prop-actions"><button type="button" id="btn-package-project" class="btn btn-small">工程打包（工程＋素材带走）</button></div>
     </div>
   </div>
 </div>
 
 
-<div id="log-modal" class="modal hidden" role="dialog" aria-label="操作日志">
+<div id="log-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="操作日志">
   <div class="modal-box log-box">
     <div class="modal-head"><span>操作日志</span>
       <span class="modal-sub">切预案 / 关闭输出 / 播放暂停的来源与结果，最近 1000 条</span>
       <span class="menu-spacer"></span>
-      <button id="btn-log-close" class="icon-btn">✕</button></div>
+      <button type="button" id="btn-log-close" class="icon-btn" aria-label="关闭操作日志">✕</button></div>
     <div class="log-body"><div id="log-list" class="log-list"></div></div>
     <div class="modal-foot">
-      <button id="btn-log-clear" class="btn btn-small">清空日志</button>
+      <button type="button" id="btn-log-clear" class="btn btn-small">清空日志</button>
       <span class="menu-spacer"></span>
-      <button id="btn-log-export-txt" class="btn btn-small">导出 .txt</button>
-      <button id="btn-log-export-csv" class="btn btn-small btn-accent">导出 .csv</button>
+      <button type="button" id="btn-log-export-txt" class="btn btn-small">导出 .txt</button>
+      <button type="button" id="btn-log-export-csv" class="btn btn-small btn-accent">导出 .csv</button>
     </div>
   </div>
 </div>
 
-<div id="close-modal" class="modal hidden" role="dialog" aria-label="关闭软件">
+<div id="close-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="关闭软件">
   <div class="modal-box recovery-box">
     <div class="modal-head"><span>关闭 AdouPlay</span></div>
     <div class="settings-body"><p class="recovery-text">工程有未保存的修改，要保存吗？</p></div>
     <div class="modal-foot">
-      <button id="btn-close-cancel" class="btn btn-small">取消</button>
+      <button type="button" id="btn-close-cancel" class="btn btn-small">取消</button>
       <span class="menu-spacer"></span>
-      <button id="btn-close-discard" class="btn btn-small">不保存</button>
-      <button id="btn-close-save" class="btn btn-small btn-accent">保存</button>
+      <button type="button" id="btn-close-discard" class="btn btn-small">不保存</button>
+      <button type="button" id="btn-close-save" class="btn btn-small btn-accent">保存</button>
     </div>
   </div>
 </div>
 
-<div id="recovery-modal" class="modal hidden" role="dialog" aria-label="恢复备份">
+<div id="recovery-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="恢复备份">
   <div class="modal-box recovery-box">
     <div class="modal-head"><span>恢复工程备份</span></div>
     <div class="settings-body">
@@ -375,18 +375,18 @@
       <p class="panel-hint">备份保留最近 5 份，恢复不会删除备份；选「新建空工程」则从空白开始（备份仍在，之后可在文件菜单「恢复备份…」找回）。</p>
     </div>
     <div class="modal-foot">
-      <button id="btn-recovery-new" class="btn btn-small">新建空工程</button>
+      <button type="button" id="btn-recovery-new" class="btn btn-small">新建空工程</button>
       <span class="menu-spacer"></span>
-      <button id="btn-recovery-restore" class="btn btn-small btn-accent">恢复备份</button>
+      <button type="button" id="btn-recovery-restore" class="btn btn-small btn-accent">恢复备份</button>
     </div>
   </div>
 </div>
 
-<div id="help-modal" class="modal hidden">
+<div id="help-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="快捷键速查">
   <div class="modal-box help-box">
-    <div class="modal-head"><span>快捷键速查</span><button id="btn-help-close" class="icon-btn">✕</button></div>
+    <div class="modal-head"><span>快捷键速查</span><button type="button" id="btn-help-close" class="icon-btn" aria-label="关闭快捷键速查">✕</button></div>
     <div class="help-body">
-      <table class="shortcut-table">
+      <table class="shortcut-table"><caption class="sr-only">快捷键列表</caption>
         <tr><td>空格</td><td>暂停 / 继续</td></tr>
         <tr><td>PageDown / →</td><td>下一个预案</td></tr>
         <tr><td>PageUp / ←</td><td>上一个预案</td></tr>
@@ -406,14 +406,14 @@
   </div>
 </div>
 
-<div id="toast" class="toast hidden" role="status"></div>
-<div id="context-menu" class="context-menu hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="context-menu" class="context-menu hidden" role="menu" aria-label="操作菜单"></div>
 <div id="dock-ghost" class="dock-ghost hidden"></div>
 <div id="dock-indicator" class="dock-indicator hidden"></div>
 
-<input type="file" id="file-import-fallback" class="hidden" multiple accept="video/*,audio/*,image/*,.pdf,.mp3,.wav,.m4a,.aac,.ogg,.flac,.opus">
-<input type="file" id="file-open-fallback" class="hidden" accept=".json,.adouplay,.stageplay,application/json">
-<button id="btn-settings" class="hidden"></button>
+<input type="file" id="file-import-fallback" class="hidden" aria-label="导入素材文件" tabindex="-1" multiple accept="video/*,audio/*,image/*,.pdf,.mp3,.wav,.m4a,.aac,.ogg,.flac,.opus">
+<input type="file" id="file-open-fallback" class="hidden" aria-label="打开工程文件" tabindex="-1" accept=".json,.adouplay,.stageplay,application/json">
+<button type="button" id="btn-settings" class="hidden"></button>
 
 <script src="logic.js"></script>
 <script src="playback-core.js"></script>

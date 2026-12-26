@@ -92,6 +92,18 @@ function hwndOf(win) {
   } catch (_e) { return ''; }
 }
 
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+/** 日志轮转：超限改名 .1（只留一份），不读全文截尾卡主线程 */
+function rotateLogFile(file) {
+  try {
+    const st = fs.statSync(file);
+    if (st.size <= LOG_MAX_BYTES) return st.size;
+    try { fs.unlinkSync(file + '.1'); } catch (_e) { /* 无旧轮转 */ }
+    fs.renameSync(file, file + '.1');
+    return 0;
+  } catch (_e) { return 0; }
+}
+
 class MpvInstance {
   constructor(opts) {
     this.key = opts.key;
@@ -129,6 +141,20 @@ class MpvInstance {
     this.lastDrift = null;
     this.durationKnown = 0;
     this.lastTimePos = null;
+    this.loadGen = 0; // 换源代次：旧源的健康确认/抓帧回执作废
+    this.playCount = 0; // times 模式已播完次数
+    this.playElapsedBase = 0; // duration 模式累计播放秒（暂停不计）
+    this.playStartedAt = 0;
+    this.endedFinal = false; // times/duration/once 已终局，校准不再拉回
+    this.lastEofAt = 0;
+    this.playSignature = '';
+    this.connectGen = 0;
+    this.reconnects = 0;
+    this.destroyed = false;
+    this.calibrating = false;
+    this.stdoutWindowAt = 0;
+    this.stdoutWindowCount = 0;
+    this.stdoutDropped = 0;
     // 清单125 共享预览帧：抓帧脏标记/节流/双文件乒乓（防读半截）
     this.previewDirty = true;
     this.capturing = false;
@@ -140,6 +166,11 @@ class MpvInstance {
       ? path.join(opts.logDir, 'mpv-' +
           String(this.key).replace(/[^a-zA-Z0-9_-]/g, '_') + '.log')
       : '';
+    if (this.logFile) {
+      try { fs.mkdirSync(path.dirname(this.logFile), { recursive: true }); }
+      catch (_e) { /* 日志目录建不了不拖垮播放 */ }
+      rotateLogFile(this.logFile); // mpv --log-file 跨会话追加，必须轮转
+    }
     const args = mpvArgs({ wid, pipeName: this.pipeName,
       profile: this.profile, logFile: this.logFile });
     this.diag('spawn exe=' + opts.exePath + ' wid=' + wid +
@@ -150,8 +181,21 @@ class MpvInstance {
     const onData = (chunk) => {
       const text = chunk.toString('utf8');
       this.stderrTail = (this.stderrTail + text).slice(-4000);
-      text.split(/\r?\n/).filter(Boolean)
-        .forEach((line) => this.diag('mpv: ' + line));
+      // mpv 狂刷日志时节流：每秒最多记 200 行，丢弃数汇总一行，
+      // 不让同步写日志卡死主进程（画面优先于诊断完整性）。
+      const now = Date.now();
+      if (now - this.stdoutWindowAt >= 1000) {
+        if (this.stdoutDropped > 0) {
+          this.diag('mpv 日志节流：丢弃 ' + this.stdoutDropped + ' 行');
+          this.stdoutDropped = 0;
+        }
+        this.stdoutWindowAt = now;
+        this.stdoutWindowCount = 0;
+      }
+      for (const line of text.split(/\r?\n/).filter(Boolean)) {
+        if (++this.stdoutWindowCount > 200) { this.stdoutDropped += 1; continue; }
+        this.diag('mpv: ' + line);
+      }
     };
     if (this.proc.stdout) this.proc.stdout.on('data', onData);
     if (this.proc.stderr) this.proc.stderr.on('data', onData);
@@ -187,12 +231,154 @@ class MpvInstance {
     try { this.onDiagnostic(this, line); } catch (_e) { /* 忽略 */ }
   }
 
-  /** 清单130 失败回退：藏子窗口、杀进程、报原因，输出原芯出画面 */
+  /** 当前图层完整播放设置：落位 syncLayer 缺 playTimes/
+      playDurationSec/trimOut，从节目状态图层补齐（times/duration）。 */
+  playLayer() {
+    const layers = (this.state && this.state.scene &&
+      this.state.scene.layers) || [];
+    const layer = layers.find((l) => l && l.id === this.layerId) || {};
+    const syncLayer = (this.placement && this.placement.syncLayer) || {};
+    return Object.assign({}, layer, syncLayer, {
+      id: this.layerId,
+      playMode: layer.playMode || syncLayer.playMode,
+      playTimes: layer.playTimes,
+      playDurationSec: layer.playDurationSec,
+      endMode: layer.endMode,
+      trimIn: syncLayer.trimIn != null ? syncLayer.trimIn : layer.trimIn,
+      trimOut: syncLayer.trimOut != null ? syncLayer.trimOut : layer.trimOut,
+    });
+  }
+  resetPlayClock() {
+    this.playCount = 0;
+    this.playElapsedBase = 0;
+    this.playStartedAt = (this.placement && this.placement.playing)
+      ? Date.now() : 0;
+    this.endedFinal = false;
+    this.lastEofAt = 0;
+  }
+  elapsedPlaySec() {
+    return this.playElapsedBase + (this.playStartedAt
+      ? Math.max(0, (Date.now() - this.playStartedAt) / 1000) : 0);
+  }
+  notePlaying(playing) {
+    if (playing && !this.playStartedAt && !this.endedFinal) {
+      this.playStartedAt = Date.now();
+    } else if (!playing && this.playStartedAt) {
+      this.playElapsedBase +=
+        Math.max(0, (Date.now() - this.playStartedAt) / 1000);
+      this.playStartedAt = 0;
+    }
+  }
+  /** 终局（once/times 播满/duration 到时）：定格并只通知一次，
+      多切片重复 EOF 由 MpvCore 按 take/seek 代次去重。 */
+  finishFinal(action) {
+    if (this.dead || this.endedFinal) return;
+    this.endedFinal = true;
+    this.notePlaying(false);
+    this.setProp('pause', true);
+    if (action === 'hide' || action === 'black') {
+      // 原芯仍被健康门控藏着，藏子窗即图层消失/露底，不黑盖邻层
+      try {
+        if (this.childWindow && !this.childWindow.isDestroyed()) {
+          this.childWindow.hide();
+        }
+      } catch (_e) { /* 忽略 */ }
+    }
+    try {
+      this.onEnded(this.layerId, {
+        src: this.currentSrc,
+        takeCounter: this.state && this.state.takeCounter,
+        seekCounter: this.state && this.state.seek &&
+          this.state.seek.counter,
+        playCount: this.playCount,
+      });
+    } catch (_e) { /* 回调异常不拖垮播放 */ }
+  }
+  /** EOF：times 未播满/duration 未到时重播本段，到了走播完动作。
+      旧实现一律 onEnded，times/duration 在 mpv 芯下只播一遍。 */
+  handleEof() {
+    if (this.dead || this.endedFinal || !this.fileLoaded) return;
+    const now = Date.now();
+    if (now - this.lastEofAt < 250) return; // 同一次 EOF 重复事件去重
+    this.lastEofAt = now;
+    this.playCount += 1;
+    const layer = this.playLayer();
+    const decide = this.logic && this.logic.playEndDecision
+      ? this.logic.playEndDecision : null;
+    const action = decide ? decide(layer, {
+      playCount: this.playCount,
+      elapsedSec: this.elapsedPlaySec(),
+    }) : 'freeze';
+    if (action === 'loop') {
+      const startAt = Math.max(0, Number(layer.trimIn) || 0);
+      this.command(['seek', startAt, 'absolute', 'exact']);
+      this.setProp('pause', !(this.placement && this.placement.playing));
+      this.previewDirty = true;
+      return;
+    }
+    this.finishFinal(action);
+  }
+  /** duration 到时（视频比指定时长长时不等 EOF） */
+  checkDurationEnd() {
+    if (this.dead || this.endedFinal || !this.placement ||
+        !this.placement.playing) return false;
+    const layer = this.playLayer();
+    if (layer.playMode !== 'duration' ||
+        !(Number(layer.playDurationSec) > 0)) return false;
+    if (this.elapsedPlaySec() < Number(layer.playDurationSec)) return false;
+    this.playCount += 1;
+    const decide = this.logic && this.logic.playEndDecision
+      ? this.logic.playEndDecision : null;
+    const action = decide ? decide(layer, {
+      playCount: this.playCount,
+      elapsedSec: this.elapsedPlaySec(),
+    }) : 'freeze';
+    if (action === 'loop') return false;
+    this.finishFinal(action);
+    return true;
+  }
+
+  resolveAllPending() {
+    for (const entry of this.pending.values()) {
+      if (entry && typeof entry === 'object') {
+        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.resolve) entry.resolve(null);
+      } else if (typeof entry === 'function') entry(null);
+    }
+    this.pending.clear();
+    this.queue = [];
+  }
+  /** 优雅退出：先直写 quit 再关管道，宽限后强杀。
+      旧 destroy 先置 dead 再 command(['quit'])，quit 永不发出。 */
+  quitProc() {
+    const sock = this.socket;
+    this.socket = null;
+    this.connected = false;
+    if (sock) {
+      try { sock.write(JSON.stringify({ command: ['quit'] }) + '\n'); }
+      catch (_e) { /* 管道已断 */ }
+      try { sock.end(); } catch (_e) { /* 忽略 */ }
+      const killSock = setTimeout(() => {
+        try { sock.destroy(); } catch (_e) { /* 忽略 */ }
+      }, 300);
+      if (killSock.unref) killSock.unref();
+    }
+    const proc = this.proc;
+    if (proc && proc.exitCode == null && !proc.killed) {
+      const killTimer = setTimeout(() => {
+        try { if (proc.exitCode == null) proc.kill(); } catch (_e) { /* 忽略 */ }
+      }, 400);
+      if (killTimer.unref) killTimer.unref();
+    }
+  }
+
+  /** 清单130 失败回退：藏子窗口、退进程、报原因，输出原芯出画面 */
   fail(reason) {
     if (this.dead) return;
     this.failedReason = reason || 'mpv 未出画面';
     this.diag('FALLBACK ' + this.failedReason);
     this.dead = true;
+    this.loadGen += 1;
     if (this.healthTimer) { clearInterval(this.healthTimer); this.healthTimer = null; }
     const was = this.healthy;
     this.healthy = false;
@@ -201,10 +387,10 @@ class MpvInstance {
         this.childWindow.hide();
       }
     } catch (_e) { /* 忽略 */ }
-    try { if (this.socket) this.socket.destroy(); } catch (_e) { /* 忽略 */ }
-    try { if (this.proc) this.proc.kill(); } catch (_e) { /* 忽略 */ }
-    this.onError(new Error(this.failedReason));
-    this.onHealth(this);
+    this.resolveAllPending(); // 等回执的健康/抓帧/校准立刻醒，不挂到超时
+    this.quitProc();
+    try { this.onError(new Error(this.failedReason)); } catch (_e) { /* 忽略 */ }
+    try { this.onHealth(this); } catch (_e) { /* 忽略 */ }
     return was;
   }
 
@@ -214,6 +400,11 @@ class MpvInstance {
     this.loadStartedAt = Date.now();
     this.fileLoaded = false;
     this.healthTimer = setInterval(() => {
+      // 暂停时冻结健康超时：暂停定格没新帧不算起不来，
+      // 恢复播放后继续确认（仍可凭定格帧确认健康）。
+      if (this.placement && !this.placement.playing && this.loadStartedAt) {
+        this.loadStartedAt += 300;
+      }
       this.confirmHealth().catch(() => {});
     }, 300);
     if (this.healthTimer.unref) this.healthTimer.unref();
@@ -221,6 +412,7 @@ class MpvInstance {
 
   async confirmHealth() {
     if (this.dead || this.healthy || this.confirming) return;
+    const gen = this.loadGen;
     this.confirming = true;
     try {
       let vo = null; let params = null; let pos = null; let shot = false;
@@ -230,6 +422,7 @@ class MpvInstance {
           this.getProp('video-out-params'),
           this.getProp('playback-time'),
         ]);
+        if (this.dead || gen !== this.loadGen) return; // 已换源/失败，旧结论作废
         if (vo && params && params.w > 0 && pos != null &&
             this.previewDir) {
           const frame = await this.capturePreview(this.previewDir);
@@ -238,6 +431,7 @@ class MpvInstance {
             ' ' + params.w + 'x' + params.h + ' t=' + pos);
         }
       }
+      if (this.dead || gen !== this.loadGen || this.healthy) return;
       const decide = this.logic && this.logic.mpvHealthDecision
         ? this.logic.mpvHealthDecision : null;
       const d = decide ? decide({
@@ -253,7 +447,7 @@ class MpvInstance {
           clearInterval(this.healthTimer); this.healthTimer = null;
         }
         this.diag('HEALTHY vo=' + vo + ' profile=' + this.profile);
-        this.setHealthy(true);
+        this.setHealthy(true); // 健康后才 show 子窗，之前原芯画面不被黑盖
       } else if (d.state === 'fallback') {
         this.fail(d.reason + '（' +
           Math.round(this.healthTimeoutMs / 1000) +
@@ -266,19 +460,37 @@ class MpvInstance {
 
   connect(attempt) {
     if (this.dead) return;
-    if (attempt > 50) { // IPC 一直连不上=mpv 没起来，回原芯不黑
+    if (attempt > 50 || this.reconnects > 50) {
       this.fail('mpv IPC 未连上（进程没起来，已回原芯）');
       return;
     }
+    const gen = ++this.connectGen;
     const sock = net.connect(this.pipeName);
+    let retryScheduled = false;
+    const retry = () => {
+      // error 后通常紧跟 close，只排一次重连；旧 socket 的事件
+      // 不能把新连接顶掉或再拉一条重复连接。
+      if (retryScheduled || this.dead || gen !== this.connectGen) return;
+      retryScheduled = true;
+      if (this.socket === sock) { this.socket = null; this.connected = false; }
+      this.reconnects += 1;
+      setTimeout(() => this.connect(attempt + 1), 100);
+    };
     sock.on('connect', () => {
+      if (this.dead || gen !== this.connectGen) {
+        try { sock.destroy(); } catch (_e) { /* 忽略 */ }
+        return;
+      }
       this.connected = true;
       this.diag('ipc connected attempt=' + attempt);
       this.socket = sock;
       const pending = this.queue.splice(0);
-      pending.forEach((line) => sock.write(line));
+      for (const line of pending) {
+        try { sock.write(line); } catch (_e) { /* 管道已断，靠重连/回退 */ }
+      }
     });
     sock.on('data', (chunk) => {
+      if (this.socket && this.socket !== sock) return; // 旧连接残数据
       this.buffer += chunk.toString('utf8');
       let idx;
       while ((idx = this.buffer.indexOf('\n')) >= 0) {
@@ -288,20 +500,27 @@ class MpvInstance {
         try {
           const msg = JSON.parse(line);
           if (msg.request_id != null && this.pending.has(msg.request_id)) {
-            const resolve = this.pending.get(msg.request_id);
+            const entry = this.pending.get(msg.request_id);
             this.pending.delete(msg.request_id);
+            const resolve = typeof entry === 'function'
+              ? entry : entry.resolve;
+            if (entry && entry.timer) clearTimeout(entry.timer);
             resolve(msg.error === 'success'
               ? (msg.data === undefined ? true : msg.data) : null);
           }
+          if (msg.event === 'start-file') {
+            this.fileLoaded = false;
+          }
           if (msg.event === 'file-loaded') {
-            // 清单130 file-loaded 不等于出画面：先显示子窗口并
-            // video-reload 重建可见 swapchain，再轮询确认真出帧。
+            // file-loaded 不等于出画面：子窗继续藏着（原芯在播），
+            // video-reload 重建 swapchain，健康确认后才 show。
             this.fileLoaded = true;
-            this.diag('file-loaded，显示子窗口并确认出帧');
+            this.reconnects = 0;
+            this.diag('file-loaded，确认出帧后才显示子窗口');
             try {
-              if (this.childWindow && !this.childWindow.isDestroyed()) {
-                this.childWindow.showInactive();
-                this.childWindow.moveTop();
+              if (!this.healthy && this.childWindow &&
+                  !this.childWindow.isDestroyed()) {
+                this.childWindow.hide();
               }
             } catch (_e) { /* 忽略 */ }
             this.command(['video-reload']);
@@ -310,35 +529,45 @@ class MpvInstance {
             this.fail('mpv 文件播放失败（已回原芯）');
           }
           if (msg.event === 'end-file' && msg.reason === 'eof') {
-            this.onEnded(this.layerId);
+            this.handleEof();
           }
         } catch (_e) { /* 非 JSON 行忽略 */ }
       }
     });
-    sock.on('error', () => {
-      if (this.socket === sock) this.socket = null;
-      setTimeout(() => this.connect(attempt + 1), 100);
-    });
+    sock.on('error', retry);
+    sock.on('close', retry);
   }
 
   command(args) {
     if (this.dead) return;
     const line = JSON.stringify({ command: args }) + '\n';
-    if (this.socket) this.socket.write(line);
-    else this.queue.push(line);
+    if (this.socket && this.connected) {
+      try { this.socket.write(line); return; } catch (_e) { /* 落入队列 */ }
+    }
+    this.queue.push(line);
+    if (this.queue.length > 200) this.queue.splice(0, this.queue.length - 200);
   }
 
   /** 带回执的命令（清单125 抓帧要等文件写完才通知预览） */
   commandAsync(args, timeoutMs) {
-    if (this.dead || !this.socket) return Promise.resolve(null);
+    if (this.dead || !this.socket || !this.connected) {
+      return Promise.resolve(null);
+    }
     const id = ++this.requestSeq;
     return new Promise((resolve) => {
-      this.pending.set(id, resolve);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.delete(id)) resolve(null);
       }, timeoutMs || 800);
-      this.socket.write(JSON.stringify({
-        command: args, request_id: id }) + '\n');
+      if (timer.unref) timer.unref();
+      this.pending.set(id, { resolve, timer });
+      try {
+        this.socket.write(JSON.stringify({
+          command: args, request_id: id }) + '\n');
+      } catch (_e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve(null);
+      }
     });
   }
 
@@ -359,6 +588,8 @@ class MpvInstance {
     if (this.dead || this.capturing || !this.socket || !this.currentSrc) {
       return null;
     }
+    const gen = this.loadGen;
+    const srcAtStart = this.currentSrc;
     this.capturing = true;
     this.lastCaptureAt = Date.now();
     try {
@@ -370,7 +601,8 @@ class MpvInstance {
       const startedAt = Date.now();
       const ok = await this.commandAsync(
         ['screenshot-to-file', file, 'video'], 3000);
-      if (ok == null) return null; // 失败/超时不发旧帧冒充新帧
+      if (ok == null || this.dead || gen !== this.loadGen ||
+          srcAtStart !== this.currentSrc) return null; // 旧源帧不冒充新源
       let size = 0; let mtime = 0;
       try {
         const st = fs.statSync(file);
@@ -378,8 +610,13 @@ class MpvInstance {
       } catch (_e) { size = 0; }
       if (!(size > 0) || mtime < startedAt - 100) return null;
       if (!(this.durationKnown > 0)) {
-        const dur = await this.getProp('duration');
+        const [dur, pos] = await Promise.all([
+          this.getProp('duration'), this.getProp('time-pos')]);
+        if (gen !== this.loadGen) return null;
         if (dur > 0) this.durationKnown = dur;
+        if (pos != null && Number.isFinite(Number(pos))) {
+          this.lastTimePos = Number(pos);
+        }
       }
       this.previewDirty = false;
       return {
@@ -398,10 +635,19 @@ class MpvInstance {
 
   /** 按主时钟算本图层此刻应播时间（无时钟/时长未知返回 null） */
   expectedTime(duration) {
-    if (!this.logic || !this.state || !this.placement) return null;
+    if (!this.logic || !this.state || !this.placement ||
+        this.endedFinal) return null;
+    const layer = this.playLayer();
+    // times/duration 重播段内按循环回绕算应播时间，否则校准会
+    // 把重播到开头的视频 seek 回结尾；带 id 才吃每图层独立时钟。
+    const wrap = layer.playMode === 'loop' || layer.playMode === 'times' ||
+      layer.playMode === 'duration' || this.placement.loop;
+    const syncLayer = wrap
+      ? Object.assign({}, layer, { playMode: 'loop', loop: true,
+          endAction: { type: 'loop' } })
+      : layer;
     return this.logic.expectedSyncTime(
-      this.state.sync, this.placement.syncLayer || this.placement,
-      duration, Date.now());
+      this.state.sync, syncLayer, duration, Date.now());
   }
 
   /**
@@ -409,25 +655,37 @@ class MpvInstance {
    * 小漂移微调 speed 不跳帧，大漂移 seek。暂停/无时钟时倍速回 1。
    */
   async calibrate() {
-    if (this.dead || !this.placement || !this.state) return null;
-    if (!this.placement.playing || this.state.transportPaused ||
+    if (this.dead || !this.placement || !this.state ||
+        this.calibrating) return null;
+    if (this.checkDurationEnd()) return null;
+    if (this.endedFinal || !this.placement.playing ||
+        this.state.transportPaused ||
         this.state.blackout || !this.state.sync ||
         !this.state.sync.playing) {
       this.setProp('speed', 1);
       return null;
     }
+    this.calibrating = true;
+    try {
+    const gen = this.loadGen;
     const [pos, dur] = await Promise.all([
       this.getProp('time-pos'), this.getProp('duration')]);
+    if (this.dead || gen !== this.loadGen || this.endedFinal) return null;
     if (pos == null || !(dur > 0)) return null;
     // 清单130 校准读到时间不算出画面，健康只认 confirmHealth
     this.durationKnown = dur;
     this.lastTimePos = pos;
     const expected = this.expectedTime(dur);
     if (expected == null) return null;
-    const loop = !!(this.placement.syncLayer &&
-      this.placement.syncLayer.endAction &&
-      this.placement.syncLayer.endAction.type === 'loop');
-    const fix = this.logic.driftCorrection(pos, expected, dur, loop);
+    const layer = this.playLayer();
+    const loop = layer.playMode === 'loop' || layer.playMode === 'times' ||
+      layer.playMode === 'duration' || !!this.placement.loop;
+    // 裁剪段漂移按段长回绕，不按整片时长
+    const range = this.logic.trimRange
+      ? this.logic.trimRange(layer, dur) : { start: 0, end: dur };
+    const span = range.end === Infinity ? dur : range.end - range.start;
+    const fix = this.logic.driftCorrection(
+      pos, expected, loop && span > 0 ? span : dur, loop);
     this.lastDrift = fix.diff;
     if (fix.action === 'seek') {
       this.command(['seek', Math.max(0, fix.target), 'absolute', 'exact']);
@@ -436,6 +694,9 @@ class MpvInstance {
       this.setProp('speed', fix.rate);
     }
     return fix;
+    } finally {
+      this.calibrating = false;
+    }
   }
 
   setProp(name, value) { this.command(['set_property', name, value]); }
@@ -463,40 +724,69 @@ class MpvInstance {
     this.placement = placement;
     this.state = state;
     const filePath = placement.filePath;
+    const layer = this.playLayer();
+    const trimIn = Math.max(0, Number(
+      placement.trimIn != null ? placement.trimIn : layer.trimIn) || 0);
+    const trimOut = Math.max(0, Number(
+      placement.trimOut != null ? placement.trimOut : layer.trimOut) || 0);
+    // 播放模式/次数/时长被改：计数重来，不拿旧计数立刻终局
+    const signature = [layer.playMode || '', layer.playTimes || '',
+      layer.playDurationSec || '',
+      layer.endAction && layer.endAction.type || ''].join('|');
+    if (this.playSignature && signature !== this.playSignature) {
+      this.resetPlayClock();
+    }
+    this.playSignature = signature;
     if (filePath && filePath !== this.currentSrc) {
-      this.setHealthy(false); // 新源确认出画面前原芯先播
+      this.setHealthy(false); // 新源确认出画面前原芯先播，子窗藏着不黑盖
       this.currentSrc = filePath;
+      this.loadGen += 1;
       this.previewDirty = true; // 清单125 换源立刻抓新帧
       this.lastTimePos = null;
+      this.durationKnown = 0; // 旧源时长不能套新源校准/预览
+      this.fileLoaded = false;
+      this.resetPlayClock();
       this.diag('loadfile ' + filePath);
       this.startHealthCheck();
+      // start/end 在 loadfile 前设好：循环回入点、去尾到出点 EOF，
+      // times/duration 靠每段 EOF 计数（落位本身不带 trimOut）。
+      this.setProp('start', trimIn > 0 ? trimIn : 'none');
+      this.setProp('end', trimOut > 0 ? trimOut : 'none');
+      this.setProp('loop-file', placement.loop ? 'inf' : 'no');
       this.command(['loadfile', filePath, 'replace']);
-      // 清单123：新载入直接对主时钟（启动慢也不落后画布），
-      // 时长未知时先到入点，定期校准再拉齐。
-      const exp0 = this.expectedTime(this.durationKnown || 0);
-      const startAt = exp0 != null ? exp0 : (placement.trimIn || 0);
+      const exp0 = this.expectedTime(0);
+      const startAt = exp0 != null ? exp0 : trimIn;
       if (startAt > 0) {
         this.command(['seek', startAt, 'absolute', 'exact']);
       }
     }
-    this.setProp('pause', !placement.playing);
+    this.notePlaying(!!placement.playing && !this.endedFinal);
     if (wasPlaying !== undefined && wasPlaying !== placement.playing) {
       this.previewDirty = true; // 暂停/恢复定格帧立刻刷新预览
     }
-    if (placement.playing && wasPlaying === false) {
-      // 暂停恢复：立刻校准一次，不等下一个定期周期
+    if (placement.playing && wasPlaying === false && !this.endedFinal) {
       this.calibrate().catch(() => {});
     }
     this.setProp('mute', !!placement.muted);
     this.setProp('volume', placement.volume);
     this.setProp('loop-file', placement.loop ? 'inf' : 'no');
-    this.setProp('end', placement.trimOut > 0 ? placement.trimOut : 'none'); // 清单163 去尾
+    this.setProp('start', trimIn > 0 ? trimIn : 'none');
+    this.setProp('end', trimOut > 0 ? trimOut : 'none'); // 清单163 去尾
+    const clip = placement.clip || {};
+    const cw = Math.max(0.01, 1 - (clip.left || 0) - (clip.right || 0));
+    const ch = Math.max(0.01, 1 - (clip.top || 0) - (clip.bottom || 0));
+    this.setProp('vf', (cw < 0.999 || ch < 0.999)
+      ? 'crop=iw*' + cw.toFixed(4) + ':ih*' + ch.toFixed(4) +
+        ':iw*' + (clip.left || 0).toFixed(4) + ':ih*' + (clip.top || 0).toFixed(4)
+      : '');
     this.setProp('keepaspect', placement.fit !== 'fill');
     this.setProp('panscan', placement.fit === 'cover' ? 1 : 0);
     const seek = state && state.seek;
     if (seek && seek.counter !== this.lastSeekCounter) {
       this.lastSeekCounter = seek.counter;
       if (!seek.layerId || seek.layerId === this.layerId) {
+        this.resetPlayClock(); // 手动拖进度后重新计次数/时长
+        this.notePlaying(!!placement.playing);
         this.command(['seek', Math.max(0, Number(seek.time) || 0),
           'absolute', 'exact']);
         this.previewDirty = true; // seek 后预览立刻同帧
@@ -506,25 +796,39 @@ class MpvInstance {
       const first = this.lastTakeCounter === undefined;
       this.lastTakeCounter = state.takeCounter;
       if (!first && filePath) {
-        // 调用预案从入点重播；主时钟已走过的时间直接补上同帧
+        this.resetPlayClock(); // 调用预案重新计次数/时长
+        this.notePlaying(!!placement.playing);
+        if (!this.healthy) this.loadStartedAt = Date.now();
         const exp1 = this.expectedTime(this.durationKnown || 0);
-        this.command(['seek', exp1 != null ? exp1 : (placement.trimIn || 0),
+        this.command(['seek', exp1 != null ? exp1 : trimIn,
           'absolute', 'exact']);
         this.setProp('speed', 1);
         this.previewDirty = true; // 调用预案预览立刻换帧
       }
     }
+    // 终局定格不被日常同步的 playing 拉起来重播
+    this.setProp('pause', this.endedFinal || !placement.playing);
+    try {
+      if (this.childWindow && !this.childWindow.isDestroyed()) {
+        if (this.healthy && !this.endedFinal) {
+          this.childWindow.showInactive();
+          this.childWindow.moveTop();
+        } else if (!this.healthy) {
+          this.childWindow.hide(); // 健康前绝不黑盖原芯画面
+        }
+      }
+    } catch (_e) { /* 忽略 */ }
   }
 
   destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
     if (this.healthTimer) { clearInterval(this.healthTimer); this.healthTimer = null; }
     this.healthy = false;
     this.dead = true;
-    for (const resolve of this.pending.values()) resolve(null);
-    this.pending.clear();
-    try { if (this.socket) this.socket.destroy(); } catch (_e) { /* 忽略 */ }
-    try { this.command(['quit']); } catch (_e) { /* 忽略 */ }
-    try { if (this.proc) this.proc.kill(); } catch (_e) { /* 忽略 */ }
+    this.loadGen += 1;
+    this.resolveAllPending();
+    this.quitProc(); // 先发 quit 再关管道，宽限后强杀（见 quitProc）
     try {
       if (this.childWindow && !this.childWindow.isDestroyed()) {
         this.childWindow.close();
@@ -564,6 +868,16 @@ class MpvCore {
     this.captureEnabled = true; // 清单126 纹理镜像成功时停抓帧省CPU
     this.sharedFps = 0;
     this.instances = new Map(); // key -> MpvInstance
+    this.endedKeys = new Map(); // EOF 终局去重 key -> 时间
+    this.syncing = false;
+    this.pendingSync = null;
+    this.metering = false;
+    this.capturingTick = false;
+    this.diagBytes = rotateLogFile(this.diagnosticLog);
+    this.diagDirReady = false;
+    this.diagWindowAt = 0;
+    this.diagWindowCount = 0;
+    this.diagDropped = 0;
     this.available = process.platform === 'win32' &&
       !!this.exePath && fs.existsSync(this.exePath);
     this.lastError = '';
@@ -593,15 +907,36 @@ class MpvCore {
   }
 
   async meterTick() {
-    if (!this.instances.size) return;
-    const levels = await Promise.all(
-      [...this.instances.values()].map((i) => i.audioLevel()));
-    this.onAudioLevel(Math.max(0, ...levels));
+    if (!this.instances.size || this.metering) return;
+    this.metering = true;
+    try {
+      // duration 到时检查搭 150ms 节拍，不等 1 秒校准
+      for (const inst of this.instances.values()) inst.checkDurationEnd();
+      const levels = await Promise.all(
+        [...this.instances.values()].map((i) => i.audioLevel()));
+      this.onAudioLevel(Math.max(0, ...levels));
+    } finally { this.metering = false; }
+  }
+  /** 多切片/多显示器同图层终局只通知控制端一次（按 take/seek 代次） */
+  noteLayerEnded(layerId, meta) {
+    const m = meta || {};
+    const key = [layerId, m.src || '', m.takeCounter == null ? '' : m.takeCounter,
+      m.seekCounter == null ? '' : m.seekCounter].join('|');
+    const now = Date.now();
+    for (const [k, at] of this.endedKeys) {
+      if (now - at > 30000) this.endedKeys.delete(k);
+    }
+    if (this.endedKeys.has(key)) return;
+    this.endedKeys.set(key, now);
+    this.onLayerEnded(layerId);
   }
 
   async captureTick() {
+    if (this.capturingTick) return;
     if (!this.captureEnabled) { this.sharedFps = 0; return; }
     if (!this.instances.size) { this.sharedFps = 0; return; }
+    this.capturingTick = true;
+    try {
     const byLayer = new Map();
     for (const inst of this.instances.values()) {
       if (!byLayer.has(inst.layerId)) byLayer.set(inst.layerId, inst);
@@ -625,22 +960,40 @@ class MpvCore {
         this.onPreviewFrame(frame);
       }
     }
+    } finally { this.capturingTick = false; }
   }
 
   writeDiag(line) {
     try {
-      fs.mkdirSync(this.logDir, { recursive: true });
-      // 日志封顶约2MB，超了截尾保留最近
-      try {
-        const st = fs.statSync(this.diagnosticLog);
-        if (st.size > 2 * 1024 * 1024) {
-          const tail = fs.readFileSync(this.diagnosticLog, 'utf8')
-            .slice(-512 * 1024);
-          fs.writeFileSync(this.diagnosticLog, tail);
+      // 节流+轮转：不再每行 mkdir/stat/读全文截尾（狂刷时卡主线程）；
+      // 字节数内存累计，超 2MB 改名 .1；每秒超 300 行丢弃并汇总，
+      // FALLBACK/HEALTHY 等关键行不丢。
+      const now = Date.now();
+      let prefix = '';
+      if (now - this.diagWindowAt >= 1000) {
+        if (this.diagDropped > 0) {
+          prefix = '[log throttled] dropped ' + this.diagDropped + ' lines\n';
+          this.diagDropped = 0;
         }
-      } catch (_e) { /* 首次无文件 */ }
-      fs.appendFileSync(this.diagnosticLog,
-        new Date().toISOString() + ' ' + line + '\n');
+        this.diagWindowAt = now;
+        this.diagWindowCount = 0;
+      }
+      const important = /FALLBACK|HEALTHY|诊断启动|create key=|回退原芯/.test(line);
+      if (!important && ++this.diagWindowCount > 300) {
+        this.diagDropped += 1;
+        return;
+      }
+      if (!this.diagDirReady) {
+        fs.mkdirSync(this.logDir, { recursive: true });
+        this.diagDirReady = true;
+      }
+      const body = prefix + new Date().toISOString() + ' ' + line + '\n';
+      fs.appendFileSync(this.diagnosticLog, body);
+      this.diagBytes += Buffer.byteLength(body);
+      if (this.diagBytes > LOG_MAX_BYTES) {
+        rotateLogFile(this.diagnosticLog);
+        this.diagBytes = 0;
+      }
     } catch (_e) { /* 日志失败不拖垮播放 */ }
   }
 
@@ -650,6 +1003,7 @@ class MpvCore {
       exePath: this.exePath || '',
       instances: this.instances.size,
       healthy: this.healthyLayerIds().size,
+      healthyKeys: [...this.healthyKeys()],
       previewFrames: this.previewFrameCount,
       sharedFps: this.sharedFps,
       drifts: this.driftReport ? this.driftReport() : [],
@@ -683,8 +1037,18 @@ class MpvCore {
     }
     return ids;
   }
+  /** per-slice 健康：key=displayId|screenId|layerId，主进程据此
+      判断某路输出的每个切片是否都出画面。 */
+  healthyKeys() {
+    const keys = new Set();
+    for (const [key, inst] of this.instances.entries()) {
+      if (inst.healthy && !inst.dead) keys.add(key);
+    }
+    return keys;
+  }
 
   stopAll() {
+    this.pendingSync = null;
     for (const inst of this.instances.values()) inst.destroy();
     this.instances.clear();
   }
@@ -700,6 +1064,25 @@ class MpvCore {
    * 非 mpv 芯/关闭输出/无输出窗口时全部停掉（回原芯/回桌面）。
    */
   sync(state, outputWindows) {
+    // 重入保护：健康/失败回调可能在同步中途再触发同步，
+    // 只排队最新一份，当前轮结束后再跑，不交叉建/删实例。
+    if (this.syncing) {
+      this.pendingSync = { state, outputWindows };
+      return this.status();
+    }
+    this.syncing = true;
+    try {
+      return this.syncInner(state, outputWindows);
+    } finally {
+      this.syncing = false;
+      if (this.pendingSync) {
+        const next = this.pendingSync;
+        this.pendingSync = null;
+        this.sync(next.state, next.outputWindows);
+      }
+    }
+  }
+  syncInner(state, outputWindows) {
     const want = new Map();
     if (this.available && state && (state.playbackCore === 'mpv' || state.playbackCore === 'native') &&
         !state.blackout) {
@@ -714,6 +1097,10 @@ class MpvCore {
           want.set(p.key, { placement: p, win, bounds });
         }
       }
+    }
+    // 失败记录过期太久清掉，Map 不无限长（冷却内/刚过期保留换档信息）
+    for (const [key, v] of this.failedKeys) {
+      if (Date.now() - v.until > 10 * 60 * 1000) this.failedKeys.delete(key);
     }
     // 停掉不再需要的
     for (const [key, inst] of [...this.instances.entries()]) {
@@ -749,11 +1136,10 @@ class MpvCore {
           backgroundColor: '#000000', parent: win,
           webPreferences: { nodeIntegration: false, contextIsolation: true },
         });
-        // 清单130 不 loadURL：about:blank 的 Chromium 渲染层会
-        // 盖住后嵌入的 mpv 子窗口（画布有、显示器黑的嫌疑之一）；
-        // 子窗口先 showInactive 再 spawn，mpv vo 在可见窗口初始化，
-        // 未确认出帧超时立刻藏窗回原芯（见 confirmHealth）。
-        try { child.showInactive(); } catch (_e) { /* 忽略 */ }
+        // 不 loadURL（about:blank 渲染层会盖住 mpv 子窗口）；
+        // 子窗创建后保持隐藏：健康确认前 show 就是一块黑盖住
+        // 原芯画面。确认真出帧后 setHealthy 才 show。
+        try { child.hide(); } catch (_e) { /* 忽略 */ }
         const failedPrev = this.failedKeys.get(placement.key);
         const profile = failedPrev && failedPrev.src === placement.filePath
           ? Math.min(MPV_PROFILES.length - 1, failedPrev.profile + 1) : 0;
@@ -773,7 +1159,7 @@ class MpvCore {
           logDir: this.logDir,
           onDiagnostic: (i, line) =>
             this.writeDiag('[' + i.key + '] ' + line),
-          onEnded: (layerId) => this.onLayerEnded(layerId),
+          onEnded: (layerId, meta) => this.noteLayerEnded(layerId, meta),
           onError: (e) => {
             this.lastError = String((e && e.message) || e);
             this.fallbackReason = this.lastError;
@@ -802,13 +1188,17 @@ class MpvCore {
         inst.childWindow.setBounds(rect);
       }
       inst.sync(placement, state);
-      if (!inst.childWindow.isDestroyed() && inst.healthy) {
-        inst.childWindow.showInactive();
-        inst.childWindow.moveTop();
+      if (!inst.childWindow.isDestroyed()) {
+        if (inst.healthy && !inst.endedFinal) {
+          inst.childWindow.showInactive();
+          inst.childWindow.moveTop();
+        } else if (!inst.healthy) {
+          inst.childWindow.hide();
+        }
       }
     }
     return this.status();
   }
 }
 
-module.exports = { MpvCore, MpvInstance, mpvExePath, hwndOf, mpvArgs, MPV_PROFILES };
+module.exports = { MpvCore, MpvInstance, mpvExePath, hwndOf, mpvArgs, MPV_PROFILES, rotateLogFile };

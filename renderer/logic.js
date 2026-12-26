@@ -18,7 +18,85 @@
   }
 
   function clone(obj) {
-    return JSON.parse(JSON.stringify(obj));
+    // 畸形工程可能带循环引用/BigInt：JSON 克隆会直接抛错打不开工程。
+    // 这里做带祖先集的深克隆，循环处断开为 null，其余语义同 JSON。
+    const seen = new Set();
+    function walk(v) {
+      if (v === null || typeof v !== 'object') {
+        return typeof v === 'bigint' ? Number(v) : v;
+      }
+      if (seen.has(v)) return null;
+      seen.add(v);
+      let out;
+      if (Array.isArray(v)) {
+        out = v.map(walk);
+      } else {
+        out = {};
+        Object.keys(v).forEach((k) => {
+          if (typeof v[k] !== 'function' && typeof v[k] !== 'undefined') {
+            out[k] = walk(v[k]);
+          }
+        });
+      }
+      seen.delete(v);
+      return out;
+    }
+    return walk(obj);
+  }
+  function isObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function finNum(v, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (fallback || 0);
+  }
+  function clampNum(v, min, max, fallback) {
+    return Math.max(min, Math.min(max, finNum(v, fallback)));
+  }
+  function strOr(v, fallback) {
+    return typeof v === 'string' ? v : (fallback || '');
+  }
+  /** 图层换新 id 后重映射 cloneOf：指向同场景源图层的新 id；
+      源不在本场景/自克隆/成环的 stale cloneOf 直接去掉变独立图层，
+      不能再指着旧场景的 id（会误认成别的预案的源、或永远等不到源）。 */
+  function remapCloneOf(layers, oldIds) {
+    const firstNewByOld = new Map();
+    (layers || []).forEach((l, i) => {
+      const old = oldIds ? oldIds[i] : l.id;
+      if (old != null && old !== '' && !firstNewByOld.has(String(old))) {
+        firstNewByOld.set(String(old), l.id);
+      }
+    });
+    (layers || []).forEach((l) => {
+      if (!l.cloneOf) return;
+      const mapped = firstNewByOld.get(String(l.cloneOf));
+      if (mapped && mapped !== l.id) l.cloneOf = mapped;
+      else delete l.cloneOf;
+    });
+    // 克隆的克隆归一到根源；成环断开
+    const byId = new Map((layers || []).map((l) => [l.id, l]));
+    (layers || []).forEach((l) => {
+      if (!l.cloneOf) return;
+      const visited = new Set([l.id]);
+      let cur = byId.get(l.cloneOf);
+      while (cur && cur.cloneOf && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        cur = byId.get(cur.cloneOf);
+      }
+      if (!cur || visited.has(cur.id)) delete l.cloneOf;
+      else l.cloneOf = cur.id;
+    });
+  }
+  /** 列表 id 去重：缺失/非字符串/重复的换新 id（首个保留，
+      外部引用按首个解释），返回处理后的列表。 */
+  function dedupeIds(list, prefix) {
+    const seen = new Set();
+    (list || []).forEach((item) => {
+      if (!isObj(item)) return;
+      if (typeof item.id !== 'string' || !item.id || seen.has(item.id)) {
+        item.id = uid(prefix || 'id');
+      }
+      seen.add(item.id);
+    });
+    return list;
   }
 
   const BLEND_MODES = ['normal', 'screen', 'multiply', 'overlay', 'lighten', 'darken', 'difference'];
@@ -33,11 +111,32 @@
   /** 清单112 图层播完动作归一化：优先 endAction，旧工程按
       playMode/endMode 推导（loop->循环，nextCue->切下一个，其余定格）。
       返回 {type,targetId}，不修改入参。 */
+  /** 是否真循环：playMode 与 endAction 必须一致。
+      times/duration/once 下残留的 endAction=loop 不能让它无限循环
+      （次数/时长到了就该停）；图片停留循环不走 playMode，单独放行。 */
+  function layerLoops(layer) {
+    const l = layer || {};
+    if (l.type === 'image') {
+      return !!(l.endAction && l.endAction.type === 'loop');
+    }
+    const mode = l.playMode || (l.loop === false ? 'once' : 'loop');
+    if (mode !== 'loop') return false;
+    if (l.endAction && LAYER_END_ACTIONS.includes(l.endAction.type)) {
+      return l.endAction.type === 'loop';
+    }
+    return true;
+  }
   function normalizeLayerEndAction(layer) {
     const l = layer || {};
     const ea = l.endAction;
     if (ea && LAYER_END_ACTIONS.includes(ea.type)) {
-      return { type: ea.type, targetId: ea.targetId || '' };
+      // playMode=times/duration/once 与 endAction=loop 冲突时以
+      // playMode 为准降为定格，否则播指定次数/时长永远停不下来
+      if (ea.type === 'loop' && l.type !== 'image' &&
+          l.playMode && l.playMode !== 'loop') {
+        return { type: 'freeze', targetId: '' };
+      }
+      return { type: ea.type, targetId: strOr(ea.targetId, '') };
     }
     if (l.playMode === 'loop' || (l.playMode == null && l.loop !== false)) {
       // 图片没有播放模式概念：默认定格，不默认循环跳转
@@ -63,10 +162,91 @@
     return layer.endAction;
   }
 
+  const LAYER_TYPES = ['video', 'image', 'color', 'text', 'playlist',
+    'widget', 'pdf', 'audio', 'web'];
+  /** 畸形字段清洗（createLayer/normalizeLayer 共用）：数值非有限、
+      字符串是对象、布尔是字符串等一律回默认值，渲染层不再拿到 NaN。 */
+  function sanitizeLayerFields(layer) {
+    if (typeof layer.id !== 'string' || !layer.id) layer.id = uid('layer');
+    if (!LAYER_TYPES.includes(layer.type)) layer.type = 'color';
+    layer.name = strOr(layer.name, '图层') || '图层';
+    layer.src = strOr(layer.src, '');
+    layer.mediaId = strOr(layer.mediaId, '');
+    layer.url = strOr(layer.url, '');
+    if (typeof layer.cloneOf !== 'string' || !layer.cloneOf ||
+        layer.cloneOf === layer.id) delete layer.cloneOf;
+    layer.x = finNum(layer.x, 0);
+    layer.y = finNum(layer.y, 0);
+    layer.width = Math.max(1, finNum(layer.width, 1920));
+    layer.height = Math.max(1, finNum(layer.height, 1080));
+    layer.opacity = clampNum(layer.opacity, 0, 1, 1);
+    layer.rotation = finNum(layer.rotation, 0);
+    layer.visible = layer.visible !== false;
+    layer.locked = layer.locked === true;
+    layer.playing = layer.playing !== false;
+    layer.muted = layer.muted !== false;
+    layer.volume = clampNum(layer.volume, 0, 1, 1);
+    if (!BLEND_MODES.includes(layer.blend)) layer.blend = 'normal';
+    layer.brightness = clampNum(layer.brightness, 0, 4, 1);
+    layer.contrast = clampNum(layer.contrast, 0, 4, 1);
+    layer.saturation = clampNum(layer.saturation, 0, 4, 1);
+    layer.feather = clampNum(layer.feather, 0, 100, 0);
+    layer.alphaEnabled = layer.alphaEnabled !== false;
+    layer.keepAspect = layer.keepAspect === true;
+    layer.fitManual = layer.fitManual === true;
+    layer.cropStretch = layer.cropStretch !== false;
+    layer.color = strOr(layer.color, '#1d4ed8');
+    layer.color2 = strOr(layer.color2, '');
+    layer.text = strOr(layer.text, '');
+    layer.fontSize = Math.max(1, finNum(layer.fontSize, 96));
+    layer.fontColor = strOr(layer.fontColor, '#ffffff');
+    layer.fontWeight = strOr(layer.fontWeight, '700');
+    layer.fontFamily = strOr(layer.fontFamily, '');
+    layer.bgColor = strOr(layer.bgColor, '#000000');
+    layer.bgOpacity = clampNum(layer.bgOpacity, 0, 1, 0);
+    if (!['left', 'center', 'right'].includes(layer.align)) layer.align = 'center';
+    if (!WIDGET_KINDS.includes(layer.widgetKind)) layer.widgetKind = 'subtitle';
+    layer.scroll = layer.scroll === true;
+    layer.scrollSec = Math.max(1, finNum(layer.scrollSec, 12));
+    layer.showDate = layer.showDate === true;
+    layer.countdownSec = Math.max(0, finNum(layer.countdownSec, 300));
+    layer.countdownEndsAt = Math.max(0, finNum(layer.countdownEndsAt, 0));
+    layer.countdownRemainingSec = layer.countdownRemainingSec == null
+      ? null : Math.max(0, finNum(layer.countdownRemainingSec, 0));
+    layer.countupStartedAt = Math.max(0, finNum(layer.countupStartedAt, 0));
+    layer.countupElapsedSec = Math.max(0, finNum(layer.countupElapsedSec, 0));
+    layer.trimIn = Math.max(0, finNum(layer.trimIn, 0));
+    layer.trimOut = Math.max(0, finNum(layer.trimOut, 0));
+    if (layer.trimOut > 0 && layer.trimOut <= layer.trimIn) layer.trimOut = 0;
+    layer.restartOnTake = layer.restartOnTake !== false;
+    layer.showOnCanvas = layer.showOnCanvas === true;
+    layer.staySec = Math.max(0, Math.round(finNum(layer.staySec, 0)));
+    layer.playTimes = Math.max(1, Math.floor(finNum(layer.playTimes, 1)) || 1);
+    layer.playDurationSec = Math.max(0, finNum(layer.playDurationSec, 0));
+    layer.pdfPage = Math.max(1, Math.floor(finNum(layer.pdfPage, 1)) || 1);
+    const crop = isObj(layer.crop) ? layer.crop : {};
+    layer.crop = {
+      left: Math.max(0, finNum(crop.left, 0)),
+      top: Math.max(0, finNum(crop.top, 0)),
+      right: Math.max(0, finNum(crop.right, 0)),
+      bottom: Math.max(0, finNum(crop.bottom, 0)),
+    };
+    layer.items = (Array.isArray(layer.items) ? layer.items : [])
+      .filter(isObj)
+      .map((item) => ({
+        src: strOr(item.src, ''),
+        type: item.type === 'image' ? 'image' : 'video',
+        name: strOr(item.name, '素材'),
+        duration: Math.max(0, finNum(item.duration, 0)),
+      }));
+    return layer;
+  }
+
   /** 新建图层。type: video | image | color | text | playlist | widget | pdf | audio（音乐）| web（网页） */
   function createLayer(type, canvas, partial) {
-    const w = canvas ? canvas.width : 1920;
-    const h = canvas ? canvas.height : 1080;
+    const w = Math.max(1, finNum(canvas && canvas.width, 1920));
+    const h = Math.max(1, finNum(canvas && canvas.height, 1080));
+    partial = isObj(partial) ? partial : {};
     const base = {
       id: uid('layer'),
       type: type,
@@ -140,50 +320,56 @@
       countupStartedAt: 0,    // 正计时开始时刻（epoch ms，0 = 未开始/已暂停）
       countupElapsedSec: 0,   // 正计时已累计秒数（暂停冻结）
     };
-    const layer = Object.assign(base, partial || {});
-    layer.crop = Object.assign({ left: 0, top: 0, right: 0, bottom: 0 }, (partial && partial.crop) || {});
+    const layer = Object.assign(base, partial);
+    layer.crop = Object.assign({ left: 0, top: 0, right: 0, bottom: 0 },
+      isObj(partial.crop) ? partial.crop : {});
     // playMode / loop 兼容字段同步：给了 playMode 以它为准，只给了 loop 则反推
-    if (partial && partial.playMode) {
+    if (partial.playMode) {
       if (!PLAY_MODES.includes(layer.playMode)) layer.playMode = 'loop';
-    } else if (partial && partial.loop === false) {
+    } else if (partial.loop === false) {
+      layer.playMode = 'once';
+    }
+    if (!END_MODES.includes(layer.endMode)) layer.endMode = 'freeze';
+    layer.endAction = normalizeLayerEndAction(layer);
+    // endAction=next/goto/freeze 与 playMode=loop 冲突：播完动作是
+    // 后设的明确意图，playMode 降为 once，不能一边跳一边循环
+    if (layer.type !== 'image' && layer.playMode === 'loop' &&
+        layer.endAction.type !== 'loop') {
       layer.playMode = 'once';
     }
     layer.loop = layer.playMode === 'loop';
-    if (!END_MODES.includes(layer.endMode)) layer.endMode = 'freeze';
-    layer.endAction = normalizeLayerEndAction(layer);
-    layer.staySec = Math.max(0, Math.round(Number(layer.staySec) || 0));
-    layer.playTimes = Math.max(1, Math.floor(layer.playTimes) || 1);
-    layer.playDurationSec = Math.max(0, Number(layer.playDurationSec) || 0);
-    layer.pdfPage = Math.max(1, Math.floor(layer.pdfPage) || 1);
-    return layer;
+    return sanitizeLayerFields(layer);
   }
 
   /** 给旧版图层补齐 v0.2 字段（不覆盖已有值） */
   function normalizeLayer(layer, canvas) {
-    const src = layer || {};
-    const fresh = createLayer(src.type || 'color', canvas);
+    const src = isObj(layer) ? layer : {};
+    const fresh = createLayer(
+      LAYER_TYPES.includes(src.type) ? src.type : 'color', canvas);
     const out = Object.assign(fresh, src);
-    out.crop = Object.assign({ left: 0, top: 0, right: 0, bottom: 0 }, src.crop || {});
+    out.crop = Object.assign({ left: 0, top: 0, right: 0, bottom: 0 },
+      isObj(src.crop) ? src.crop : {});
+    // 尺寸先清洗，旧百分比裁切换算才不会乘出 NaN
+    out.width = Math.max(1, finNum(out.width, fresh.width));
+    out.height = Math.max(1, finNum(out.height, fresh.height));
     // 清单91：旧工程裁切是百分比，按图层框尺寸换算成像素，画面不变
     if (src.cropUnit !== 'px') {
-      out.crop.left = Math.round((Number(out.crop.left) || 0) / 100 * (out.width || 0));
-      out.crop.right = Math.round((Number(out.crop.right) || 0) / 100 * (out.width || 0));
-      out.crop.top = Math.round((Number(out.crop.top) || 0) / 100 * (out.height || 0));
-      out.crop.bottom = Math.round((Number(out.crop.bottom) || 0) / 100 * (out.height || 0));
+      out.crop.left = Math.round(finNum(out.crop.left, 0) / 100 * out.width);
+      out.crop.right = Math.round(finNum(out.crop.right, 0) / 100 * out.width);
+      out.crop.top = Math.round(finNum(out.crop.top, 0) / 100 * out.height);
+      out.crop.bottom = Math.round(finNum(out.crop.bottom, 0) / 100 * out.height);
     }
     out.cropUnit = 'px';
     if (!src.playMode) out.playMode = src.loop === false ? 'once' : 'loop';
     if (!PLAY_MODES.includes(out.playMode)) out.playMode = 'loop';
-    out.loop = out.playMode === 'loop';
     if (!END_MODES.includes(out.endMode)) out.endMode = 'freeze';
     out.endAction = normalizeLayerEndAction(out);
-    out.staySec = Math.max(0, Math.round(Number(out.staySec) || 0));
-    out.playTimes = Math.max(1, Math.floor(out.playTimes) || 1);
-    out.playDurationSec = Math.max(0, Number(out.playDurationSec) || 0);
-    out.pdfPage = Math.max(1, Math.floor(out.pdfPage) || 1);
-    out.items = Array.isArray(src.items) ? src.items : [];
-    out.feather = Math.max(0, Math.min(100, Number(out.feather) || 0));
-    if (out.alphaEnabled === undefined) out.alphaEnabled = true;
+    if (out.type !== 'image' && out.playMode === 'loop' &&
+        out.endAction.type !== 'loop') {
+      out.playMode = 'once';
+    }
+    out.loop = out.playMode === 'loop';
+    sanitizeLayerFields(out);
     if (out.type === 'web') { out.url = normalizeWebUrl(out.url || out.src || ''); out.src = out.url; }
     // v0.5.0：没手动改过填充方式的图层一律拉伸铺满（旧默认 cover 会裁掉画面两侧）
     if (src.fitManual !== true) out.fit = 'fill';
@@ -202,11 +388,16 @@
 
   /** 复制场景：图层换新 id，避免与原场景互相干扰 */
   function duplicateScene(scene, nameSuffix) {
-    const copy = clone(scene);
+    const src = isObj(scene) ? scene : {};
+    const copy = clone(src);
     copy.id = uid('scene');
-    copy.name = scene.name + (nameSuffix === undefined ? ' 副本' : nameSuffix);
+    copy.name = strOr(src.name, '新预案') +
+      (nameSuffix === undefined ? ' 副本' : nameSuffix);
+    copy.layers = (Array.isArray(copy.layers) ? copy.layers : [])
+      .filter(isObj);
     const oldIds = copy.layers.map((l) => l.id);
     copy.layers.forEach((l) => { l.id = uid('layer'); });
+    remapCloneOf(copy.layers, oldIds);
     if (copy.soundLayerId) {
       const i = oldIds.indexOf(copy.soundLayerId);
       copy.soundLayerId = i >= 0 ? copy.layers[i].id : undefined;
@@ -236,27 +427,33 @@
   }
 
   function duplicateLayer(layers, layerId) {
-    const i = layers.findIndex((l) => l.id === layerId);
+    if (!Array.isArray(layers)) return null;
+    const i = layers.findIndex((l) => l && l.id === layerId);
     if (i < 0) return null;
     const copy = clone(layers[i]);
     copy.id = uid('layer');
     // 清单156 克隆：共用源图层同一份解码/进度，100%同步；
-    // 分开拖入同文件没有 cloneOf，仍是独立实例。
-    copy.cloneOf = layers[i].cloneOf || layers[i].id;
-    copy.name = layers[i].name + ' 克隆';
-    copy.x += 40;
-    copy.y += 40;
+    // 分开拖入同文件没有 cloneOf，仍是独立实例。克隆的克隆指回根源，
+    // 根源已不在本场景时指回被克隆的这一层，不能指着 stale id。
+    const rootId = layers[i].cloneOf;
+    copy.cloneOf = (rootId && rootId !== layers[i].id &&
+      layers.some((l) => l && l.id === rootId)) ? rootId : layers[i].id;
+    copy.name = strOr(layers[i].name, '图层') + ' 克隆';
+    copy.x = finNum(copy.x, 0) + 40;
+    copy.y = finNum(copy.y, 0) + 40;
     layers.splice(i + 1, 0, copy);
     return copy;
   }
 
   /** 把输出区域夹回画布范围内，并保证宽高至少 16px */
   function clampRegion(region, canvas) {
-    const width = Math.max(16, Math.min(region.width, canvas.width));
-    const height = Math.max(16, Math.min(region.height, canvas.height));
+    const r = isObj(region) ? region : {};
+    const c = normalizeCanvas(canvas);
+    const width = Math.max(16, Math.min(finNum(r.width, c.width), c.width));
+    const height = Math.max(16, Math.min(finNum(r.height, c.height), c.height));
     return {
-      x: Math.max(0, Math.min(region.x, canvas.width - width)),
-      y: Math.max(0, Math.min(region.y, canvas.height - height)),
+      x: Math.max(0, Math.min(finNum(r.x, 0), c.width - width)),
+      y: Math.max(0, Math.min(finNum(r.y, 0), c.height - height)),
       width: width,
       height: height,
     };
@@ -311,13 +508,16 @@
     return SCREEN_COLORS[i];
   }
   function cleanRect(rect, fallback) {
-    const r = rect || {};
-    const f = fallback || { x: 0, y: 0, width: 1920, height: 1080 };
+    const r = isObj(rect) ? rect : {};
+    const f = isObj(fallback) ? fallback
+      : { x: 0, y: 0, width: 1920, height: 1080 };
+    const fw = Math.max(16, finNum(f.width, 1920));
+    const fh = Math.max(16, finNum(f.height, 1080));
     return {
-      x: Math.round(Number(r.x) || 0),
-      y: Math.round(Number(r.y) || 0),
-      width: Math.max(16, Math.round(Number(r.width) || f.width)),
-      height: Math.max(16, Math.round(Number(r.height) || f.height)),
+      x: Math.round(finNum(r.x, finNum(f.x, 0))),
+      y: Math.round(finNum(r.y, finNum(f.y, 0))),
+      width: Math.max(16, Math.round(finNum(r.width, fw) || fw)),
+      height: Math.max(16, Math.round(finNum(r.height, fh) || fh)),
     };
   }
   /**
@@ -330,12 +530,12 @@
    * 调右边布局不改左边映射，反之亦然；取画按比例换算。
    */
   function normalizeDisplayPort(port, index) {
-    const src = port || {};
+    const src = isObj(port) ? port : {};
     // v0.8.0 Zhang 定版：实体叫「显示器 1/2」，本身不能映射，
     // 分辨率是多少就是多少（resolutionWidth/Height，只读）；
     // 可改的是「物理尺寸」= 在该显示器上显示的画布大小
     // （physicalWidth/Height，与 width/height 同步，映射平面坐标）。
-    let name = src.name || ('显示器 ' + ((index || 0) + 1));
+    let name = strOr(src.name, '') || ('显示器 ' + ((index || 0) + 1));
     const legacy = /^显示口\s*(\d+)$/.exec(name);
     if (legacy) name = '显示器 ' + legacy[1];
     const width = Math.max(16, Math.round(
@@ -343,7 +543,7 @@
     const height = Math.max(16, Math.round(
       Number(src.physicalHeight != null ? src.physicalHeight : src.height) || 1080));
     return {
-      id: src.id || uid('port'),
+      id: (typeof src.id === 'string' && src.id) ? src.id : uid('port'),
       name: name,
       outputId: src.outputId == null || src.outputId === ''
         ? null : String(src.outputId),
@@ -377,22 +577,22 @@
     return { x: port.x, y: port.y, width: port.width, height: port.height };
   }
   function normalizeScreen(screen, index) {
-    const src = screen || {};
+    const src = isObj(screen) ? screen : {};
     // v0.8.0 Zhang 定版：左边 loadRect = 屏幕映射到显示器上占的位置/块；
     // 右边 layoutRect = 实际舞台的样子/大小。左右各改各的、互不影响
     // （撤销 v0.7.0 尺寸绑定），画面按对应比例缩放。
     const load = cleanRect(src.loadRect || src.outputRect);
     const layout = cleanRect(src.layoutRect || src.mapRect || src.canvasRegion, load);
-    let name = src.name || ('屏幕 ' + ((index || 0) + 1));
+    let name = strOr(src.name, '') || ('屏幕 ' + ((index || 0) + 1));
     const legacyName = /^虚拟屏\s*(\d+)$/.exec(name);
     if (legacyName) name = '屏幕 ' + legacyName[1];
     return {
-      id: src.id || uid('screen'),
+      id: (typeof src.id === 'string' && src.id) ? src.id : uid('screen'),
       name: name,
       loadRect: load,
       layoutRect: layout,
-      rotation: Number(src.rotation) || 0,
-      z: src.z == null ? (index || 0) : src.z,
+      rotation: finNum(src.rotation, 0),
+      z: finNum(src.z, index || 0),
     };
   }
   function createScreen(partial, index) {
@@ -504,25 +704,14 @@
       width: Math.max(64, b.x + b.width - x),
       height: Math.max(64, b.y + b.height - y) };
   }
-  /** 清单97：画布贴合剩余屏幕范围（删屏不留黑块）；只改画布范围，
-      不动图层/已保存预案。无屏幕保持原画布。 */
-  function canvasFittingLayout(canvas, screens) {
-    const b = layoutBounds(screens);
-    if (!b) return normalizeCanvas(canvas);
-    const x = Math.min(0, b.x);
-    const y = Math.min(0, b.y);
-    return { x: x, y: y,
-      width: Math.max(64, b.x + b.width - x),
-      height: Math.max(64, b.y + b.height - y) };
-  }
   /** 画布矩形规范化：位置 x/y + 大小（v0.8.0 位置也能调） */
   function normalizeCanvas(canvas) {
-    const c = canvas || {};
+    const c = isObj(canvas) ? canvas : {};
     return {
-      x: Math.round(Number(c.x) || 0),
-      y: Math.round(Number(c.y) || 0),
-      width: Math.max(64, Math.round(Number(c.width) || 1920)),
-      height: Math.max(64, Math.round(Number(c.height) || 1080)),
+      x: Math.round(finNum(c.x, 0)),
+      y: Math.round(finNum(c.y, 0)),
+      width: Math.max(64, Math.round(finNum(c.width, 1920) || 1920)),
+      height: Math.max(64, Math.round(finNum(c.height, 1080) || 1080)),
     };
   }
   /** 屏幕编排问题清单（UI 明确提示用）：未映射/映射超出显示器/布局超出画布 */
@@ -936,16 +1125,37 @@
    * 判断是否切到下一项。itemDuration<=0 表示未知/无限（视频未设时长时由 ended 事件驱动）。
    */
   function advancePlaylist(items, state, dt, itemDuration, loop) {
-    if (!items.length) return { index: -1, elapsed: 0, changed: false, finished: true };
-    let index = Math.min(Math.max(state.index, 0), items.length - 1);
-    let elapsed = state.elapsed + dt;
-    if (!(itemDuration > 0) || elapsed < itemDuration) {
-      return { index: index, elapsed: elapsed, changed: false, finished: false };
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return { index: -1, elapsed: 0, changed: false, finished: true };
+    const st = isObj(state) ? state : {};
+    let index = Math.min(Math.max(Math.floor(finNum(st.index, 0)), 0),
+      list.length - 1);
+    let elapsed = Math.max(0, finNum(st.elapsed, 0)) +
+      Math.max(0, finNum(dt, 0));
+    let dur = Math.max(0, finNum(itemDuration, 0));
+    let changed = false;
+    // dt 很大（窗口挂起/切回来）时一次跨多项，不能一项一项慢慢追
+    let guard = list.length * 4 + 4;
+    while (dur > 0 && elapsed >= dur && guard > 0) {
+      guard -= 1;
+      elapsed -= dur;
+      if (index + 1 < list.length) {
+        index += 1;
+        changed = true;
+      } else if (loop) {
+        index = 0;
+        changed = true;
+      } else {
+        return { index: index, elapsed: dur, changed: changed, finished: true };
+      }
+      const next = list[index] || {};
+      dur = Math.max(0, finNum(next.duration, 0)) ||
+        (next.type === 'image' ? 5 : 0);
+      // 下一项时长未知（视频播完整段）：停在它开头等 ended 事件，
+      // 不能把多余 elapsed 带进去让它一开始就被跳过
+      if (!(dur > 0)) elapsed = 0;
     }
-    elapsed -= itemDuration;
-    if (index + 1 < items.length) return { index: index + 1, elapsed: elapsed, changed: true, finished: false };
-    if (loop) return { index: 0, elapsed: elapsed, changed: true, finished: false };
-    return { index: index, elapsed: itemDuration, changed: false, finished: true };
+    return { index: index, elapsed: elapsed, changed: changed, finished: false };
   }
 
   /* ---------------- 小工具时间 ---------------- */
@@ -1058,10 +1268,14 @@
 
   /** 时间裁剪有效区间：返回 {start, end}，end 为 Infinity 表示到结尾 */
   function trimRange(layer, duration) {
-    const start = Math.max(0, layer.trimIn || 0);
-    let end = layer.trimOut > 0 ? layer.trimOut : Infinity;
-    if (duration > 0) end = Math.min(end, duration);
-    if (end <= start) end = duration > 0 ? duration : Infinity;
+    const l = isObj(layer) ? layer : {};
+    const dur = Math.max(0, finNum(duration, 0));
+    let start = Math.max(0, finNum(l.trimIn, 0));
+    // 入点越过片尾时夹回片尾前，不能 seek 到不存在的位置反复 ended
+    if (dur > 0) start = Math.min(start, Math.max(0, dur - 0.05));
+    let end = finNum(l.trimOut, 0) > 0 ? finNum(l.trimOut, 0) : Infinity;
+    if (dur > 0) end = Math.min(end, dur);
+    if (end <= start) end = dur > 0 ? dur : Infinity;
     return { start: start, end: end };
   }
 
@@ -1080,8 +1294,8 @@
     if (!layer) return 'freeze';
     const mode = layer.playMode || (layer.loop === false ? 'once' : 'loop');
     const st = state || {};
-    const playCount = st.playCount != null ? st.playCount : 1;
-    const elapsedSec = st.elapsedSec != null ? st.elapsedSec : 0;
+    const playCount = Math.max(0, finNum(st.playCount, 1));
+    const elapsedSec = Math.max(0, finNum(st.elapsedSec, 0));
     // 清单112：播指定次数/时长没到先重播，到了走图层播完动作
     if (mode === 'times') {
       const times = Math.max(1, Math.floor(layer.playTimes) || 1);
@@ -1091,6 +1305,11 @@
       if (dur > 0 && elapsedSec < dur) return 'loop';
     }
     if (layer.endAction && LAYER_END_ACTIONS.includes(layer.endAction.type)) {
+      // times/duration/once 已到限：残留 endAction=loop 不再循环
+      if (layer.endAction.type === 'loop' && mode !== 'loop') {
+        return END_MODES.includes(layer.endMode) &&
+          layer.endMode !== 'nextCue' ? layer.endMode : 'freeze';
+      }
       return layer.endAction.type; // loop|freeze|next|goto
     }
     if (mode === 'loop') return 'loop';
@@ -1117,20 +1336,27 @@
   }
 
   function advanceCue(cues, state, dt, loop) {
-    if (!cues.length) return { index: -1, elapsed: 0, changed: false, finished: true };
-    let index = Math.min(Math.max(state.index, 0), cues.length - 1);
-    let elapsed = state.elapsed + dt;
+    const list = (Array.isArray(cues) ? cues : []).filter(isObj);
+    if (!list.length) return { index: -1, elapsed: 0, changed: false, finished: true };
+    const st = isObj(state) ? state : {};
+    let index = Math.min(Math.max(Math.floor(finNum(st.index, 0)), 0),
+      list.length - 1);
+    let elapsed = Math.max(0, finNum(st.elapsed, 0)) +
+      Math.max(0, finNum(dt, 0));
     let changed = false;
-    while (elapsed >= cues[index].duration) {
-      elapsed -= cues[index].duration;
-      if (index + 1 < cues.length) {
+    const cueDur = (i) => Math.max(0.5, finNum(list[i].duration, 5));
+    let guard = list.length * 4 + 4;
+    while (elapsed >= cueDur(index) && guard > 0) {
+      guard -= 1;
+      elapsed -= cueDur(index);
+      if (index + 1 < list.length) {
         index += 1;
         changed = true;
       } else if (loop) {
         index = 0;
         changed = true;
       } else {
-        return { index: index, elapsed: cues[index].duration, changed: changed, finished: true };
+        return { index: index, elapsed: cueDur(index), changed: changed, finished: true };
       }
     }
     return { index: index, elapsed: elapsed, changed: changed, finished: false };
@@ -1288,51 +1514,123 @@
   }
 
   function normalizeProject(data) {
-    const project = clone(data || {});
+    const project = clone(isObj(data) ? data : {});
     project.version = 2;
     project.canvas = normalizeCanvas(project.canvas);
-    project.media = (project.media || []).map((m) => {
-      const media = Object.assign(
-        { id: uid('media'), name: '素材', path: '', url: '', type: 'video', groupId: '', kind: 'media', items: [] }, m);
-      if (!['video', 'image', 'pdf', 'audio'].includes(media.type)) {
-        media.type = mediaTypeForPath(media.path || media.url || '') || 'video';
-      }
-      return media;
-    });
-    project.mediaGroups = Array.isArray(project.mediaGroups) ? project.mediaGroups : [];
-    project.presetGroups = Array.isArray(project.presetGroups) ? project.presetGroups : [];
+    project.media = (Array.isArray(project.media) ? project.media : [])
+      .filter(isObj)
+      .map((m) => {
+        const media = Object.assign(
+          { id: uid('media'), name: '素材', path: '', url: '', type: 'video', groupId: '', kind: 'media', items: [] }, m);
+        media.name = strOr(media.name, '素材') || '素材';
+        media.path = strOr(media.path, '');
+        media.url = strOr(media.url, '');
+        media.groupId = strOr(media.groupId, '');
+        media.items = (Array.isArray(media.items) ? media.items : [])
+          .filter(isObj)
+          .map((item) => ({
+            src: strOr(item.src, ''),
+            type: item.type === 'image' ? 'image' : 'video',
+            name: strOr(item.name, '素材'),
+            duration: Math.max(0, finNum(item.duration, 0)),
+          }));
+        if (!['video', 'image', 'pdf', 'audio'].includes(media.type)) {
+          media.type = mediaTypeForPath(media.path || media.url || '') || 'video';
+        }
+        return media;
+      });
+    dedupeIds(project.media, 'media');
+    const normGroups = (list, prefix) => dedupeIds(
+      (Array.isArray(list) ? list : []).filter(isObj).map((g) => {
+        g.name = strOr(g.name, '分组') || '分组';
+        return g;
+      }), prefix);
+    project.mediaGroups = normGroups(project.mediaGroups, 'mgroup');
+    project.presetGroups = normGroups(project.presetGroups, 'group');
     const normalizeScene = (s) => {
+      const raw = isObj(s) ? s : {};
       const scene = Object.assign(
-        { id: uid('scene'), name: '新预案', groupId: '', isMainKV: false }, s);
-      scene.layers = (s.layers || []).map((l) => normalizeLayer(l, project.canvas));
+        { id: uid('scene'), name: '新预案', groupId: '', isMainKV: false }, raw);
+      if (typeof scene.id !== 'string' || !scene.id) scene.id = uid('scene');
+      scene.name = strOr(scene.name, '新预案') || '新预案';
+      scene.groupId = strOr(scene.groupId, '');
+      scene.shortcut = strOr(scene.shortcut, '');
+      // 先给重复 id 换新 id 再归一化：否则 cloneOf 指向首个同 id
+      // 图层会被误判成自克隆删掉
+      const seenLayerIds = new Set();
+      scene.layers = (Array.isArray(raw.layers) ? raw.layers : [])
+        .filter(isObj)
+        .map((l) => {
+          if (typeof l.id !== 'string' || !l.id ||
+              seenLayerIds.has(l.id)) {
+            l = Object.assign({}, l, { id: uid('layer') });
+          }
+          seenLayerIds.add(l.id);
+          return normalizeLayer(l, project.canvas);
+        });
+      // 同预案图层 id 重复会让渲染器按 id 串元素：首个保留、其余换新，
+      // cloneOf/soundLayerId 按首个解释；stale/成环 cloneOf 断开
+      dedupeIds(scene.layers, 'layer');
+      remapCloneOf(scene.layers, null);
+      if (scene.soundLayerId != null &&
+          !scene.layers.some((l) => l.id === scene.soundLayerId)) {
+        scene.soundLayerId = undefined;
+      }
       migratePresetEndAction(scene); // 清单113 旧预案播完动作 -> 主图层
       return scene;
     };
-    project.scenes = (project.scenes || []).map(normalizeScene);
+    project.scenes = (Array.isArray(project.scenes) ? project.scenes : [])
+      .filter(isObj).map(normalizeScene);
+    dedupeIds(project.scenes, 'scene');
+    // 快捷键重复：首个保留，其余清掉，避免一键触发两个预案
+    const seenShortcuts = new Set();
+    project.scenes.forEach((sc) => {
+      const key = String(sc.shortcut || '').toLowerCase();
+      if (!key) return;
+      if (seenShortcuts.has(key)) sc.shortcut = '';
+      else seenShortcuts.add(key);
+    });
     // 预编工作副本：缺失时按 previewSceneId 从预案克隆一份
-    if (project.previewScene) {
+    if (isObj(project.previewScene)) {
       project.previewScene = normalizeScene(project.previewScene);
       if (!project.previewSceneId) project.previewSceneId = project.previewScene.id || '';
     } else {
       const src = project.scenes.find((s) => s.id && s.id === project.previewSceneId);
       project.previewScene = src ? clone(src) : null;
     }
-    if (project.previewSceneId == null) project.previewSceneId = '';
-    if (project.programSceneId == null) project.programSceneId = '';
-    if (project.programSnapshot) {
-      project.programSnapshot = normalizeScene(project.programSnapshot);
-    } else {
-      project.programSnapshot = null;
+    if (typeof project.previewSceneId !== 'string') {
+      project.previewSceneId = project.previewScene
+        ? project.previewScene.id : '';
     }
+    if (typeof project.programSceneId !== 'string') project.programSceneId = '';
+    project.programSnapshot = isObj(project.programSnapshot)
+      ? normalizeScene(project.programSnapshot) : null;
     // 主 KV 槽位固定 3 个，缺的补 null，多余的截断
     const slots = Array.isArray(project.mainKVSlots) ? project.mainKVSlots : [];
-    project.mainKVSlots = [0, 1, 2].map((i) => slots[i] || null);
-    project.cues = Array.isArray(project.cues) ? project.cues : [];
-    project.takeFadeMs = project.takeFadeMs != null ? project.takeFadeMs : 400;
+    project.mainKVSlots = [0, 1, 2].map((i) =>
+      (typeof slots[i] === 'string' && slots[i]) ? slots[i] : null);
+    project.cues = dedupeIds(
+      (Array.isArray(project.cues) ? project.cues : []).filter(isObj)
+        .map((cue) => {
+          cue.name = strOr(cue.name, 'Cue') || 'Cue';
+          cue.sceneId = strOr(cue.sceneId, '');
+          cue.duration = Math.max(0.5, finNum(cue.duration, 5));
+          return cue;
+        }), 'cue');
+    project.takeFadeMs = Math.max(0, finNum(project.takeFadeMs, 400));
     project.settings = Object.assign(
       { realtime: true, autoWriteback: false, blackoutMute: true, arrowKeysAdvance: false,
         allowMultiAudio: false, midiMappings: {} },
-      project.settings || {});
+      isObj(project.settings) ? project.settings : {});
+    if (project.settings.outputVolume != null) {
+      project.settings.outputVolume =
+        clampNum(project.settings.outputVolume, 0, 100, 80);
+    }
+    ['outputBrightness', 'outputContrast'].forEach((k) => {
+      if (project.settings[k] != null) {
+        project.settings[k] = clampNum(project.settings[k], -100, 100, 0);
+      }
+    });
     // 音频迁移：旧工程默认只有一路主声音（第一个视频/音乐），其余静音
     project.scenes.forEach((sc) => normalizeSceneAudio(sc, project.settings.allowMultiAudio));
     if (project.previewScene) {
@@ -1341,28 +1639,33 @@
     if (project.programSnapshot) {
       normalizeSceneAudio(project.programSnapshot, project.settings.allowMultiAudio);
     }
-    if (!project.settings.midiMappings || typeof project.settings.midiMappings !== 'object' ||
-        Array.isArray(project.settings.midiMappings)) {
+    if (!isObj(project.settings.midiMappings)) {
       project.settings.midiMappings = {};
     }
     if (!Array.isArray(project.screens)) {
       // v0.1 outputs 字典 -> 旧式 screens，再统一迁移为显示器+屏幕
-      project.screens = Object.entries(project.outputs || {}).map(([displayId, cfg], i) => ({
-        displayId: displayId,
-        name: '虚拟屏 ' + (i + 1),
-        enabled: !!cfg.enabled,
-        canvasRegion: cfg.region ? clampRegion(cfg.region, project.canvas) : fullRegion(project.canvas),
-        outputRect: { x: 0, y: 0,
-          width: (cfg.region && cfg.region.width) || project.canvas.width,
-          height: (cfg.region && cfg.region.height) || project.canvas.height },
-        z: i,
-      }));
+      const outputs = isObj(project.outputs) ? project.outputs : {};
+      project.screens = Object.entries(outputs).map(([displayId, rawCfg], i) => {
+        const cfg = isObj(rawCfg) ? rawCfg : {};
+        const region = isObj(cfg.region) ? cfg.region : null;
+        return {
+          displayId: displayId,
+          name: '虚拟屏 ' + (i + 1),
+          enabled: !!cfg.enabled,
+          canvasRegion: region ? clampRegion(region, project.canvas)
+            : fullRegion(project.canvas),
+          outputRect: { x: 0, y: 0,
+            width: (region && finNum(region.width, 0)) || project.canvas.width,
+            height: (region && finNum(region.height, 0)) || project.canvas.height },
+          z: i,
+        };
+      });
     }
-    const isLegacyScreens = project.screens.some((sc) =>
-      sc && !sc.layoutRect);
+    project.screens = project.screens.filter(isObj);
+    const isLegacyScreens = project.screens.some((sc) => !sc.layoutRect);
     if (Array.isArray(project.displayPorts) && !isLegacyScreens) {
-      project.displayPorts = project.displayPorts.map((p, i) =>
-        normalizeDisplayPort(p, i));
+      project.displayPorts = project.displayPorts.filter(isObj)
+        .map((port, i) => normalizeDisplayPort(port, i));
       project.screens = project.screens.map((sc, i) =>
         normalizeScreen(sc, i));
     } else {
@@ -1370,6 +1673,15 @@
       project.displayPorts = migrated.displayPorts;
       project.screens = migrated.screens;
     }
+    dedupeIds(project.displayPorts, 'port');
+    dedupeIds(project.screens, 'screen');
+    // 同一显卡输出被两个显示器重复绑定：首个保留，其余解绑
+    const boundOutputs = new Set();
+    project.displayPorts.forEach((port) => {
+      if (port.outputId == null) return;
+      if (boundOutputs.has(String(port.outputId))) port.outputId = null;
+      else boundOutputs.add(String(port.outputId));
+    });
     delete project.outputs;
     return project;
   }
@@ -1670,18 +1982,19 @@
   }
   /** 清单91：像素裁切换算成渲染用的百分比（按图层框尺寸） */
   function cropPercents(layer) {
-    var c = (layer && layer.crop) || {};
-    var w = Math.max(1, Number(layer && layer.width) || 1);
-    var h = Math.max(1, Number(layer && layer.height) || 1);
+    var c = isObj(layer && layer.crop) ? layer.crop : {};
+    var w = Math.max(1, finNum(layer && layer.width, 1));
+    var h = Math.max(1, finNum(layer && layer.height, 1));
+    var px = function (v) { return Math.max(0, finNum(v, 0)); };
     if (layer && layer.cropUnit !== 'px') {
-      return { left: Number(c.left) || 0, right: Number(c.right) || 0,
-        top: Number(c.top) || 0, bottom: Number(c.bottom) || 0 };
+      return { left: px(c.left), right: px(c.right),
+        top: px(c.top), bottom: px(c.bottom) };
     }
     return {
-      left: (Number(c.left) || 0) / w * 100,
-      right: (Number(c.right) || 0) / w * 100,
-      top: (Number(c.top) || 0) / h * 100,
-      bottom: (Number(c.bottom) || 0) / h * 100,
+      left: px(c.left) / w * 100,
+      right: px(c.right) / w * 100,
+      top: px(c.top) / h * 100,
+      bottom: px(c.bottom) / h * 100,
     };
   }
 
@@ -1700,12 +2013,17 @@
     }
     var cw = Math.max(0.05, 1 - l - r);
     var ch = Math.max(0.05, 1 - t - b);
+    // CSS margin 百分比一律按容器「宽度」算（margin-top 也不例外）：
+    // 纵向要移 t/ch 个框高，换成宽度百分比须乘框高/框宽，
+    // 否则 16:9 框裁上会移过头、下边缘对不齐。
+    var lw = Math.max(1, finNum(layer && layer.width, 1));
+    var lh = Math.max(1, finNum(layer && layer.height, 1));
     return {
       scale: 1 / cw,
       widthPct: 100 / cw,
       heightPct: 100 / ch,
       marginLeftPct: l ? -l / cw * 100 : 0,
-      marginTopPct: t ? -t / ch * 100 : 0,
+      marginTopPct: t ? -t / ch * (lh / lw) * 100 : 0,
     };
   }
   /* ============================================================
@@ -1742,36 +2060,49 @@
   /** 原生芯每图层一份落位：渲染尺寸取各输出落位最大者（主进程
       传入 outputRects: layerId->{width,height} 物理像素），没有
       输出时按图层尺寸封顶 1920。声音只出一次（主声音图层）。 */
+  /** 主声音图层的有效 id（克隆被指定为主声音时归到源图层，
+      源才有解码；soundLayerId=null 是明确全静音；未指定/失效时
+      取第一个未静音有声图层）。只出一路声音的判定都走这里。 */
+  function soundEffectiveId(scene) {
+    const layers = (scene && Array.isArray(scene.layers)) ? scene.layers : [];
+    if (scene && scene.soundLayerId === null) return null;
+    if (scene && scene.soundLayerId) {
+      const found = layers.find((l) => l && l.id === scene.soundLayerId);
+      if (found) return found.cloneOf || found.id;
+    }
+    const first = layers.find((l) => l && isAudioLayer(l) && !l.muted);
+    return first ? (first.cloneOf || first.id) : null;
+  }
   function nativePlacements(state, outputRects) {
     var out = new Map();
     if (!state || state.blackout) return out;
-    var scene = state.scene || {};
-    (scene.layers || []).forEach(function (layer) {
-      if (!nativeLayerEligible(layer)) return;
+    var scene = isObj(state.scene) ? state.scene : {};
+    var soundId = soundEffectiveId(scene);
+    (Array.isArray(scene.layers) ? scene.layers : []).forEach(function (layer) {
+      if (!nativeLayerEligible(layer) || out.has(layer.id)) return;
       var rect = (outputRects && outputRects.get)
         ? outputRects.get(layer.id) : null;
       var rw = rect && rect.width > 0 ? rect.width
-        : Math.min(1920, Math.max(16, layer.width || 1280));
+        : Math.min(1920, Math.max(16, finNum(layer.width, 1280)));
       var rh = rect && rect.height > 0 ? rect.height
-        : Math.max(16, Math.round(rw * (layer.height || 720) /
-            Math.max(1, layer.width || 1280)));
-      var isSound = scene.soundLayerId
-        ? scene.soundLayerId === layer.id : !layer.muted;
+        : Math.max(16, Math.round(rw * finNum(layer.height, 720) /
+            Math.max(1, finNum(layer.width, 1280))));
+      var isSound = state.allowMultiAudio ? !layer.muted
+        : soundId === layer.id;
       var ea = layerEndAction(layer);
       out.set(layer.id, {
         layerId: layer.id,
         src: layer.src,
         fit: layer.fit || 'fill',
         muted: !isSound,
-        volume: Math.round(Math.max(0, Math.min(1,
-          layer.volume == null ? 1 : Number(layer.volume) || 0)) *
-          Math.max(0, Math.min(100,
-            state.outputVolume == null ? 80 : Number(state.outputVolume) || 0))),
-        loop: ea.type === 'loop',
+        volume: Math.round(clampNum(layer.volume, 0, 1, 1) *
+          clampNum(state.outputVolume, 0, 100, 80)),
+        loop: layerLoops(layer),
         endAction: ea.type,
-        trimIn: Math.max(0, Number(layer.trimIn) || 0),
-        trimOut: Math.max(0, Number(layer.trimOut) || 0),
-        syncLayer: { trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0,
+        trimIn: Math.max(0, finNum(layer.trimIn, 0)),
+        trimOut: Math.max(0, finNum(layer.trimOut, 0)),
+        syncLayer: { id: layer.id, cloneOf: layer.cloneOf || '',
+          trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0,
           playMode: layer.playMode, loop: layer.loop, endAction: ea },
         playing: layer.playing !== false && !state.transportPaused,
         renderWidth: Math.max(16, Math.min(3840, Math.round(rw))),
@@ -1796,24 +2127,38 @@
   /**
    * 某显示器上 mpv 子窗口落位：切片 dest/source 与输出窗口完全
    * 同一套数学（screenPortSlice），图层矩形按 source->dest 线性
-   * 映射。返回 [{key, layerId, screenId, rect(输出窗口内坐标),
-   * src, fit, volume(0..100), muted, loop, trimIn, z}]，z 升序。
+   * 映射后裁到切片 dest ∩ 输出窗口内，子窗口不许溢出盖邻屏；
+   * 被裁掉的比例放在 clip 里（相对图层框的 left/top/right/bottom
+   * 0..1），消费端据此裁画面而不是把整幅挤进可见部分。
+   * 声音只出一路：主声音图层在本显示器（audioDisplayId）的
+   * 第一块切片落位出声，其余切片/图层全静音。
+   * 返回 [{key, layerId, screenId, rect, clip, src, fit,
+   * volume(0..100), muted, loop, trimIn, trimOut, z}]，z 升序。
    */
   function mpvPlacements(state, displayId, outputSize) {
     if (!state || state.blackout) return [];
     var port = portForOutput(state.displayPorts || [], displayId);
     if (!port) return [];
-    var scene = state.scene || {};
-    var layers = scene.layers || [];
+    var scene = isObj(state.scene) ? state.scene : {};
+    var layers = Array.isArray(scene.layers) ? scene.layers : [];
+    var soundId = soundEffectiveId(scene);
+    var ownsAudio = state.audioDisplayId == null ||
+      String(state.audioDisplayId) === String(displayId);
+    var outW = Math.max(0, finNum(outputSize && outputSize.width, 0));
+    var outH = Math.max(0, finNum(outputSize && outputSize.height, 0));
     var out = [];
+    var seenKeys = new Set();
+    var audioClaimedBy = new Set();
     slicesForPort(state.screens || [], port, outputSize,
       state.canvas || { x: 0, y: 0 }).forEach(function (slice) {
-      if (Math.abs(Number(slice.screen.rotation) || 0) > 0.001) return;
+      if (Math.abs(finNum(slice.screen.rotation, 0)) > 0.001) return;
       var src = slice.source, dst = slice.dest;
       if (!(src.width > 0) || !(src.height > 0)) return;
       var kx = dst.width / src.width, ky = dst.height / src.height;
       layers.forEach(function (layer, i) {
         if (!mpvLayerEligible(layer)) return;
+        if (!(finNum(layer.width, 0) > 0) ||
+            !(finNum(layer.height, 0) > 0)) return;
         // 清单154 原生芯已接管/确认中的图层 mpv.exe 不再重复解码
         if (state.mpvExcludeLayerIds &&
             state.mpvExcludeLayerIds.includes(layer.id)) return;
@@ -1821,37 +2166,63 @@
           { x: layer.x, y: layer.y, width: layer.width, height: layer.height },
           src);
         if (!inter) return;
-        var isSound = scene.soundLayerId
-          ? scene.soundLayerId === layer.id : !layer.muted;
-        var ownsAudio = state.audioDisplayId == null ||
-          String(state.audioDisplayId) === String(displayId);
+        var key = String(displayId) + '|' + slice.screen.id + '|' + layer.id;
+        if (seenKeys.has(key)) return;
+        // 落位裁到切片 dest，再裁到输出窗口范围
+        var rect = {
+          x: dst.x + (inter.x - src.x) * kx,
+          y: dst.y + (inter.y - src.y) * ky,
+          width: inter.width * kx,
+          height: inter.height * ky,
+        };
+        if (outW > 0 && outH > 0) {
+          var clipped = rectIntersection(rect,
+            { x: 0, y: 0, width: outW, height: outH });
+          if (!clipped) return;
+          rect = clipped;
+        }
+        if (!(rect.width > 0) || !(rect.height > 0)) return;
+        seenKeys.add(key);
+        var isSound = state.allowMultiAudio ? !layer.muted
+          : soundId === layer.id;
+        var muted = true;
+        // 同图层多切片只第一块出声；非多路模式全局也只第一路
+        var claimKey = state.allowMultiAudio ? layer.id : '*';
+        if (isSound && ownsAudio && !audioClaimedBy.has(claimKey)) {
+          muted = false;
+          audioClaimedBy.add(claimKey);
+        }
         var ea = layerEndAction(layer);
         out.push({
-          key: String(displayId) + '|' + slice.screen.id + '|' + layer.id,
+          key: key,
           layerId: layer.id,
           screenId: slice.screen.id,
-          rect: {
-            x: dst.x + (layer.x - src.x) * kx,
-            y: dst.y + (layer.y - src.y) * ky,
-            width: layer.width * kx,
-            height: layer.height * ky,
+          rect: rect,
+          clip: {
+            left: (inter.x - layer.x) / layer.width,
+            top: (inter.y - layer.y) / layer.height,
+            right: (layer.x + layer.width - (inter.x + inter.width)) /
+              layer.width,
+            bottom: (layer.y + layer.height - (inter.y + inter.height)) /
+              layer.height,
           },
           src: layer.src,
           fit: layer.fit || 'fill',
-          muted: !(isSound && ownsAudio),
-          volume: Math.round(Math.max(0, Math.min(1,
-            layer.volume == null ? 1 : Number(layer.volume) || 0)) *
-            Math.max(0, Math.min(100,
-              state.outputVolume == null ? 80 : Number(state.outputVolume) || 0))),
-          loop: ea.type === 'loop',
+          muted: muted,
+          volume: Math.round(clampNum(layer.volume, 0, 1, 1) *
+            clampNum(state.outputVolume, 0, 100, 80)),
+          loop: layerLoops(layer),
           endAction: ea.type,
-          trimIn: Math.max(0, Number(layer.trimIn) || 0),
-          // 清单123：mpv 定期校准要按同一主时钟算应播时间
-          syncLayer: { trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0,
+          trimIn: Math.max(0, finNum(layer.trimIn, 0)),
+          trimOut: Math.max(0, finNum(layer.trimOut, 0)),
+          // 清单123：mpv 定期校准要按同一主时钟算应播时间，
+          // syncLayer 必须带 id/cloneOf 才能查到每图层时钟
+          syncLayer: { id: layer.id, cloneOf: layer.cloneOf || '',
+            trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0,
             playMode: layer.playMode, loop: layer.loop,
             endAction: ea },
           playing: layer.playing !== false && !state.transportPaused,
-          z: (slice.screen.z || 0) * 10000 + i,
+          z: (finNum(slice.screen.z, 0)) * 10000 + i,
         });
       });
     });
@@ -2077,8 +2448,12 @@
   /** 换一套全新图层 id 并重映射主声音：新旧预案图层 id 相同会让渲染器
       按 id 复用旧元素（暂停/旧位置），是「存了新预案播不了」的根因之一 */
   function refreshLayerIds(scene) {
-    const oldIds = (scene.layers || []).map((l) => l.id);
-    (scene.layers || []).forEach((l) => { l.id = uid('layer'); });
+    if (!isObj(scene)) return scene;
+    scene.layers = (Array.isArray(scene.layers) ? scene.layers : [])
+      .filter(isObj);
+    const oldIds = scene.layers.map((l) => l.id);
+    scene.layers.forEach((l) => { l.id = uid('layer'); });
+    remapCloneOf(scene.layers, oldIds);
     if (scene.soundLayerId) {
       const i = oldIds.indexOf(scene.soundLayerId);
       scene.soundLayerId = i >= 0 ? scene.layers[i].id : undefined;
@@ -2477,17 +2852,18 @@
    * 返回抢救后的克隆，不修改入参。
    */
   function salvageProjectData(data) {
-    let p = clone(data || {});
-    if (!Array.isArray(p.scenes) && p.project && typeof p.project === 'object') {
+    let p = clone(isObj(data) ? data : {});
+    if (!Array.isArray(p.scenes) && isObj(p.project)) {
       p = clone(p.project);
     }
-    if (!Array.isArray(p.scenes) && p.data && typeof p.data === 'object') {
+    if (!Array.isArray(p.scenes) && isObj(p.data)) {
       p = clone(p.data);
     }
     if (!Array.isArray(p.scenes) && Array.isArray(p.presets)) {
       p.scenes = p.presets;
     }
     if (!Array.isArray(p.scenes)) p.scenes = [];
+    p.scenes = p.scenes.filter(isObj);
     if (!p.scenes.length) {
       const cand = [p.previewScene, p.programSnapshot]
         .find((s) => s && Array.isArray(s.layers) && s.layers.length);
@@ -2513,21 +2889,27 @@
    */
   function expectedSyncTime(sync, layer, duration, nowMs) {
     // 清单155 每图层独立时钟：同素材拖两次是两个实例，
-    // 拖一路进度只改那一路，不串另一路。
-    if (sync && layer && layer.id && sync.layerClocks &&
-        sync.layerClocks[layer.id]) sync = sync.layerClocks[layer.id];
-    if (!sync || !sync.playing || !(duration > 0)) return null;
+    // 拖一路进度只改那一路，不串另一路。克隆共用源的时钟：
+    // 时钟打在源 id 上，克隆按 cloneOf 查，不能退回全局时钟漂移。
+    if (sync && layer && isObj(sync.layerClocks)) {
+      const clock = (layer.cloneOf && sync.layerClocks[layer.cloneOf]) ||
+        (layer.id && sync.layerClocks[layer.id]);
+      if (isObj(clock)) sync = clock;
+    }
+    if (!isObj(sync) || !sync.playing || !(finNum(duration, 0) > 0)) {
+      return null;
+    }
+    duration = finNum(duration, 0);
     const range = trimRange(layer || {}, duration);
     const start = range.start;
     const end = range.end === Infinity ? duration : range.end;
     if (!(end > start)) return null;
     // baseTime = epoch 时刻距裁剪入点的秒数（播出重启为 0，快进为目标-入点）
-    const base = Number(sync.baseTime) || 0;
-    const elapsed = Math.max(0, ((nowMs || Date.now()) -
-      (Number(sync.epoch) || 0)) / 1000);
+    const base = Math.max(0, finNum(sync.baseTime, 0));
+    const elapsed = Math.max(0, (finNum(nowMs, Date.now()) -
+      finNum(sync.epoch, 0)) / 1000);
     let t = start + base + elapsed;
-    const loop = !layer || (layer.endAction && layer.endAction.type === 'loop') || layer.playMode === 'loop' ||
-      (layer.playMode == null && layer.loop !== false);
+    const loop = !layer || layerLoops(layer);
     if (loop) {
       const span = end - start;
       t = start + (((t - start) % span) + span) % span;
@@ -2540,13 +2922,15 @@
   /** 清单123 主时钟漂移校准决策：小漂移微调倍速（不跳帧），
       大漂移直接 seek。diff=应播-当前（正=落后要加速）。
       循环图层按环形最短距离算，避免回绕点误判。 */
-  function driftCorrection(current, expected, duration, loop) {
+  function driftCorrection(current, expected, duration, loop, span) {
     var cur = Number(current), exp = Number(expected);
     if (!Number.isFinite(cur) || !Number.isFinite(exp)) {
       return { action: 'none', rate: 1, diff: 0 };
     }
     var diff = exp - cur;
-    var dur = Number(duration) || 0;
+    // 循环回绕的周期是裁剪区间长度（span），不是整片时长：
+    // trim 10~20 循环时 19.9 与 10.1 只差 0.2，不能按 60 秒算误 seek
+    var dur = Math.max(0, finNum(span, 0)) || Math.max(0, finNum(duration, 0));
     if (loop && dur > 0) {
       diff = ((diff % dur) + dur * 1.5) % dur - dur / 2;
     }
@@ -2695,7 +3079,7 @@
     presetVolumeValue, parseNumberInput,
     createEmptyProject, isDemoSeedProject, saveCanvasAsPreset, updatePresetFromCanvas,
     END_ACTIONS, LAYER_END_ACTIONS, layerEndAction, setLayerEndAction,
-    normalizeLayerEndAction, migratePresetEndAction, mainVideoLayer, presetEndAction, setPresetEndAction,
+    normalizeLayerEndAction, layerLoops, soundEffectiveId, migratePresetEndAction, mainVideoLayer, presetEndAction, setPresetEndAction,
     stripExtension, defaultPresetName, applyDefaultPresetName,
     createLayer, normalizeLayer, createScene, duplicateScene,
     moveLayer, moveLayerToEdge, duplicateLayer,
