@@ -1715,6 +1715,23 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
     true, '播放列表畸形入参不抛错');
 }
 
+// v0.20.6 调整 17 项：旧工程补齐、钳制、改了调整 mpv 不接管
+{
+  const old = L.normalizeLayer({ id: 'adj1', type: 'video', src: 'file:///a.mp4' }, { width: 1920, height: 1080 });
+  assert.deepStrictEqual(Object.values(old.adjust), Array(12).fill(0), '旧工程 adjust 全 0 不变样');
+  const wild = L.normalizeLayer({ id: 'adj2', type: 'video', src: 'file:///a.mp4',
+    adjust: { exposure: 999, tint: -999, noise: 'x' } }, { width: 1920, height: 1080 });
+  assert.strictEqual(wild.adjust.exposure, 100, 'adjust 上钳 100');
+  assert.strictEqual(wild.adjust.tint, -100, 'adjust 下钳 -100');
+  assert.strictEqual(wild.adjust.noise, 0, 'adjust 畸形回 0');
+  assert.strictEqual(L.mpvLayerEligible(old), true, '没改调整 mpv 可接管');
+  wild.adjust.exposure = 10;
+  assert.strictEqual(L.mpvLayerEligible(wild), false, '改了调整走浏览器核心保大屏一致');
+  const bright = L.normalizeLayer({ id: 'adj3', type: 'video', src: 'file:///a.mp4', brightness: 1.2 },
+    { width: 1920, height: 1080 });
+  assert.strictEqual(L.mpvLayerEligible(bright), false, '改了亮度走浏览器核心');
+}
+
 // 清单125 mpv 抓帧：双文件乒乓、失败不发旧帧（假 IPC，不起进程）
 (async () => {
   const fs125 = require('fs');

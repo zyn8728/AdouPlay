@@ -768,10 +768,36 @@
         ['video', 'image', 'playlist', 'pdf', 'web'].includes(layer.type));
       el.classList.toggle('shared-slave', isSlaveVideo(layer));
       el.classList.toggle('low-fps-preview', isLowFpsVideo(layer));
+      // 苹果式「调整」17 项：旧 5 项字段 + adjust 新增 12 项，
+      // 合成一条 CSS 滤镜（近似苹果效果，画布/回显/输出同一条）。
+      const adj = layer.adjust || {};
+      const av = (k) => Math.max(-100, Math.min(100, Number(adj[k]) || 0));
+      let fBright = (layer.brightness == null ? 1 : layer.brightness);
+      let fContrast = (layer.contrast == null ? 1 : layer.contrast);
+      let fSat = (layer.saturation == null ? 1 : layer.saturation);
+      fBright *= 1 + av('exposure') / 150;
+      fBright *= 1 + av('brilliance') / 400;
+      fContrast *= 1 + av('brilliance') / 300;
+      fSat *= 1 + av('brilliance') / 400;
+      fBright *= 1 + av('highlights') / 400;
+      fContrast *= 1 - av('highlights') / 600;
+      fBright *= 1 + av('shadows') / 350;
+      fContrast *= 1 - av('shadows') / 500;
+      fContrast *= 1 + av('blackPoint') / 250;
+      fBright *= 1 - av('blackPoint') / 600;
+      fSat *= 1 + av('vibrance') / 150;
+      fContrast *= 1 + av('sharpness') / 400;
+      fContrast *= 1 + av('definition') / 300;
+      fSat *= 1 + av('definition') / 600;
       const filters = [];
-      if (layer.brightness != null && layer.brightness !== 1) filters.push('brightness(' + layer.brightness + ')');
-      if (layer.contrast != null && layer.contrast !== 1) filters.push('contrast(' + layer.contrast + ')');
-      if (layer.saturation != null && layer.saturation !== 1) filters.push('saturate(' + layer.saturation + ')');
+      if (Math.abs(fBright - 1) > 0.001) filters.push('brightness(' + fBright.toFixed(3) + ')');
+      if (Math.abs(fContrast - 1) > 0.001) filters.push('contrast(' + fContrast.toFixed(3) + ')');
+      if (Math.abs(fSat - 1) > 0.001) filters.push('saturate(' + Math.max(0, fSat).toFixed(3) + ')');
+      const temp = av('temperature');
+      if (temp > 0) filters.push('sepia(' + (temp / 220).toFixed(3) + ')');
+      if (temp < 0) filters.push('hue-rotate(' + (temp * 0.12).toFixed(1) + 'deg)');
+      if (av('tint')) filters.push('hue-rotate(' + (av('tint') * 0.3).toFixed(1) + 'deg)');
+      if (av('noise') > 0) filters.push('blur(' + (av('noise') / 100 * 1.2).toFixed(2) + 'px)');
       el.style.filter = filters.join(' ');
       // 清单139 羽化：四边渐隐；透明通道关掉时垫黑底
       const feather = Math.max(0, Math.min(100, Number(layer.feather) || 0));
@@ -782,6 +808,12 @@
         el.style.maskImage = mask;
         el.style.webkitMaskComposite = 'source-in';
         el.style.maskComposite = 'intersect';
+      } else if (av('vignette') > 0) {
+        // 晕影：边缘压暗（mask 边缘半透，露出底下黑底）
+        const va = Math.max(0.15, 1 - av('vignette') / 140);
+        const vmask = 'radial-gradient(ellipse at center, #000 52%, rgba(0,0,0,' + va.toFixed(2) + ') 100%)';
+        el.style.webkitMaskImage = vmask; el.style.maskImage = vmask;
+        el.style.webkitMaskComposite = ''; el.style.maskComposite = '';
       } else {
         el.style.webkitMaskImage = ''; el.style.maskImage = '';
       }

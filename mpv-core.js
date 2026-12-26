@@ -703,18 +703,26 @@ class MpvInstance {
 
   /** v0.20.3 读 astats 电平转 0..1（静音/暂停/无数据为 0） */
   async audioLevel() {
+    const zero = { l: 0, r: 0 };
     if (this.dead || !this.placement || this.placement.muted ||
-        !this.placement.playing) return 0;
+        !this.placement.playing) return zero;
     const meta = await this.getProp('af-metadata/adou-meter');
-    if (!meta || typeof meta !== 'object') return 0;
-    const db = Number(meta['lavfi.astats.Overall.RMS_level'] != null
-      ? meta['lavfi.astats.Overall.RMS_level']
-      : meta['lavfi.astats.Overall.Peak_level']);
-    if (!Number.isFinite(db)) return 0;
+    if (!meta || typeof meta !== 'object') return zero;
     const vol = Math.max(0, Math.min(1,
       (Number(this.placement.volume) || 0) / 100));
-    const level = Math.max(0, Math.min(1, (db + 60) / 60));
-    return level * Math.max(vol, 0.001);
+    const conv = (db) => {
+      const n = Number(db);
+      if (!Number.isFinite(n)) return 0;
+      return Math.max(0, Math.min(1, (n + 60) / 60)) * Math.max(vol, 0.001);
+    };
+    const overall = conv(meta['lavfi.astats.Overall.RMS_level'] != null
+      ? meta['lavfi.astats.Overall.RMS_level']
+      : meta['lavfi.astats.Overall.Peak_level']);
+    const l = conv(meta['lavfi.astats.1.RMS_level']);
+    const r = conv(meta['lavfi.astats.2.RMS_level']);
+    // 单声道/无分声道数据时两边同电平，不假装立体声
+    if (!l && !r) return { l: overall, r: overall };
+    return { l: l || overall, r: r || overall };
   }
 
   /** 按落位同步：换源才 loadfile，日常只发属性（不打扰播放） */
@@ -914,7 +922,10 @@ class MpvCore {
       for (const inst of this.instances.values()) inst.checkDurationEnd();
       const levels = await Promise.all(
         [...this.instances.values()].map((i) => i.audioLevel()));
-      this.onAudioLevel(Math.max(0, ...levels));
+      this.onAudioLevel({
+        l: Math.max(0, ...levels.map((v) => (v && v.l) || 0)),
+        r: Math.max(0, ...levels.map((v) => (v && v.r) || 0)),
+      });
     } finally { this.metering = false; }
   }
   /** 多切片/多显示器同图层终局只通知控制端一次（按 take/seek 代次） */

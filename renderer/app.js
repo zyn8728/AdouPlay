@@ -141,6 +141,9 @@
     if (layer.fitManual !== true) layer.fit = 'fill';
     if (layer.keepAspect) layer.fit = 'contain'; // 保持比例=框内完整显示，不动框
     layer.crop = Object.assign({ left: 0, top: 0, right: 0, bottom: 0 }, layer.crop || {});
+    layer.adjust = Object.assign({ exposure: 0, brilliance: 0, highlights: 0,
+      shadows: 0, blackPoint: 0, vibrance: 0, temperature: 0, tint: 0,
+      sharpness: 0, definition: 0, noise: 0, vignette: 0 }, layer.adjust || {});
     if (layer.cropUnit !== 'px') { // 清单91 旧百分比换像素
       layer.crop.left = Math.round((Number(layer.crop.left) || 0) / 100 * (layer.width || 0));
       layer.crop.right = Math.round((Number(layer.crop.right) || 0) / 100 * (layer.width || 0));
@@ -1490,12 +1493,7 @@
       stage.className = 'echo-stage';
       clip.appendChild(stage);
       wrap.appendChild(clip);
-      const label = document.createElement('span');
-      label.className = 'echo-label';
-      label.textContent = item.screen.name;
-      label.style.borderLeft = '3px solid ' +
-        L.screenColor(state.screens.indexOf(item.screen));
-      wrap.appendChild(label);
+      // 输出回显不显示「屏幕 1」标签（Zhang 2026-12-26）
       box.appendChild(wrap);
       echoViews.set(item.screen.id + ':' + i, {
         wrap: wrap, clip: clip, stage: stage,
@@ -5336,6 +5334,47 @@
     return html;
   }
 
+  /* 苹果式「调整」17 项：苹果 15 项原顺序 + 透明度/羽化。
+     值 -100..100，0 = 原样；旧 5 项仍存旧字段，旧预案不变样。 */
+  const ADJUST_ITEMS = [
+    { key: 'exposure', label: '曝光', icon: '◐' },
+    { key: 'brilliance', label: '鲜明度', icon: '✦' },
+    { key: 'highlights', label: '高光', icon: '☀' },
+    { key: 'shadows', label: '阴影', icon: '◑' },
+    { key: 'contrast', label: '对比度', icon: '◐' },
+    { key: 'brightness', label: '亮度', icon: '☀' },
+    { key: 'blackPoint', label: '黑点', icon: '●' },
+    { key: 'saturation', label: '饱和度', icon: '', cls: 'rainbow' },
+    { key: 'vibrance', label: '自然饱和度', icon: '', cls: 'rainbow-stripes' },
+    { key: 'temperature', label: '色温', icon: '🌡' },
+    { key: 'tint', label: '色调', icon: '💧' },
+    { key: 'sharpness', label: '锐度', icon: '△' },
+    { key: 'definition', label: '清晰度', icon: '◎' },
+    { key: 'noise', label: '噪点消除', icon: '≋' },
+    { key: 'vignette', label: '晕影', icon: '◉' },
+    { key: 'opacity', label: '透明度', icon: '◌' },
+    { key: 'feather', label: '羽化', icon: '🪶' },
+  ];
+  let adjustSelKey = 'vibrance';
+  function adjustValueOf(layer, key) {
+    if (key === 'brightness') return Math.round(((layer.brightness == null ? 1 : layer.brightness) - 1) * 100);
+    if (key === 'contrast') return Math.round(((layer.contrast == null ? 1 : layer.contrast) - 1) * 100);
+    if (key === 'saturation') return Math.round(((layer.saturation == null ? 1 : layer.saturation) - 1) * 100);
+    if (key === 'opacity') return Math.round(((layer.opacity == null ? 1 : layer.opacity) - 1) * 100);
+    if (key === 'feather') return Math.round(layer.feather || 0);
+    return Math.round((layer.adjust && layer.adjust[key]) || 0);
+  }
+  function setAdjustValue(layer, key, v) {
+    const val = Math.max(-100, Math.min(100, Math.round(Number(v) || 0)));
+    if (key === 'brightness') layer.brightness = 1 + val / 100;
+    else if (key === 'contrast') layer.contrast = 1 + val / 100;
+    else if (key === 'saturation') layer.saturation = 1 + val / 100;
+    else if (key === 'opacity') layer.opacity = Math.max(0, Math.min(1, 1 + val / 100));
+    else if (key === 'feather') layer.feather = Math.max(0, val);
+    else { if (!layer.adjust) layer.adjust = {}; layer.adjust[key] = val; }
+    return adjustValueOf(layer, key);
+  }
+
   function renderLayerProps() {
     const box = $('layer-props');
     // 单击未播出的预案：参数只显示媒体名称/快捷键/播完动作，
@@ -5426,63 +5465,62 @@
     const audible = ['video', 'audio', 'playlist'].includes(layer.type);
     const cropable = ['video', 'image', 'playlist', 'pdf', 'web', 'color'].includes(layer.type);
     const volPct = Math.round((layer.volume == null ? 1 : layer.volume) * 100);
-    const effectRow = (key, label, min, max, val) =>
-      '<div class="pt-row"><span class="pt-label">' + label + '：</span>' +
-      '<input type="range" id="lp-' + key + '" min="' + min + '" max="' + max +
-        '" step="1" value="' + val + '">' +
-      '<input type="number" id="lp-' + key + '-num" min="' + min + '" max="' + max +
-        '" step="1" value="' + val + '"></div>';
-    const cropRow = (side, label) =>
-      '<div class="pt-row"><span class="pt-label">' + label + '：</span>' +
-      '<input type="range" id="lp-crop-' + side + '-range" min="0" max="1000" step="1" value="' +
-        Math.min(1000, layer.crop[side] || 0) + '">' +
-      '<input type="number" id="lp-crop-' + side + '" min="0" step="1" value="' +
-        (layer.crop[side] || 0) + '"></div>';
     let essential = '';
     if (layer.type === 'web') {
-      essential = '<div class="pt-row"><span class="pt-label">网址：</span>' +
-        '<input type="text" class="pt-url" id="lp-url" value="' +
+      essential = '<div class="pt-row"><span class="pt-label">网址</span>' +
+        '<input type="text" class="pt-url pt-capsule" id="lp-url" value="' +
         escapeHtml(layer.url || layer.src || '') + '" placeholder="https://"></div>';
     } else if (layer.type === 'color') {
-      essential = '<div class="pt-row"><span class="pt-label">颜色：</span>' +
+      essential = '<div class="pt-row"><span class="pt-label">颜色</span>' +
         '<input type="color" class="pt-color" id="lp-color" value="' + escapeHtml(layer.color) + '">' +
         '<input type="color" class="pt-color" id="lp-color2" value="' + escapeHtml(layer.color2 || '#000000') + '">' +
         '<label class="pt-check"><input type="checkbox" id="lp-gradient" ' +
           (layer.color2 ? 'checked' : '') + '>渐变</label></div>';
     } else if (layer.type === 'text' || (layer.type === 'widget' && layer.widgetKind === 'subtitle')) {
-      essential = '<div class="pt-row"><span class="pt-label">内容：</span>' +
-        '<input type="text" class="pt-url" id="lp-text" value="' + escapeHtml(layer.text || '') + '"></div>';
+      essential = '<div class="pt-row"><span class="pt-label">内容</span>' +
+        '<input type="text" class="pt-url pt-capsule" id="lp-text" value="' + escapeHtml(layer.text || '') + '"></div>';
     } else if (layer.type === 'widget' && layer.widgetKind === 'countdown') {
-      essential = '<div class="pt-row"><span class="pt-label">时长：</span>' +
-        '<input type="text" id="lp-countdown-hms" value="' + L.formatHms(layer.countdownSec) +
+      essential = '<div class="pt-row"><span class="pt-label">时长</span>' +
+        '<input type="text" class="pt-capsule" id="lp-countdown-hms" value="' + L.formatHms(layer.countdownSec) +
         '" placeholder="时:分:秒"></div>';
     } else if (layer.type === 'pdf') {
-      essential = '<div class="pt-row"><span class="pt-label">页码：</span>' +
-        '<input type="number" id="lp-pdf-page" min="1" step="1" value="' + layer.pdfPage + '"></div>';
+      essential = '<div class="pt-row"><span class="pt-label">页码</span>' +
+        '<input type="number" class="pt-capsule" id="lp-pdf-page" min="1" step="1" value="' + layer.pdfPage + '"></div>';
     } else if (layer.type === 'playlist') {
-      essential = '<div class="pt-row"><span class="pt-label">条目：</span><span>' +
+      essential = '<div class="pt-row"><span class="pt-label">条目</span><span>' +
         layer.items.length + ' 条</span></div>';
     }
     const trimDur = layer.type === 'video'
       ? (Number(layer.duration) || (layerProgress(state.previewScene, previewRenderer, layer) || {}).duration || 0) : 0;
     const trimNorm = L.normalizeTrim ? L.normalizeTrim(layer, trimDur) : { trimIn: layer.trimIn || 0, trimOut: layer.trimOut || 0 };
     const trimEnd = trimNorm.trimOut > 0 ? trimNorm.trimOut : trimDur;
+    const trimMedia = state.media.find((m) => m.id === layer.mediaId);
+    const trimThumb = trimMedia && trimMedia.thumbnail ? trimMedia.thumbnail : '';
     const trimHtml = layer.type === 'video'
-      ? '<div class="pt-trim"><div class="pt-row"><span class="pt-label">视频裁切：</span>' +
-        '<span class="pt-trim-time" id="lp-trim-time">' + formatSec(trimNorm.trimIn) + ' - ' +
-          (trimDur ? formatSec(trimEnd) : '--:--') + '</span>' +
-        '<button class="pt-reset-crop" id="lp-trim-reset" title="裁切清零">↺</button></div>' +
-        '<div class="pt-trim-track" id="lp-trim-track" data-duration="' + trimDur + '">' +
+      ? '<div class="pt-trim"><div class="pt-row pt-subhead">' +
+        '<span class="pt-subicon" aria-hidden="true">▭▶</span><span class="pt-subtitle">视频裁切</span>' +
+        '<span class="menu-spacer"></span>' +
+        '<button type="button" class="pt-restore-red" id="lp-trim-reset" title="裁切复原">复原</button></div>' +
+        '<div class="pt-trim-wrap">' +
+        '<button type="button" class="pt-trim-play" id="lp-trim-play" title="预览剪后那段" aria-label="预览剪后那段">▶</button>' +
+        '<div class="pt-trim-track" id="lp-trim-track" data-duration="' + trimDur + '"' +
+          (trimThumb ? ' style="background-image:url(&quot;' + trimThumb + '&quot;)"' : '') + '>' +
+        '<div class="pt-trim-dim left" id="lp-trim-dim-l"></div>' +
+        '<div class="pt-trim-dim right" id="lp-trim-dim-r"></div>' +
         '<div class="pt-trim-frame" id="lp-trim-frame" style="left:' +
           (trimDur ? trimNorm.trimIn / trimDur * 100 : 0) + '%;right:' +
           (trimDur ? Math.max(0, (trimDur - trimEnd) / trimDur * 100) : 0) + '%">' +
         '<span class="pt-trim-handle left" data-trim="in">‹</span>' +
-        '<span class="pt-trim-handle right" data-trim="out">›</span></div></div>' +
+        '<span class="pt-trim-playhead"></span>' +
+        '<span class="pt-trim-handle right" data-trim="out">›</span></div></div></div>' +
+        '<div class="pt-trim-hint">拖黄色两端 ‹ › 去头去尾 · 点播放预览剪后</div>' +
         '<div class="pt-row pt-trim-manual"><span>从</span>' +
-        '<input type="text" id="lp-trim-in" value="' + L.formatTrimTime(trimNorm.trimIn) + '" title="分:秒.百分秒">' +
-        '<span>到</span><input type="text" id="lp-trim-out" value="' +
-          (trimDur ? L.formatTrimTime(trimEnd) : '') + '" placeholder="结尾" title="分:秒.百分秒"></div>' +
-        '<div class="pt-trim-hint">黄框内播放，拖两边或手动输入去头去尾，画布实时看</div></div>'
+        '<input type="text" class="pt-capsule" id="lp-trim-in" value="' + L.formatTrimTime(trimNorm.trimIn) + '" title="分:秒.百分秒">' +
+        '<span>到</span><input type="text" class="pt-capsule" id="lp-trim-out" value="' +
+          (trimDur ? L.formatTrimTime(trimEnd) : '') + '" placeholder="结尾" title="分:秒.百分秒">' +
+        '<span class="pt-trim-after" id="lp-trim-after">剪后 ' +
+          (trimDur ? L.formatTrimTime(Math.max(0, trimEnd - trimNorm.trimIn)) : '--:--') + '</span>' +
+        '<span class="pt-trim-time hidden" id="lp-trim-time"></span></div></div>'
       : '';
     const propScene = selectedScene() ||
       state.scenes.find((sc) => sc.id === state.previewSceneId) || state.previewScene;
@@ -5500,23 +5538,23 @@
       : ('跳到 ' + (endTarget
           ? (endTargetIndex + 1) + ' · ' + endTarget.name : '未选预案'));
     const shortcutEndHtml =
-      '<div class="pt-row"><span class="pt-label">快捷键：</span>' +
-        '<span class="pt-shortcut-value" id="lp-shortcut-value">' +
+      '<div class="pt-row"><span class="pt-label">快捷键设置</span>' +
+        '<span class="pt-capsule pt-shortcut-value" id="lp-shortcut-value">' +
           escapeHtml(propScene.shortcut ? L.shortcutBadgeText(propScene) : '未设置') + '</span>' +
-        '<button class="pt-small-btn" id="lp-shortcut-set">快捷键设置</button>' +
+        '<button type="button" class="pt-small-btn pt-capsule-btn" id="lp-shortcut-set">设置</button>' +
         (propScene.shortcut
-          ? '<button class="pt-small-btn" id="lp-shortcut-clear">清除</button>' : '') +
+          ? '<button type="button" class="pt-small-btn pt-capsule-btn" id="lp-shortcut-clear">清除</button>' : '') +
       '</div>' +
-      '<div class="pt-row"><span class="pt-label">播完动作：</span>' +
-        '<select id="lp-end-action">' +
-          '<option value="loop"' + (endEa.type === 'loop' ? ' selected' : '') + '>循环播放</option>' +
+      '<div class="pt-row"><span class="pt-label">播完动作</span>' +
+        '<select class="pt-capsule" id="lp-end-action">' +
+          '<option value="loop"' + (endEa.type === 'loop' ? ' selected' : '') + '>↻ 循环</option>' +
           '<option value="freeze"' + (endEa.type === 'freeze' ? ' selected' : '') + '>播完定格</option>' +
           '<option value="next"' + (endEa.type === 'next' ? ' selected' : '') + '>切下一个预案</option>' +
           '<option value="goto"' + (endEa.type === 'goto' ? ' selected' : '') + '>跳到指定预案</option>' +
         '</select></div>' +
       (endEa.type === 'goto'
-        ? '<div class="pt-row"><span class="pt-label">跳到：</span>' +
-          '<select id="lp-end-target">' +
+        ? '<div class="pt-row"><span class="pt-label">跳到</span>' +
+          '<select class="pt-capsule" id="lp-end-target">' +
           state.scenes.map((sc, i) => '<option value="' + escapeHtml(sc.id) + '"' +
             (endEa.targetId === sc.id ? ' selected' : '') + '>' +
             (i + 1) + ' · ' + escapeHtml(sc.name) + '</option>').join('') +
@@ -5525,63 +5563,100 @@
         '<span class="pt-end-summary" id="lp-end-summary">' +
           escapeHtml((propIndex >= 0 ? (propIndex + 1) + ' · ' + propScene.name + '：' : '') + endSummary) +
         '</span></div>';
+    const cropCell = (side, label) =>
+      '<label class="pt-numcell"><span>' + label + '</span>' +
+      '<input type="number" id="lp-crop-' + side + '" min="0" step="1" value="' +
+      (layer.crop[side] || 0) + '"></label>';
+    const adjVal = (key) => adjustValueOf(layer, key);
+    const adjSel = ADJUST_ITEMS.find((it) => it.key === adjustSelKey) || ADJUST_ITEMS[8];
+    const adjSelVal = adjVal(adjSel.key);
+    const adjustHtml =
+      '<div class="pt-adjust"><div class="pt-row pt-subhead">' +
+      '<span class="pt-subicon pt-adjust-icon" aria-hidden="true">◉</span>' +
+      '<span class="pt-subtitle">调整</span><span class="menu-spacer"></span>' +
+      '<button type="button" class="pt-restore-red" id="lp-adjust-reset" title="调整复原">复原</button></div>' +
+      '<div class="pt-adjust-strip" id="lp-adjust-strip" role="listbox" aria-label="调整项目">' +
+      ADJUST_ITEMS.map((it) => {
+        const v = adjVal(it.key);
+        const sel = it.key === adjSel.key;
+        return '<button type="button" class="pt-adjust-item' + (sel ? ' selected' : '') +
+          (v !== 0 ? ' changed' : '') + '" data-adjust="' + it.key + '" role="option" aria-selected="' + sel + '">' +
+          '<span class="pt-adjust-circle' + (it.cls ? ' ' + it.cls : '') + '">' +
+          (sel ? (v > 0 ? '+' + v : String(v)) : it.icon) + '</span>' +
+          '<span class="pt-adjust-name">' + it.label + '</span>' +
+          '<span class="pt-adjust-val">' + (v > 0 ? '+' + v : String(v)) + '</span></button>';
+      }).join('') + '</div>' +
+      '<div class="pt-adjust-hint">← 左右滑 → 共 17 项 · 第 ' +
+        (ADJUST_ITEMS.indexOf(adjSel) + 1) + '/17 项 · 改过的圆圈变黄边</div>' +
+      '<div class="pt-adjust-pill" id="lp-adjust-pill">' + adjSel.label + ' ' +
+        (adjSelVal > 0 ? '+' + adjSelVal : String(adjSelVal)) + '</div>' +
+      '<div class="pt-ruler" id="lp-adjust-ruler" title="点哪到哪，滚轮微调" role="slider" aria-label="' +
+        adjSel.label + '" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="' + adjSelVal + '" tabindex="0">' +
+      '<span class="pt-ruler-center"></span>' +
+      '<span class="pt-ruler-dot" id="lp-adjust-dot" style="left:' +
+        ((adjSelVal + 100) / 2) + '%"></span></div>' +
+      '<div class="pt-ruler-scale"><span>-100</span><span>0</span><span>+100</span></div></div>';
     box.innerHTML =
       '<div class="param-target">' +
-      '<div class="pt-row"><span class="pt-label">媒体名称：</span>' +
-        '<span class="pt-name" title="' + escapeHtml(layer.name) + '">' +
+      '<div class="pt-row"><span class="pt-label">媒体名称</span>' +
+        '<span class="pt-capsule pt-name" title="' + escapeHtml(layer.name) + '">' +
           escapeHtml(layer.name) + '</span>' +
-        '<button class="pt-lock' + (layer.locked ? ' locked' : '') + '" id="lp-locked" title="' +
+        '<button type="button" class="pt-lock' + (layer.locked ? ' locked' : '') + '" id="lp-locked" title="' +
           (layer.locked ? '解锁图层' : '锁定图层') + '">' + (layer.locked ? '🔒' : '🔓') + '</button></div>' +
       shortcutEndHtml +
+      '<div class="pt-divider"></div>' +
       '<div class="pt-section">基础参数</div>' +
       essential +
       (timed
-        ? '<div class="pt-row"><label class="pt-check">' +
-            '<input type="checkbox" id="lp-continue" ' +
-            (layer.restartOnTake === false ? 'checked' : '') + '>延续进度</label></div>' +
-          '<div class="pt-row"><span class="pt-label">播放模式：</span>' +
-            '<select id="lp-play-mode">' +
+        ? '<div class="pt-row"><span class="pt-label">延续进度</span>' +
+            '<label class="pt-switch"><input type="checkbox" id="lp-continue" ' +
+            (layer.restartOnTake === false ? 'checked' : '') + '><span></span></label>' +
+            '<span class="pt-switch-state">' + (layer.restartOnTake === false ? '开' : '关') + '</span></div>' +
+          '<div class="pt-row"><span class="pt-label">播放模式</span>' +
+            '<select class="pt-capsule" id="lp-play-mode">' +
             optionsHtml(PLAY_MODES, PLAY_MODE_LABEL, layer.playMode) + '</select></div>'
         : '') +
       (audible
-        ? '<div class="pt-row"><span class="pt-label">音量调节：</span>' +
-            '<button class="pt-speaker' + (layer.muted ? ' muted' : '') + '" id="lp-sound-toggle" title="' +
+        ? '<div class="pt-row"><span class="pt-label">音量</span>' +
+            '<div class="pt-volume-capsule" id="lp-volume-capsule" title="拖动调音量，点喇叭静音">' +
+            '<button type="button" class="pt-speaker' + (layer.muted ? ' muted' : '') + '" id="lp-sound-toggle" title="' +
               (layer.muted ? '静音，点此设为主声音' : '有声，点此静音') + '">' +
               (layer.muted ? '🔇' : '🔊') + '</button>' +
-            '<input type="range" id="lp-volume" min="0" max="100" step="1" value="' +
+            '<div class="pt-volume-fill" id="lp-volume-fill" style="width:' +
+              (layer.muted ? 0 : volPct) + '%"></div></div>' +
+            '<input type="number" class="pt-vol-num" id="lp-volume-num" min="0" max="100" step="1" value="' +
               (layer.muted ? 0 : volPct) + '">' +
-            '<input type="number" id="lp-volume-num" min="0" max="100" step="1" value="' +
+            '<input type="range" class="hidden" id="lp-volume" min="0" max="100" step="1" value="' +
               (layer.muted ? 0 : volPct) + '"></div>'
         : '') +
-      trimHtml +
-      '<div class="pt-row"><span class="pt-label">位置：</span><span class="pt-xy">' +
-        '<span>X</span><input type="number" id="lp-x" value="' + Math.round(layer.x) + '">' +
-        '<span>Y</span><input type="number" id="lp-y" value="' + Math.round(layer.y) + '"></span></div>' +
-      '<div class="pt-row"><span class="pt-label">大小：</span><span class="pt-xy">' +
-        '<span>W</span><input type="number" id="lp-w" value="' + Math.round(layer.width) + '">' +
-        '<span>H</span><input type="number" id="lp-h" value="' + Math.round(layer.height) + '"></span></div>' +
-      '<div class="pt-section">画面</div>' +
-      '<div class="pt-row"><label class="pt-check">' +
-        '<input type="checkbox" id="lp-alpha" ' +
-        (layer.alphaEnabled !== false ? 'checked' : '') + '>启用文件透明通道</label></div>' +
-      '<div class="pt-row"><span class="pt-label">旋转：</span>' +
-        '<input type="number" id="lp-rotation" min="-180" max="180" step="1" value="' +
-          layer.rotation + '"><span>度</span></div>' +
+      '<div class="pt-row"><span class="pt-label">位置</span><span class="pt-xy">' +
+        '<label class="pt-numcell"><span>X</span><input type="number" id="lp-x" value="' + Math.round(layer.x) + '"></label>' +
+        '<label class="pt-numcell"><span>Y</span><input type="number" id="lp-y" value="' + Math.round(layer.y) + '"></label></span></div>' +
+      '<div class="pt-row"><span class="pt-label">大小</span><span class="pt-xy">' +
+        '<label class="pt-numcell"><span>W</span><input type="number" id="lp-w" value="' + Math.round(layer.width) + '"></label>' +
+        '<label class="pt-numcell"><span>H</span><input type="number" id="lp-h" value="' + Math.round(layer.height) + '"></label></span></div>' +
+      '<div class="pt-row"><span class="pt-label">文件透明通道</span>' +
+        '<label class="pt-switch"><input type="checkbox" id="lp-alpha" ' +
+        (layer.alphaEnabled !== false ? 'checked' : '') + '><span></span></label>' +
+        '<span class="pt-switch-state">' + (layer.alphaEnabled !== false ? '开' : '关') + '</span></div>' +
+      '<div class="pt-row"><span class="pt-label">旋转</span>' +
+        '<input type="range" class="pt-rotation-range" id="lp-rotation-range" min="-180" max="180" step="1" value="' +
+          layer.rotation + '" title="拖动旋转，中间是 0 度">' +
+        '<span class="pt-rotation-val"><input type="number" id="lp-rotation" min="-180" max="180" step="1" value="' +
+          layer.rotation + '">°</span></div>' +
       (cropable
-        ? '<div class="pt-row"><span class="pt-label">裁剪：</span>' +
-            '<label class="pt-check"><input type="checkbox" id="lp-stretch" ' +
-            (layer.fit === 'fill' ? 'checked' : '') + '>拉伸</label>' +
-            '<button class="pt-reset-crop" id="lp-crop-reset" title="裁剪清零">↺</button></div>' +
-          cropRow('top', '上') + cropRow('bottom', '下') +
-          cropRow('left', '左') + cropRow('right', '右')
+        ? '<div class="pt-row"><span class="pt-label">裁剪 / 拉伸</span>' +
+            '<label class="pt-switch pt-switch-small"><input type="checkbox" id="lp-stretch" ' +
+            (layer.fit === 'fill' ? 'checked' : '') + '><span></span></label><span>拉伸</span>' +
+            '<span class="menu-spacer"></span>' +
+            '<button type="button" class="pt-reset-crop" id="lp-crop-reset" title="裁剪清零">↺</button></div>' +
+          '<div class="pt-row"><span class="pt-label"></span><span class="pt-crop-grid">' +
+          cropCell('top', '上') + cropCell('bottom', '下') +
+          cropCell('left', '左') + cropCell('right', '右') + '</span></div>'
         : '') +
-      '<div class="pt-section">效果设置</div>' +
-      effectRow('opacity', '透明度', 0, 100, Math.round(layer.opacity * 100)) +
-      effectRow('brightness', '亮度', -100, 100, Math.round((layer.brightness - 1) * 100)) +
-      effectRow('feather', '羽化', 0, 100, Math.round(layer.feather || 0)) +
-      effectRow('contrast', '对比度', -100, 100, Math.round((layer.contrast - 1) * 100)) +
-      effectRow('saturation', '饱和度', -100, 100, Math.round((layer.saturation - 1) * 100)) +
-      '<button class="pt-restore" id="lp-restore">还原设置</button>' +
+      trimHtml +
+      '<div class="pt-divider"></div>' +
+      adjustHtml +
       '</div>';
 
     const update = () => { renderMonitors(); touch(); };
@@ -5593,6 +5668,14 @@
     bindNum('lp-x', 'x'); bindNum('lp-y', 'y');
     bindNum('lp-w', 'width', 10); bindNum('lp-h', 'height', 10);
     bindNum('lp-rotation', 'rotation');
+    on('lp-rotation-range', 'input', (e) => {
+      layer.rotation = Number(e.target.value) || 0;
+      const n = $('lp-rotation'); if (n) n.value = layer.rotation;
+      update();
+    });
+    on('lp-rotation', 'input', (e) => {
+      const r = $('lp-rotation-range'); if (r) r.value = e.target.value;
+    });
     // 清单163 视频裁切：黄框线拖头尾，无小图，画布实时预览
     (() => {
       const track = $('lp-trim-track'); if (!track) return;
@@ -5604,6 +5687,11 @@
         const end = n.trimOut > 0 ? n.trimOut : dur;
         if (frame && dur > 0) { frame.style.left = (n.trimIn / dur * 100) + '%'; frame.style.right = (Math.max(0, dur - end) / dur * 100) + '%'; }
         if (label) label.textContent = L.formatTrimTime(n.trimIn) + ' - ' + (dur ? L.formatTrimTime(end) : '--:--');
+        const dimL = $('lp-trim-dim-l'), dimR = $('lp-trim-dim-r');
+        if (dimL && dur > 0) dimL.style.width = (n.trimIn / dur * 100) + '%';
+        if (dimR && dur > 0) dimR.style.width = (Math.max(0, (dur - end) / dur * 100)) + '%';
+        const after = $('lp-trim-after');
+        if (after) after.textContent = '剪后 ' + (dur ? L.formatTrimTime(Math.max(0, end - n.trimIn)) : '--:--');
         const ii = $('lp-trim-in'), oo = $('lp-trim-out');
         if (ii && document.activeElement !== ii) ii.value = L.formatTrimTime(n.trimIn);
         if (oo && document.activeElement !== oo) oo.value = dur ? L.formatTrimTime(end) : '';
@@ -5640,7 +5728,17 @@
         applyTrim(which, sec); paint();
       });
       manual('lp-trim-in', 'in'); manual('lp-trim-out', 'out');
-      on('lp-trim-reset', 'click', () => { srcLayer.trimIn = 0; srcLayer.trimOut = 0; layer.trimIn = 0; layer.trimOut = 0; paint(); update(); pushProgram(false); });
+      on('lp-trim-reset', 'click', () => { srcLayer.trimIn = 0; srcLayer.trimOut = 0; layer.trimIn = 0; layer.trimOut = 0;
+        if (state.programSnapshot) state.programSnapshot.layers.forEach((l) => {
+          if (l.id === srcLayer.id || l.cloneOf === srcLayer.id || l.id === layer.id) { l.trimIn = 0; l.trimOut = 0; } });
+        paint(); update(); pushProgram(false); setStatus('视频裁切已复原。'); });
+      on('lp-trim-play', 'click', () => {
+        const n = paint();
+        srcLayer.playing = true; layer.playing = true;
+        seekLayerByFraction(state.settings.realtime ? 'program' : 'preview',
+          srcLayer, dur ? n.trimIn / dur : 0);
+        renderMonitors(); if (state.settings.realtime) pushProgram(false);
+      });
       paint();
     })();
     bindNum('lp-pdf-page', 'pdfPage', 1);
@@ -5676,7 +5774,9 @@
     on('lp-end-target', 'change', (e) => {
       setCanvasLayerEndAction(layer, 'goto', e.target.value);
     });
-    on('lp-continue', 'change', (e) => { layer.restartOnTake = !e.target.checked; touch(); });
+    on('lp-continue', 'change', (e) => { layer.restartOnTake = !e.target.checked;
+      const st = e.target.closest('.pt-row').querySelector('.pt-switch-state');
+      if (st) st.textContent = e.target.checked ? '开' : '关'; touch(); });
     on('lp-play-mode', 'change', (e) => {
       layer.playMode = e.target.value;
       layer.loop = layer.playMode === 'loop';
@@ -5701,11 +5801,34 @@
       const r = $('lp-volume'), n = $('lp-volume-num');
       if (r) r.value = layer.muted ? 0 : v;
       if (n && document.activeElement !== n) n.value = layer.muted ? 0 : v;
+      const fill = $('lp-volume-fill');
+      if (fill) fill.style.width = (layer.muted ? 0 : v) + '%';
       update();
     };
     on('lp-volume', 'input', (e) => setVolume(e.target.value));
     on('lp-volume-num', 'input', (e) => setVolume(e.target.value));
-    on('lp-alpha', 'change', (e) => { layer.alphaEnabled = e.target.checked; update(); });
+    (() => {
+      const cap = $('lp-volume-capsule'); if (!cap) return;
+      const fromEvent = (e) => {
+        const r = cap.getBoundingClientRect();
+        setVolume(Math.round(Math.max(0, Math.min(1,
+          (e.clientX - r.left) / Math.max(1, r.width))) * 100));
+      };
+      cap.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('#lp-sound-toggle')) return;
+        e.preventDefault();
+        try { cap.setPointerCapture(e.pointerId); } catch (_e) {}
+        fromEvent(e);
+        const move = (ev) => { if (ev.buttons) fromEvent(ev); };
+        const up = () => { cap.removeEventListener('pointermove', move);
+          cap.removeEventListener('pointerup', up); touch(); };
+        cap.addEventListener('pointermove', move);
+        cap.addEventListener('pointerup', up);
+      });
+    })();
+    on('lp-alpha', 'change', (e) => { layer.alphaEnabled = e.target.checked;
+      const st = e.target.closest('.pt-row').querySelector('.pt-switch-state');
+      if (st) st.textContent = e.target.checked ? '开' : '关'; update(); });
     on('lp-stretch', 'change', (e) => {
       layer.fit = e.target.checked ? 'fill' : 'contain';
       layer.fitManual = true;
@@ -5728,24 +5851,80 @@
       on('lp-crop-' + side, 'input', (e) => apply(e.target.value));
       on('lp-crop-' + side + '-range', 'input', (e) => apply(e.target.value));
     });
-    const bindEffect = (key, apply) => {
-      const sync = (value) => {
-        const v = Number(value);
-        if (!Number.isFinite(v)) return;
-        apply(v);
-        const r = $('lp-' + key), n = $('lp-' + key + '-num');
-        if (r) r.value = v;
-        if (n && document.activeElement !== n) n.value = v;
-        update();
+    // 苹果式调整：点圆圈居中选中，刻度点哪到哪 + 滚轮微调
+    (() => {
+      const strip = $('lp-adjust-strip');
+      const ruler = $('lp-adjust-ruler');
+      if (!strip || !ruler) return;
+      const selBtn = strip.querySelector('.pt-adjust-item.selected');
+      if (selBtn) {
+        // 只横向滚圆圈排，不带动整个参数面板
+        const sr = strip.getBoundingClientRect();
+        const br = selBtn.getBoundingClientRect();
+        strip.scrollLeft += (br.left - sr.left) - (strip.clientWidth - br.width) / 2;
+      }
+      strip.querySelectorAll('.pt-adjust-item').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          adjustSelKey = btn.dataset.adjust;
+          renderLayerProps();
+        });
+      });
+      const paintAdjust = () => {
+        const v = adjustValueOf(layer, adjustSelKey);
+        const item = ADJUST_ITEMS.find((it) => it.key === adjustSelKey);
+        const dot = $('lp-adjust-dot');
+        if (dot) dot.style.left = ((v + 100) / 2) + '%';
+        const pill = $('lp-adjust-pill');
+        if (pill && item) pill.textContent = item.label + ' ' + (v > 0 ? '+' + v : String(v));
+        ruler.setAttribute('aria-valuenow', String(v));
+        const btn = strip.querySelector('[data-adjust="' + adjustSelKey + '"]');
+        if (btn) {
+          btn.classList.toggle('changed', v !== 0);
+          const circle = btn.querySelector('.pt-adjust-circle');
+          if (circle) circle.textContent = v > 0 ? '+' + v : String(v);
+          const val = btn.querySelector('.pt-adjust-val');
+          if (val) val.textContent = v > 0 ? '+' + v : String(v);
+        }
       };
-      on('lp-' + key, 'input', (e) => sync(e.target.value));
-      on('lp-' + key + '-num', 'input', (e) => sync(e.target.value));
-    };
-    bindEffect('opacity', (v) => { layer.opacity = Math.max(0, Math.min(100, v)) / 100; });
-    bindEffect('brightness', (v) => { layer.brightness = 1 + v / 100; });
-    bindEffect('feather', (v) => { layer.feather = Math.max(0, Math.min(100, v)); });
-    bindEffect('contrast', (v) => { layer.contrast = 1 + v / 100; });
-    bindEffect('saturation', (v) => { layer.saturation = 1 + v / 100; });
+      const applyFromEvent = (e) => {
+        const r = ruler.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+        setAdjustValue(layer, adjustSelKey, Math.round(frac * 200 - 100));
+        paintAdjust(); update();
+      };
+      ruler.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        try { ruler.setPointerCapture(e.pointerId); } catch (_e) {}
+        applyFromEvent(e);
+        const move = (ev) => { if (ev.buttons) applyFromEvent(ev); };
+        const up = () => {
+          ruler.removeEventListener('pointermove', move);
+          ruler.removeEventListener('pointerup', up);
+          touch();
+        };
+        ruler.addEventListener('pointermove', move);
+        ruler.addEventListener('pointerup', up);
+      });
+      ruler.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const step = e.deltaY < 0 ? 1 : -1;
+        setAdjustValue(layer, adjustSelKey,
+          adjustValueOf(layer, adjustSelKey) + step * (e.shiftKey ? 10 : 1));
+        paintAdjust(); update();
+      }, { passive: false });
+      ruler.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        setAdjustValue(layer, adjustSelKey,
+          adjustValueOf(layer, adjustSelKey) + (e.key === 'ArrowRight' ? 1 : -1));
+        paintAdjust(); update();
+      });
+    })();
+    on('lp-adjust-reset', 'click', () => {
+      ADJUST_ITEMS.forEach((it) => setAdjustValue(layer, it.key, 0));
+      renderLayerProps(); update();
+      setStatus('调整已复原。');
+    });
     on('lp-url', 'change', (e) => {
       const url = L.normalizeWebUrl(e.target.value);
       if (!url) { showToast('网址不对，填 http:// 或 https:// 开头的地址'); e.target.value = layer.url || ''; return; }
@@ -5770,18 +5949,6 @@
       };
       ['lp-color', 'lp-color2', 'lp-gradient'].forEach((id) => on(id, 'input', applyColor));
     }
-    on('lp-restore', 'click', () => {
-      layer.opacity = 1; layer.brightness = 1; layer.contrast = 1;
-      layer.saturation = 1; layer.feather = 0; layer.rotation = 0;
-      layer.alphaEnabled = true; layer.fit = 'fill'; layer.fitManual = false;
-      layer.keepAspect = false;
-      layer.crop = { left: 0, top: 0, right: 0, bottom: 0 };
-      layer.volume = 1; layer.playMode = 'loop'; layer.loop = true;
-      layer.restartOnTake = true;
-      if (layer.type !== 'audio') L.setLayerEndAction(layer, 'loop');
-      renderPresets(); renderLayerProps(); update();
-      setStatus('已还原设置。');
-    });
   }
   function deleteSelectedLayer() {
     if (blackoutEditBlocked()) return;
@@ -7187,14 +7354,25 @@
       row.dataset.layerId = layer.id;
       row.innerHTML =
         '<button class="vp-toggle" title="播放 / 暂停这一路">⏸</button>' +
+        '<span class="vp-bar"><input type="range" class="vp-seek" min="0" max="100" step="0.1" value="0" title="拖动跳转这个视频">' +
         '<span class="vp-name" title="' + escapeHtml(layer.name) + '"><b>' +
           escapeHtml(layer.name) + '</b><span class="vp-sound-state"></span></span>' +
-        '<input type="range" class="vp-seek" min="0" max="100" step="0.1" value="0" title="拖动跳转这个视频">' +
-        '<span class="vp-time"><span class="vp-current">00:00 / 00:00</span>' +
-          '<span class="vp-count">倒数 -00:00</span></span>' +
-        '<span class="vp-volume"><button class="vp-speaker" title="点喇叭切换有声/静音">🔊</button>' +
-          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="音量大小">' +
+        '<span class="vp-time"><span class="vp-current">00:00 / 00:00</span> ' +
+          '<span class="vp-count">倒数 -00:00</span></span></span>' +
+        '<span class="vp-volume"><button class="vp-speaker" title="点喇叭静音/有声">🔊</button>' +
+          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="拖动调音量">' +
           '<span class="vp-vol-num">100</span></span>';
+      // 鼠标放进度条上，对应视频亮框（不用点，不误触进度）
+      row.addEventListener('mouseenter', () => {
+        document.querySelectorAll('#preview-stage [data-layer-id="' + layer.id + '"]')
+          .forEach((el) => el.classList.add('hover-highlight'));
+        row.classList.add('hover');
+      });
+      row.addEventListener('mouseleave', () => {
+        document.querySelectorAll('#preview-stage .hover-highlight')
+          .forEach((el) => el.classList.remove('hover-highlight'));
+        row.classList.remove('hover');
+      });
       row.querySelector('.vp-seek').addEventListener('input', (e) => {
         const cur = state.previewScene.layers.find((l) => l.id === layer.id);
         seekLayerByFraction('canvas', cur || layer, Number(e.target.value) / 100);
@@ -7383,6 +7561,9 @@
         const color = PROG_COLORS[L.progressColor(p.remaining)];
         input.style.accentColor = color;
         input.dataset.color = L.progressColor(p.remaining);
+        const pct = p.duration ? Math.max(0, Math.min(100, p.current / p.duration * 100)) : 0;
+        input.style.background = 'linear-gradient(to right, rgba(48,209,88,.45) 0 ' +
+          pct + '%, #2c2c2e ' + pct + '% 100%)';
         row.querySelector('.vp-current').textContent =
           formatSec(p.current) + ' / ' + formatSec(p.duration);
         const count = row.querySelector('.vp-count');
@@ -7763,10 +7944,14 @@
   /* v0.20.3 输出音柱：浏览器核心/音乐用 WebAudio 分析节目
      媒体元素（captureStream 不改出声路线）；MPV 电平由主进程
      astats 推送。取两者最大值，峰值白线慢落。 */
-  let meterLevel = 0; let meterPeak = 0; let mpvMeterLevel = 0;
+  let meterLevel = { l: 0, r: 0 }; let meterPeak = { l: 0, r: 0 };
+  let mpvMeterLevel = { l: 0, r: 0 };
   let mpvMeterAt = 0;
   if (api && api.onAudioLevel) api.onAudioLevel((level) => {
-    mpvMeterLevel = Math.max(0, Math.min(1, Number(level) || 0));
+    const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+    mpvMeterLevel = (level && typeof level === 'object')
+      ? { l: clamp01(level.l), r: clamp01(level.r) }
+      : { l: clamp01(level), r: clamp01(level) };
     mpvMeterAt = Date.now();
   });
   const meterTaps = new WeakMap();
@@ -7780,17 +7965,23 @@
       const stream = el.captureStream();
       if (!stream.getAudioTracks().length) return null;
       const src = meterCtx.createMediaStreamSource(stream);
-      const analyser = meterCtx.createAnalyser();
-      analyser.fftSize = 512;
-      src.connect(analyser); // 只分析，不接扬声器，不重复出声
-      const tap = { analyser, data: new Uint8Array(analyser.fftSize) };
+      // 分左右声道分析，只分析不接扬声器，不重复出声
+      const splitter = meterCtx.createChannelSplitter(2);
+      src.connect(splitter);
+      const mk = () => { const a = meterCtx.createAnalyser(); a.fftSize = 512; return a; };
+      const analyserL = mk(); const analyserR = mk();
+      splitter.connect(analyserL, 0);
+      try { splitter.connect(analyserR, 1); } catch (_e) { splitter.connect(analyserR, 0); }
+      const tap = { analyserL, analyserR,
+        dataL: new Uint8Array(analyserL.fftSize),
+        dataR: new Uint8Array(analyserR.fftSize) };
       meterTaps.set(el, tap);
       return tap;
     } catch (_e) { return null; }
   }
   function browserMeterLevel() {
-    if (state.blackout || state.programPaused) return 0;
-    let level = 0;
+    if (state.blackout || state.programPaused) return { l: 0, r: 0 };
+    const level = { l: 0, r: 0 };
     const layers = (state.programSnapshot && state.programSnapshot.layers) || [];
     layers.forEach((layer) => {
       if (!layer.visible || !layer.playing || layer.muted) return;
@@ -7803,34 +7994,46 @@
       if (!el || el.paused || el.ended) return;
       const tap = tapMeterElement(el);
       if (!tap) return;
-      tap.analyser.getByteTimeDomainData(tap.data);
-      let sum = 0;
-      for (let i = 0; i < tap.data.length; i += 1) {
-        const v = (tap.data[i] - 128) / 128; sum += v * v;
-      }
-      const rms = Math.sqrt(sum / tap.data.length);
       const vol = (layer.volume == null ? 1 : layer.volume) *
         ((state.settings.outputVolume == null ? 80
           : state.settings.outputVolume) / 100);
-      // captureStream 可能已含元素音量，再乘会偏小；取不乘与乘后较大者封顶
-      level = Math.max(level, Math.min(1, rms * 2.2 * Math.max(vol, 0.35)));
+      const chan = (analyser, data) => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          const v = (data[i] - 128) / 128; sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        return Math.min(1, rms * 2.2 * Math.max(vol, 0.35));
+      };
+      level.l = Math.max(level.l, chan(tap.analyserL, tap.dataL));
+      level.r = Math.max(level.r, chan(tap.analyserR, tap.dataR));
     });
     return level;
   }
   setInterval(() => {
-    const fill = $('audio-meter-fill'); const peak = $('audio-meter-peak');
-    if (!fill) return;
-    const mpv = Date.now() - mpvMeterAt < 600 ? mpvMeterLevel : 0;
-    const target = Math.max(browserMeterLevel(), mpv);
-    meterLevel = target > meterLevel ? target
-      : Math.max(target, meterLevel - 0.06);
-    meterPeak = Math.max(meterLevel, meterPeak - 0.008);
-    fill.style.height = Math.round(meterLevel * 100) + '%';
-    fill.dataset.level = meterLevel.toFixed(3);
-    if (peak) {
-      peak.style.bottom = Math.round(meterPeak * 100) + '%';
-      peak.style.opacity = meterPeak > 0.02 ? '0.9' : '0';
-    }
+    const fillL = $('audio-meter-fill'); if (!fillL) return;
+    const browser = browserMeterLevel();
+    const mpv = Date.now() - mpvMeterAt < 600 ? mpvMeterLevel : { l: 0, r: 0 };
+    ['l', 'r'].forEach((ch) => {
+      const target = Math.max(browser[ch], mpv[ch]);
+      meterLevel[ch] = target > meterLevel[ch] ? target
+        : Math.max(target, meterLevel[ch] - 0.06);
+      meterPeak[ch] = Math.max(meterLevel[ch], meterPeak[ch] - 0.008);
+      const fill = ch === 'l' ? fillL : $('audio-meter-fill-r');
+      const peak = ch === 'l' ? $('audio-meter-peak') : $('audio-meter-peak-r');
+      if (fill) {
+        fill.style.height = Math.round(meterLevel[ch] * 100) + '%';
+        fill.dataset.level = meterLevel[ch].toFixed(3);
+      }
+      if (peak) {
+        peak.style.bottom = Math.round(meterPeak[ch] * 100) + '%';
+        peak.style.opacity = meterPeak[ch] > 0.02 ? '0.9' : '0';
+      }
+    });
+    const meter = $('audio-meter');
+    if (meter) meter.setAttribute('aria-valuenow',
+      String(Math.round(Math.max(meterLevel.l, meterLevel.r) * 100)));
   }, 80);
   if ($('btn-layout-menu')) $('btn-layout-menu').addEventListener('click', (e) => {
     e.stopPropagation();

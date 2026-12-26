@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.4');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.6');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -312,7 +312,7 @@ async function main() {
         !document.getElementById('mon-prev') &&
         !document.getElementById('mon-next'),
       onlyParamsTab: [...document.querySelectorAll('#module-params .param-tab')]
-        .map((t) => t.textContent.trim()).join('|') === '▦ 参数设置',
+        .map((t) => t.textContent.trim()).join('|') === '参数设置',
       noTopInsert: !document.getElementById('btn-insert-text') &&
         !document.getElementById('btn-insert-subtitle') &&
         !document.getElementById('btn-insert-clock') &&
@@ -372,8 +372,8 @@ async function main() {
     JSON.stringify(merged));
   check('画布黑色提示框已去掉', merged.noEmptyHint === true);
   check('画布进度条与 transport 一行', merged.seekInTransport === true);
-  check('画布标题只写画布（清单75）',
-    merged.canvasTitle === '画布' && merged.noCanvasName, JSON.stringify(merged));
+  check('画布标题只留图标（v0.20.6）',
+    merged.canvasTitle === '▦' && merged.noCanvasName, JSON.stringify(merged));
   check('顶栏网格/文件夹/保存/撤销重做图标已删（清单76）',
     merged.noTopIcons === true, JSON.stringify(merged));
   check('播出按钮已删默认自动播出（清单78）', merged.noBroadcastBtn === true);
@@ -1908,13 +1908,13 @@ async function main() {
     return { x: r.left + Math.min(60, r.width / 2), y: r.top + r.height / 2, top: lr.top }; })()`);
   await js(`document.getElementById('context-menu').classList.add('hidden')`);
   await sleep(300);
-  await dragAt(labelPos.x, labelPos.y, 30, 140);
+  await dragAt(labelPos.x, labelPos.y, 30, -120);
   await sleep(500);
   const movedTop = await js(`document.querySelector(
     '#preview-stage .stage-audio-label')
     .closest('.stage-layer').getBoundingClientRect().top`);
   check('拖音乐图层名字可移动图层（清单86）',
-    movedTop > labelPos.top + 20,
+    movedTop < labelPos.top - 20,
     'top ' + Math.round(labelPos.top) + '->' + Math.round(movedTop));
   // 音量改45 -> 切B(70) -> 回A(45)
   await js(`(() => { const el = document.getElementById('volume-slider');
@@ -2187,12 +2187,13 @@ async function main() {
     const clip = echo.querySelector('.echo-clip').getBoundingClientRect();
     return { ok: true, lr, clipRatio: clip.width / clip.height,
       layoutRatio: lr.width / lr.height,
-      echoName: echo.querySelector('.echo-label').textContent,
+      echoName: (echo.querySelector('.echo-label') || {}).textContent || '',
+      echoNoLabel: !echo.querySelector('.echo-label'),
       boxName: box.textContent };
   })()`);
   check('回显按实际舞台形状、框给回画布（清单104/106）',
     chain104.ok && Math.abs(chain104.clipRatio - chain104.layoutRatio) < 0.05 &&
-    chain104.boxName.includes(chain104.echoName), JSON.stringify(chain104));
+    chain104.echoNoLabel && chain104.boxName.length > 0, JSON.stringify(chain104));
   // 107 暂停后点预案播出自动播放
   vc = await cardCenter('v11-a');
   await dblClickAt(vc.x, vc.y);
@@ -2699,7 +2700,7 @@ async function main() {
       drag: getComputedStyle(document.querySelector('.top-row')).webkitAppRegion };
   })()`);
   check('设置菜单只留设置删预案窗口菜单（清单131/135）',
-    JSON.stringify(v17.menus) === JSON.stringify(['文件','设置']) &&
+    JSON.stringify(v17.menus) === JSON.stringify(['▭ 文件','⚙ 设置']) &&
     v17.drop.length === 0 && v17.settingsOpen, JSON.stringify(v17));
   check('参数无折叠输出亮度对比度上标题行删重复行（清单132/136）',
     v17.details === 0 && v17.brightInTitle && v17.contrastInTitle && !v17.statsRow,
@@ -2782,7 +2783,9 @@ async function main() {
     return {
       propsText: props.textContent,
       presetPropsHidden: document.querySelector('.preset-props').classList.contains('hidden'),
-      hasFeather: !!document.getElementById('lp-feather'),
+      hasFeather: !!document.querySelector('[data-adjust="feather"]'),
+      adjustCount: document.querySelectorAll('.pt-adjust-item').length,
+      hasRuler: !!document.getElementById('lp-adjust-ruler'),
       hasAlpha: !!document.getElementById('lp-alpha'),
       hasContinue: !!document.getElementById('lp-continue'),
       masterText: master ? master.textContent.trim() : '',
@@ -2814,10 +2817,12 @@ async function main() {
       webPointer: frame && getComputedStyle(frame).pointerEvents,
     };
   })()`);
-  check('参数照目标图无多余（清单139）',
+  check('参数苹果风基础+裁切+调整17项（v0.20.6）',
     ui18.presetPropsHidden && ui18.hasFeather && ui18.hasAlpha && ui18.hasContinue &&
-    ui18.propsText.includes('基础参数') && ui18.propsText.includes('画面') &&
-    ui18.propsText.includes('效果设置') && ui18.propsText.includes('还原设置') &&
+    ui18.propsText.includes('基础参数') && ui18.propsText.includes('视频裁切') &&
+    ui18.propsText.includes('调整') && ui18.propsText.includes('复原') &&
+    ui18.adjustCount === 17 && ui18.hasRuler &&
+    !ui18.propsText.includes('效果设置') &&
     !ui18.propsText.includes('保存预案') && !ui18.propsText.includes('淡入') &&
     !ui18.propsText.includes('时间裁剪') &&
     !ui18.propsText.includes('层级调整') && ui18.hasShortcutSet &&
@@ -2836,8 +2841,8 @@ async function main() {
     JSON.stringify(ui18));
   check('参数全部改小不溢出（清单153）',
     ui18.paramOverflow.scrollW <= ui18.paramOverflow.clientW + 1 &&
-    parseFloat(ui18.paramOverflow.font) <= 11.5 &&
-    ui18.paramOverflow.rowH <= 26, JSON.stringify(ui18.paramOverflow));
+    parseFloat(ui18.paramOverflow.font) <= 13.5 &&
+    ui18.paramOverflow.rowH <= 46, JSON.stringify(ui18.paramOverflow));
   check('网页图层上画布不抢拖动（清单146）',
     ui18.webSrc === 'https://example.com' && ui18.webPointer === 'none',
     JSON.stringify(ui18));
@@ -2846,13 +2851,13 @@ async function main() {
     const mon = document.getElementById('program-monitor');
     const mr = meter && meter.getBoundingClientRect();
     const pr = mon && mon.getBoundingClientRect();
-    return { meter: !!meter, fill: !!document.getElementById('audio-meter-fill'),
+    return { meter: !!meter, fill: !!document.getElementById('audio-meter-fill') && !!document.getElementById('audio-meter-fill-r'),
       meterRight: !!(mr && pr && mr.left >= pr.right - 2),
       closeModal: !!document.getElementById('close-modal'),
       closeBtns: ['btn-close-save','btn-close-discard','btn-close-cancel']
         .every((id) => !!document.getElementById(id)) };
   })()`);
-  check('输出最右边音柱+关软件保存弹窗（v0.20.3）',
+  check('输出最右边左右声道音柱+关软件保存弹窗（v0.20.6）',
     v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
     v203.closeBtns, JSON.stringify(v203));
   await shot('01-v0.20.3输出音柱无预案倒数.png');
@@ -2872,7 +2877,7 @@ async function main() {
     presetOnly.text.includes('快捷键') &&
     presetOnly.text.includes('播完动作') &&
     !presetOnly.text.includes('基础参数') &&
-    !presetOnly.text.includes('效果设置'), JSON.stringify(presetOnly));
+    !presetOnly.text.includes('调整'), JSON.stringify(presetOnly));
   await js(`(() => { const s = document.getElementById('lp-end-action');
     s.value = 'freeze'; s.dispatchEvent(new Event('change', { bubbles: true }));
     return true; })()`);

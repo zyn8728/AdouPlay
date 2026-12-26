@@ -164,6 +164,9 @@
 
   const LAYER_TYPES = ['video', 'image', 'color', 'text', 'playlist',
     'widget', 'pdf', 'audio', 'web'];
+  const ADJUST_EXTRA_KEYS = ['exposure', 'brilliance', 'highlights',
+    'shadows', 'blackPoint', 'vibrance', 'temperature', 'tint',
+    'sharpness', 'definition', 'noise', 'vignette'];
   /** 畸形字段清洗（createLayer/normalizeLayer 共用）：数值非有限、
       字符串是对象、布尔是字符串等一律回默认值，渲染层不再拿到 NaN。 */
   function sanitizeLayerFields(layer) {
@@ -191,6 +194,13 @@
     layer.contrast = clampNum(layer.contrast, 0, 4, 1);
     layer.saturation = clampNum(layer.saturation, 0, 4, 1);
     layer.feather = clampNum(layer.feather, 0, 100, 0);
+    // 苹果式「调整」17 项新增 12 项（其余 5 项用旧字段兼容）：
+    // 值一律 -100..100，0 = 原样，旧工程没有 adjust 时全 0 不变样。
+    var adj = isObj(layer.adjust) ? layer.adjust : {};
+    layer.adjust = {};
+    ADJUST_EXTRA_KEYS.forEach(function (k) {
+      layer.adjust[k] = clampNum(adj[k], -100, 100, 0);
+    });
     layer.alphaEnabled = layer.alphaEnabled !== false;
     layer.keepAspect = layer.keepAspect === true;
     layer.fitManual = layer.fitManual === true;
@@ -273,6 +283,9 @@
       contrast: 1,
       saturation: 1,
       feather: 0,          // 清单139 羽化 0~100
+      adjust: { exposure: 0, brilliance: 0, highlights: 0, shadows: 0,
+        blackPoint: 0, vibrance: 0, temperature: 0, tint: 0,
+        sharpness: 0, definition: 0, noise: 0, vignette: 0 },
       alphaEnabled: true,  // 清单139 启用文件透明通道
       url: '',             // 清单146 网页图层地址（src 同步保存）
       // 画面裁剪（清单91：四边像素；旧工程百分比打开时换算）
@@ -2038,6 +2051,16 @@
     }
     if (Math.abs(Number(layer.rotation) || 0) > 0.001) return false;
     if ((layer.opacity == null ? 1 : Number(layer.opacity)) < 0.99) return false;
+    // 调整/滤镜改过就走浏览器核心出画面，保证大屏和画布一致
+    // （mpv 子窗口套不了 DOM 滤镜，硬接管会大屏没效果）。
+    if (Math.abs((Number(layer.brightness) || 1) - 1) > 0.001) return false;
+    if (Math.abs((Number(layer.contrast) || 1) - 1) > 0.001) return false;
+    if (Math.abs((Number(layer.saturation) || 1) - 1) > 0.001) return false;
+    if ((Number(layer.feather) || 0) > 0) return false;
+    var adj = isObj(layer.adjust) ? layer.adjust : {};
+    for (var i = 0; i < ADJUST_EXTRA_KEYS.length; i += 1) {
+      if (Math.abs(Number(adj[ADJUST_EXTRA_KEYS[i]]) || 0) > 0.001) return false;
+    }
     var c = layer.crop || {};
     if ((Number(c.left) || 0) || (Number(c.top) || 0) ||
         (Number(c.right) || 0) || (Number(c.bottom) || 0)) return false;
