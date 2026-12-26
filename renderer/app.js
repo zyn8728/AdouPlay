@@ -4881,7 +4881,7 @@
   }
   /* v0.8.0 预案格子大小：标题栏滑杆/加减，格子保持 16:9，记在设置里 */
   function applyPresetCardSize() {
-    const w = Math.max(140, Math.min(320,
+    const w = Math.max(80, Math.min(600,
       Math.round(state.settings.presetCardWidth || 208)));
     state.settings.presetCardWidth = w;
     const list = $('preset-list');
@@ -4889,8 +4889,8 @@
     const range = $('preset-size-range');
     if (range && Number(range.value) !== w) range.value = w;
     const minus = $('preset-size-minus'), plus = $('preset-size-plus');
-    if (minus) minus.disabled = w <= 140;
-    if (plus) plus.disabled = w >= 320;
+    if (minus) minus.disabled = w <= 80;
+    if (plus) plus.disabled = w >= 600;
     return w;
   }
   if ($('btn-shortcut-set')) {
