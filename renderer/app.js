@@ -21,6 +21,17 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
+  /* 苹果式喇叭图标：有声=白实心喇叭+三道声波；静音=灰喇叭+红斜杠 */
+  function speakerIcon(muted) {
+    const body = '<path d="M3 9.5v5h3.2L11 19V5L6.2 9.5H3z" fill="currentColor"/>';
+    if (muted) {
+      return '<svg class="speaker-svg muted" viewBox="0 0 24 24" aria-hidden="true">' + body +
+        '<path d="M4 4l16 16" stroke="#ff453a" stroke-width="2.4" stroke-linecap="round"/></svg>';
+    }
+    return '<svg class="speaker-svg" viewBox="0 0 24 24" aria-hidden="true">' + body +
+      '<path d="M14 9.2a4 4 0 0 1 0 5.6M16.4 6.8a7.4 7.4 0 0 1 0 10.4M18.8 4.4a10.8 10.8 0 0 1 0 15.2" ' +
+      'fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
+  }
   function clampNum(v, min, max, fallback) {
     const n = Number(v);
     if (Number.isNaN(n)) return fallback;
@@ -4596,7 +4607,7 @@
     const statusIcons = '<span class="preset-status-icons">' +
       '<span class="preset-status-icon' + (hasSound ? '' : ' icon-muted') +
         '" title="' + (hasSound ? '有声音' : '静音') + '">' +
-        (hasSound ? '🔊' : '🔇') + '</span>' +
+        speakerIcon(!hasSound) + '</span>' +
       (shortcutBadge
         ? '<span class="preset-status-icon icon-shortcut" title="快捷键 ' +
           escapeHtml(shortcutBadge) + '">' + escapeHtml(shortcutBadge) + '</span>'
@@ -4888,9 +4899,11 @@
     if (list) list.style.setProperty('--preset-card-w', w + 'px');
     const range = $('preset-size-range');
     if (range && Number(range.value) !== w) range.value = w;
-    const minus = $('preset-size-minus'), plus = $('preset-size-plus');
-    if (minus) minus.disabled = w <= 80;
-    if (plus) plus.disabled = w >= 600;
+    const pct = (w - 80) / (600 - 80) * 100;
+    if (range) range.style.backgroundImage =
+      'linear-gradient(to right,#ff9f0a 0 ' + pct + '%,#48484a ' + pct + '% 100%)';
+    const bubble = $('preset-size-bubble');
+    if (bubble) { bubble.textContent = String(w); bubble.style.left = pct + '%'; }
     return w;
   }
   if ($('btn-shortcut-set')) {
@@ -4906,10 +4919,6 @@
     $('preset-size-range').addEventListener('input', (e) => {
       setPresetCardWidth(Number(e.target.value));
     });
-    $('preset-size-minus').addEventListener('click', () =>
-      setPresetCardWidth((state.settings.presetCardWidth || 208) - 24));
-    $('preset-size-plus').addEventListener('click', () =>
-      setPresetCardWidth((state.settings.presetCardWidth || 208) + 24));
   }
   function savePreviewAsNewPreset(defaultName) {
     askText('预案名称', defaultName, (name) => {
@@ -4984,7 +4993,7 @@
             '" data-act="sound" title="' + (soundOn
               ? '主声音（正在出声）；点此全部静音'
               : '静音中；点此设为主声音（其他视频/音乐自动静音）') + '">' +
-            (soundOn ? '🔊' : '🔇') + '</button>' : '') +
+            speakerIcon(!soundOn) + '</button>' : '') +
         '<button class="icon-btn" data-act="top" title="置顶">⤒</button>' +
         '<button class="icon-btn" data-act="up" title="上移一层">▲</button>' +
         '<button class="icon-btn" data-act="down" title="下移一层">▼</button>' +
@@ -5621,7 +5630,7 @@
             '<div class="pt-volume-capsule" id="lp-volume-capsule" title="拖动调音量，点喇叭静音">' +
             '<button type="button" class="pt-speaker' + (layer.muted ? ' muted' : '') + '" id="lp-sound-toggle" title="' +
               (layer.muted ? '静音，点此设为主声音' : '有声，点此静音') + '">' +
-              (layer.muted ? '🔇' : '🔊') + '</button>' +
+              speakerIcon(layer.muted) + '</button>' +
             '<div class="pt-volume-fill" id="lp-volume-fill" style="width:' +
               (layer.muted ? 0 : volPct) + '%"></div></div>' +
             '<input type="number" class="pt-vol-num" id="lp-volume-num" min="0" max="100" step="1" value="' +
@@ -7359,8 +7368,10 @@
           escapeHtml(layer.name) + '</b><span class="vp-sound-state"></span></span>' +
         '<span class="vp-time"><span class="vp-current">00:00 / 00:00</span> ' +
           '<span class="vp-count">倒数 -00:00</span></span></span>' +
-        '<span class="vp-volume"><button class="vp-speaker" title="点喇叭静音/有声">🔊</button>' +
-          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="拖动调音量">' +
+        '<span class="vp-volume"><span class="vp-vol-capsule">' +
+          '<span class="vp-vol-fill"></span>' +
+          '<button class="vp-speaker" title="点喇叭静音/有声">' + speakerIcon(false) + '</button>' +
+          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="拖动调音量"></span>' +
           '<span class="vp-vol-num">100</span></span>';
       // 鼠标放进度条上，对应视频亮框（不用点，不误触进度）
       row.addEventListener('mouseenter', () => {
@@ -7577,11 +7588,17 @@
         stateEl.textContent = layer.muted ? '静音' : '有声';
         stateEl.classList.toggle('on', !layer.muted);
         const speaker = row.querySelector('.vp-speaker');
-        speaker.textContent = layer.muted ? '🔇' : '🔊';
-        speaker.classList.toggle('muted', !!layer.muted);
+        const mutedNow = !!layer.muted;
+        if (speaker.dataset.muted !== String(mutedNow)) {
+          speaker.dataset.muted = String(mutedNow);
+          speaker.innerHTML = speakerIcon(mutedNow);
+        }
+        speaker.classList.toggle('muted', mutedNow);
         const vol = layer.muted ? 0 : Math.round((layer.volume == null ? 1 : layer.volume) * 100);
         const volInput = row.querySelector('.vp-vol');
         if (document.activeElement !== volInput) volInput.value = vol;
+        const volFill = row.querySelector('.vp-vol-fill');
+        if (volFill) volFill.style.width = vol + '%';
         row.querySelector('.vp-vol-num').textContent = String(vol);
       });
     updateWaveformProgress();

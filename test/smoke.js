@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.6');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.8');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2860,6 +2860,29 @@ async function main() {
   check('输出最右边左右声道音柱+关软件保存弹窗（v0.20.6）',
     v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
     v203.closeBtns, JSON.stringify(v203));
+  const v208 = await js(`(() => {
+    const ctl = document.querySelector('.preset-size-ctl');
+    const range = document.getElementById('preset-size-range');
+    const bubble = document.getElementById('preset-size-bubble');
+    const caps = [...document.querySelectorAll('.vp-vol-capsule')];
+    return { label: ctl && ctl.querySelector('label').textContent,
+      ctlText: ctl && [...ctl.childNodes].map((n) => n.nodeType === 3 ? n.textContent : '').join('') + ctl.querySelector('label').textContent,
+      min: range && range.min, max: range && range.max, step: range && range.step,
+      bubble: bubble && bubble.textContent,
+      caps: caps.length,
+      speakerSvg: document.querySelectorAll('.vp-speaker .speaker-svg').length,
+      mutedSlash: !!document.querySelector('.vp-speaker .speaker-svg.muted'),
+      grad: caps.length ? getComputedStyle(caps[0].querySelector('.vp-vol-fill')).backgroundImage : '',
+      noEmoji: !document.body.textContent.includes('\u{1F50A}') &&
+        !document.body.textContent.includes('\u{1F507}') };
+  })()`);
+  check('苹果喇叭+音量渐变药丸+调整大小药丸无80/600（v0.20.8）',
+    v208.label === '调整大小' && !v208.ctlText.includes('80') &&
+    !v208.ctlText.includes('600') && v208.min === '80' && v208.max === '600' &&
+    v208.step === '1' && Number(v208.bubble) >= 80 &&
+    v208.caps === 2 && v208.speakerSvg === 2 && v208.mutedSlash &&
+    v208.grad.includes('linear-gradient') && v208.noEmoji, JSON.stringify(v208));
+  await shot('01-v0.20.8苹果喇叭渐变音量调整大小药丸.png');
   await shot('01-v0.20.3输出音柱无预案倒数.png');
   // v0.20.4 单击未播预案参数只显示三项 + 播完动作自动保存
   const gotoCard = await cardCenter('v18-goto');

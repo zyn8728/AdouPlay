@@ -95,7 +95,7 @@
   <div id="zone-bottom" class="dock-zone dock-zone-bottom"></div>
 
   <footer id="statusbar">
-    <span class="status-ver">版本 0.20.7</span><span class="status-keys">空格暂停&nbsp;&nbsp;→ 下一个预案&nbsp;&nbsp;← 上一个预案</span><span id="status-line" role="status" aria-live="polite" aria-atomic="true">正在启动…</span>
+    <span class="status-ver">版本 0.20.8</span><span class="status-keys">空格暂停&nbsp;&nbsp;→ 下一个预案&nbsp;&nbsp;← 上一个预案</span><span id="status-line" role="status" aria-live="polite" aria-atomic="true">正在启动…</span>
     <span class="menu-spacer"></span>
     <span id="perf-readout" class="perf"></span>
     
@@ -178,10 +178,8 @@
       <div id="preset-groups" class="preset-groups-col preset-groups-inline" role="tablist" aria-label="预案分组"></div>
       <span class="menu-spacer"></span>
       <span class="preset-size-ctl" title="调整预案格子大小（保持 16:9）">
-        <label for="preset-size-range">格子大小</label>
-        <button type="button" id="preset-size-minus" class="mini-btn" title="格子变小" aria-label="预案格子变小">－</button>
-        <input id="preset-size-range" type="range" min="80" max="600" step="4" value="208">
-        <button type="button" id="preset-size-plus" class="mini-btn" title="格子变大" aria-label="预案格子变大">＋</button>
+        <label for="preset-size-range">调整大小</label>
+        <span class="preset-size-track"><span class="preset-size-bubble" id="preset-size-bubble">208</span><input id="preset-size-range" type="range" min="80" max="600" step="1" value="208" aria-label="调整预案格子大小"></span>
       </span>
       <button type="button" id="btn-shortcut-set" class="mini-btn" aria-pressed="false" title="快捷键设置：点开后直接点预案框，再按键盘按键设定">快捷键设置</button>
     </div>
@@ -390,7 +388,7 @@
         <tr><td>空格</td><td>暂停 / 继续</td></tr>
         <tr><td>PageDown / →</td><td>下一个预案</td></tr>
         <tr><td>PageUp / ←</td><td>上一个预案</td></tr>
-        <tr><td>预案自设键</td><td>直接播出该预案（格子大小旁「快捷键设置」）</td></tr>
+        <tr><td>预案自设键</td><td>直接播出该预案（「调整大小」旁「快捷键设置」）</td></tr>
         <tr><td>Ctrl+N / O / S</td><td>新建 / 打开 / 保存工程</td></tr>
         <tr><td>Ctrl+Shift+S</td><td>保存预案</td></tr>
         <tr><td>Ctrl+M</td><td>保存预案到下一个空位</td></tr>
@@ -401,7 +399,7 @@
         <tr><td>方向键 / Shift+方向键</td><td>微调选中图层</td></tr>
         <tr><td>Ctrl++ / Ctrl+- / Ctrl+0</td><td>画布放大 / 缩小 / 适应窗口</td></tr>
       </table>
-      <p class="panel-hint">AdouPlay v0.20.7 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
+      <p class="panel-hint">AdouPlay v0.20.8 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
     </div>
   </div>
 </div>
