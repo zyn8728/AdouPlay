@@ -43,6 +43,8 @@ contextBridge.exposeInMainWorld('playout', {
   importMedia: () => ipcRenderer.invoke('import-media'),
   /** 音乐波形：读音乐文件字节（清单84） */
   readAudioFile: (filePath) => ipcRenderer.invoke('read-audio-file', filePath),
+  /** PDF/PPT 逐页：读页数/PPTX 逐页模型（画布/回看/输出共用） */
+  readDoc: (filePath) => ipcRenderer.invoke('read-doc', filePath),
   /** 打开文件位置：资源管理器选中源文件，返回 {ok, path} */
   showItemInFolder: (filePath) => ipcRenderer.invoke('show-item-in-folder', filePath),
   /** 保存工程：existingPath 有值直接覆盖原文件（清单115），否则弹保存框 */

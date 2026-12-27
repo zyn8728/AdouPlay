@@ -1920,3 +1920,10 @@ button.pt-shortcut-value.capturing{outline:2px solid #ff9f0a;outline-offset:-2px
 #program-monitor .audio-meter-tag{position:absolute;left:0;right:0;bottom:3px;
   text-align:center;font-size:9px;color:#fff;font-weight:700;
   text-shadow:0 1px 3px #000;z-index:2}
+
+/* 黑色底图去掉（Zhang 2026-12-27）：画布框里显示什么、外面就
+   显示什么。监视区不再垫黑，屏幕只留框，框外跟面板同色。 */
+.monitor{background:transparent!important}
+#preview-monitor,#program-monitor{background:transparent!important}
+.monitor-stage{box-shadow:none!important;background:transparent!important}
+.stage-doc-embed{pointer-events:none}

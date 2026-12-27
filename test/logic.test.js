@@ -236,6 +236,20 @@ assert.strictEqual(L.midiMatches({}, {}), false);
 // ---- PDF 素材类型 ----
 assert.strictEqual(L.mediaTypeForPath('D:\\doc\\说明.PDF'), 'pdf');
 assert.strictEqual(L.mediaTypeForPath('/home/u/a.pdf'), 'pdf');
+assert.strictEqual(L.mediaTypeForPath('D:\\doc\\汇报.pptx'), 'pdf', 'pptx 逐页文档');
+assert.strictEqual(L.mediaTypeForPath('D:\\doc\\汇报.PPT'), 'pdf', 'ppt 逐页文档');
+// 翻页笔只翻页、到头停住不切预案
+{
+  const scene = { layers: [{ id: 'd1', type: 'pdf', visible: true,
+    src: 'file:///D:/a.pptx', pdfPage: 2, pageCount: 3 }] };
+  assert.strictEqual(L.docFlipTarget(scene, 1).page, 3);
+  scene.layers[0].pdfPage = 3;
+  assert.strictEqual(L.docFlipTarget(scene, 1), null, '最后一页停住不切预案');
+  assert.strictEqual(L.docFlipTarget(scene, -1).page, 2);
+  scene.layers[0].pdfPage = 1;
+  assert.strictEqual(L.docFlipTarget(scene, -1), null, '第一页停住不切预案');
+  assert.strictEqual(L.docFlipTarget({ layers: [] }, 1), null);
+}
 
 // ---- normalizeProject：v0.1 工程迁移 ----
 const v01 = {

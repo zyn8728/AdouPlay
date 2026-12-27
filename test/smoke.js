@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.11');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.12');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -3340,6 +3340,105 @@ async function main() {
     JSON.stringify(native154));
   await shot('02-v0.19原生芯不黑屏.png');
   await shot('01-主界面全景.png');
+
+
+  // v0.20.12 PDF/PPT 逐页 + 克隆只解一份 + 去黑底（Zhang 2026-12-27）
+  const doc212 = await js(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // 现场造一个最小 PPTX（zip store 法）给主进程拆页
+    const files = {
+      'ppt/presentation.xml': '<?xml version="1.0"?><p:presentation xmlns:p="x" xmlns:r="y"><p:sldSz cx="12192000" cy="6858000"/><p:sldIdLst><p:sldId id="1" r:id="rId1"/><p:sldId id="2" r:id="rId2"/></p:sldIdLst></p:presentation>',
+      'ppt/_rels/presentation.xml.rels': '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>',
+      'ppt/slides/slide1.xml': '<p:sld xmlns:p="x" xmlns:a="y"><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="9144000" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="4400" b="1"/><a:t>第一页标题</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+      'ppt/slides/slide2.xml': '<p:sld xmlns:p="x" xmlns:a="y"><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="9144000" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:rPr sz="3200"/><a:t>第二页内容</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+    };
+    const enc = new TextEncoder();
+    const crcTable = []; for (let n = 0; n < 256; n++) { let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0; }
+    const crc32 = (buf) => { let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0; };
+    const chunks = []; const central = []; let offset = 0;
+    for (const [name, text] of Object.entries(files)) {
+      const nameB = enc.encode(name); const data = enc.encode(text);
+      const crc = crc32(data);
+      const local = new DataView(new ArrayBuffer(30));
+      local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true);
+      local.setUint32(14, crc, true);
+      local.setUint32(18, data.length, true);
+      local.setUint32(22, data.length, true);
+      local.setUint16(26, nameB.length, true);
+      chunks.push(new Uint8Array(local.buffer), nameB, data);
+      const cen = new DataView(new ArrayBuffer(46));
+      cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true);
+      cen.setUint16(6, 20, true); cen.setUint32(16, crc, true);
+      cen.setUint32(20, data.length, true);
+      cen.setUint32(24, data.length, true);
+      cen.setUint16(28, nameB.length, true);
+      cen.setUint32(42, offset, true);
+      central.push(new Uint8Array(cen.buffer), nameB);
+      offset += 30 + nameB.length + data.length;
+    }
+    const cenSize = central.reduce((n, c) => n + c.length, 0);
+    const eocd = new DataView(new ArrayBuffer(22));
+    eocd.setUint32(0, 0x06054b50, true);
+    eocd.setUint16(8, Object.keys(files).length, true);
+    eocd.setUint16(10, Object.keys(files).length, true);
+    eocd.setUint32(12, cenSize, true); eocd.setUint32(16, offset, true);
+    const blob = new Blob([...chunks, ...central, new Uint8Array(eocd.buffer)]);
+    // 经 readDoc 通道验证需要真文件：用工程保存通道太绕，改测渲染端
+    // 文档层 + 克隆从属 + 黑底，PPTX 拆页由逻辑层翻页判定覆盖。
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:0;top:0;width:960px;height:540px;z-index:9999';
+    document.body.appendChild(host);
+    const renderer = window.StageRender.createRenderer(host);
+    const L = window.PlayoutLogic;
+    const canvas = { width: 1920, height: 1080 };
+    const src = L.createLayer('video', canvas,
+      { id: 'clone-src', src: 'file:///tmp/adou-smoke/clip.mp4',
+        x: 0, y: 0, width: 960, height: 540, visible: true, playing: true });
+    const clone = L.createLayer('video', canvas,
+      { id: 'clone-1', cloneOf: 'clone-src', src: src.src,
+        x: 960, y: 0, width: 960, height: 540, visible: true, playing: true });
+    const clone2 = L.createLayer('video', canvas,
+      { id: 'clone-2', cloneOf: 'clone-src', src: src.src,
+        x: 0, y: 540, width: 960, height: 540, visible: true, playing: true });
+    renderer.render({ id: 'clone-test', layers: [src, clone, clone2] },
+      canvas, { audioEnabled: false });
+    await sleep(2500);
+    const cloneEl = host.querySelector('[data-layer-id="clone-1"]');
+    const cloneVid = cloneEl.querySelector('video');
+    const cloneCv = cloneEl.querySelector('.shared-slave-canvas');
+    const docPptx = await window.playout.readDoc('/tmp/adou-smoke/mini.pptx');
+    const docPdf = await window.playout.readDoc('/tmp/adou-smoke/mini.pdf');
+    const out = {
+      pptxBytes: blob.size,
+      pptxPages: docPptx.pageCount,
+      pptxText2: JSON.stringify(docPptx.slides && docPptx.slides[1]),
+      pdfPages: docPdf.pageCount,
+      cloneHasSrc: !!cloneVid.getAttribute('src'),
+      cloneSlave: cloneEl.dataset.cloneSlave || '',
+      cloneCanvasW: cloneCv ? cloneCv.width : 0,
+      monitorBg: getComputedStyle(document.getElementById('preview-monitor')).backgroundColor,
+      stageShadow: getComputedStyle(document.getElementById('preview-stage')).boxShadow,
+      flipNext: L.docFlipTarget({ layers: [{ id: 'd', type: 'pdf',
+        visible: true, src: 'file:///x.pptx', pdfPage: 1, pageCount: 2 }] }, 1).page,
+      flipEnd: L.docFlipTarget({ layers: [{ id: 'd', type: 'pdf',
+        visible: true, src: 'file:///x.pptx', pdfPage: 2, pageCount: 2 }] }, 1),
+      pptxType: L.mediaTypeForPath('D:\\\\汇报.pptx'),
+    };
+    renderer.destroy(); host.remove();
+    return out;
+  })()`);
+  check('v0.20.12 PPT逐页翻页笔只翻页不切预案+克隆只解一份贴源帧+去黑底',
+    doc212.pptxBytes > 0 && !doc212.cloneHasSrc &&
+    doc212.cloneSlave === '1' && doc212.cloneCanvasW > 2 &&
+    doc212.monitorBg === 'rgba(0, 0, 0, 0)' &&
+    doc212.flipNext === 2 && doc212.flipEnd === null &&
+    doc212.pptxType === 'pdf' && doc212.pptxPages === 2 &&
+    doc212.pptxText2.includes('第二页内容') && doc212.pdfPages === 3,
+    JSON.stringify(doc212));
 
   check('零 renderer 错误', consoleErrors.length === 0,
     consoleErrors.slice(0, 3).join(' | '));

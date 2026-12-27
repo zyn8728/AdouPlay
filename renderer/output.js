@@ -627,6 +627,30 @@
   }
 
   if (window.playout) {
+    // MPV 共享帧：贴到源图层宿主上，克隆图层逐帧复制同一帧
+    // （只解一份、必然同步；源本身由 mpv 子窗口直出盖在上面）
+    if (window.playout.onMpvPreviewFrame) {
+      window.playout.onMpvPreviewFrame((frame) => {
+        if (!frame || !frame.layerId || !frame.url) return;
+        document.querySelectorAll(
+          '[data-layer-id="' + frame.layerId + '"]').forEach((host) => {
+          let img = host.querySelector('.shared-frame-img');
+          if (!img) {
+            img = document.createElement('img');
+            img.className = 'shared-frame-img';
+            img.alt = '';
+            img.style.cssText = 'position:absolute;inset:0;width:100%;' +
+              'height:100%;object-fit:fill;pointer-events:none';
+            host.appendChild(img);
+          }
+          if (img.dataset.url !== frame.url) {
+            img.dataset.url = frame.url;
+            img.src = frame.url;
+          }
+          img.style.display = '';
+        });
+      });
+    }
     window.playout.onProgramState((state) => {
       lastState = state;
       apply();

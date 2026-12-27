@@ -285,6 +285,12 @@ function ensureMpvCore() {
         if (controlWindow && !controlWindow.isDestroyed()) {
           safeSend(controlWindow, 'mpv-preview-frame', frame);
         }
+        // 克隆图层在输出窗贴源的同一共享帧，不再自己解一份
+        for (const win of outputWindows.values()) {
+          if (win && !win.isDestroyed()) {
+            safeSend(win, 'mpv-preview-frame', frame);
+          }
+        }
       },
       onAudioLevel: (level) => {
         if (controlWindow && !controlWindow.isDestroyed()) {
@@ -934,7 +940,7 @@ const MEDIA_EXTENSIONS = [
   'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v',
   'mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'flac', 'opus',
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg',
-  'pdf',
+  'pdf', 'ppt', 'pptx',
 ];
 
 /** 打开文件位置：在资源管理器里选中素材源文件；不存在返回 {ok:false,path} */
@@ -968,10 +974,10 @@ ipcMain.handle('show-item-in-folder', async (event, filePath) => {
 ipcMain.handle('import-media', async (event) => {
   if (!isControlSender(event)) return [];
   const result = await dialog.showOpenDialog(controlWindow, {
-    title: '导入素材（视频 / 音乐 / 图片 / PDF）',
+    title: '导入素材（视频 / 音乐 / 图片 / PDF / PPT）',
     properties: ['openFile', 'multiSelections'],
     filters: [
-      { name: '视频 / 音乐 / 图片 / PDF', extensions: MEDIA_EXTENSIONS },
+      { name: '视频 / 音乐 / 图片 / PDF / PPT', extensions: MEDIA_EXTENSIONS },
       { name: '全部文件', extensions: ['*'] },
     ],
   });
@@ -989,6 +995,202 @@ ipcMain.handle('read-audio-file', async (event, filePath) => {
     if (!stat.isFile() || stat.size > 200 * 1024 * 1024) return null;
     return await fs.promises.readFile(p);
   } catch (_e) { return null; }
+});
+
+
+/* ---- PDF/PPT 逐页文档（Zhang 2026-12-27）：拖进来就是播放状态，
+   一页一页播、不要上下滚动、翻页笔翻页。页码只有一个权威
+   （图层 pdfPage），画布/回看/输出都按它显示同一页。
+   PPTX 在这里拆成逐页模型（文字/图片/色块位置），渲染端只画
+   当前一页；旧 .ppt 试 LibreOffice 转 PDF，没有就明确报错。 ---- */
+const zlib = require('zlib');
+function unzipEntries(buf) {
+  // 找 End Of Central Directory
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 PPTX（zip）文件');
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const out = new Map();
+  for (let n = 0; n < count; n += 1) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const comp = buf.subarray(dataStart, dataStart + compSize);
+    try {
+      out.set(name, method === 0 ? Buffer.from(comp)
+        : zlib.inflateRawSync(comp, { maxOutputLength: 128 * 1024 * 1024 }));
+    } catch (_e) { /* 单个条目坏了跳过，不整份打不开 */ }
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+function xmlUnescape(t) {
+  return String(t || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, d) => String.fromCodePoint(Number(d)))
+    .replace(/&amp;/g, '&');
+}
+function parsePptx(buf) {
+  const files = unzipEntries(buf);
+  const get = (name) => {
+    const b = files.get(name);
+    return b ? b.toString('utf8') : '';
+  };
+  const pres = get('ppt/presentation.xml');
+  const szM = pres.match(/<p:sldSz[^>]*cx="(\d+)"[^>]*cy="(\d+)"/);
+  const slideW = szM ? Number(szM[1]) : 12192000;
+  const slideH = szM ? Number(szM[2]) : 6858000;
+  // 页序按 presentation 的 sldIdLst，不按文件名猜
+  const rels = {};
+  for (const m of get('ppt/_rels/presentation.xml.rels')
+      .matchAll(/Id="([^"]+)"[^>]*Target="([^"]+)"/g)) rels[m[1]] = m[2];
+  let slideNames = [...pres.matchAll(/<p:sldId[^>]*r:id="([^"]+)"/g)]
+    .map((m) => 'ppt/' + String(rels[m[1]] || '').replace(/^\//, '')
+      .replace(/^ppt\//, ''))
+    .filter((n) => files.has(n));
+  if (!slideNames.length) {
+    slideNames = [...files.keys()]
+      .filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
+      .sort((a, b) => Number(a.match(/(\d+)/)[1]) - Number(b.match(/(\d+)/)[1]));
+  }
+  const mimeOf = (name) => ({
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    gif: 'image/gif', bmp: 'image/bmp', svg: 'image/svg+xml',
+    webp: 'image/webp', emf: '', wmf: '',
+  }[String(name).split('.').pop().toLowerCase()] || '');
+  let imgBudget = 80 * 1024 * 1024;
+  const slides = slideNames.map((name) => {
+    const xml = get(name);
+    const relName = name.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+    const srels = {};
+    for (const m of get(relName).matchAll(/Id="([^"]+)"[^>]*Target="([^"]+)"/g)) {
+      srels[m[1]] = m[2];
+    }
+    const bgM = xml.match(/<p:bg>[\s\S]*?<a:srgbClr val="([0-9A-Fa-f]{6})"/);
+    const shapes = [];
+    // 按文档顺序扫 sp/pic，层叠顺序跟原稿一致
+    const tokenRe = /<p:(sp|pic)>[\s\S]*?<\/p:\1>/g;
+    for (const m of xml.matchAll(tokenRe)) {
+      const block = m[0];
+      const offM = block.match(/<a:off x="(-?\d+)" y="(-?\d+)"/);
+      const extM = block.match(/<a:ext cx="(\d+)" cy="(\d+)"/);
+      if (!offM || !extM) continue;
+      const shape = {
+        x: Number(offM[1]) / slideW, y: Number(offM[2]) / slideH,
+        w: Number(extM[1]) / slideW, h: Number(extM[2]) / slideH,
+      };
+      if (m[1] === 'pic') {
+        const rid = (block.match(/r:embed="([^"]+)"/) || [])[1];
+        let target = String(srels[rid] || '').replace(/^\//, '');
+        if (target.startsWith('../')) target = 'ppt/' + target.slice(3);
+        else if (target && !target.startsWith('ppt/')) target = 'ppt/slides/' + target;
+        const img = files.get(target);
+        const mime = mimeOf(target);
+        if (img && mime && img.length <= imgBudget) {
+          imgBudget -= img.length;
+          shape.img = 'data:' + mime + ';base64,' + img.toString('base64');
+          shapes.push(shape);
+        }
+        continue;
+      }
+      const fillM = block.match(/<p:spPr>[\s\S]*?<a:solidFill>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"/);
+      if (fillM) shape.fill = '#' + fillM[1];
+      const paras = [];
+      for (const pm of block.matchAll(/<a:p>([\s\S]*?)<\/a:p>/g)) {
+        const runs = [];
+        for (const rm of pm[1].matchAll(/<a:r>([\s\S]*?)<\/a:r>/g)) {
+          const text = xmlUnescape((rm[1].match(/<a:t>([\s\S]*?)<\/a:t>/) || [])[1] || '');
+          if (!text) continue;
+          const rPr = (rm[1].match(/<a:rPr([^>]*)>/) || [])[1] || '';
+          const sz = Number((rPr.match(/sz="(\d+)"/) || [])[1]) || 1800;
+          const clr = (rm[1].match(/<a:solidFill>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"/) || [])[1];
+          runs.push({ text, sizePt: sz / 100, bold: /b="1"/.test(rPr),
+            color: clr ? '#' + clr : '' });
+        }
+        if (runs.length) paras.push(runs);
+      }
+      if (paras.length) shape.paras = paras;
+      if (shape.fill || shape.paras) shapes.push(shape);
+    }
+    return { bg: bgM ? '#' + bgM[1] : '#ffffff', shapes };
+  });
+  return { kind: 'pptx', pageCount: slides.length,
+    slideW, slideH, slides };
+}
+function pdfPageCount(buf) {
+  const text = buf.toString('latin1');
+  const pages = (text.match(/\/Type\s*\/Page(?![a-zA-Z])/g) || []).length;
+  if (pages > 0) return pages;
+  let max = 0;
+  for (const m of text.matchAll(/\/Count\s+(\d+)/g)) {
+    max = Math.max(max, Number(m[1]) || 0);
+  }
+  return max;
+}
+const docCache = new Map();
+ipcMain.handle('read-doc', async (_event, filePath) => {
+  const p = typeof filePath === 'string' ? filePath : '';
+  if (!/\.(pdf|ppt|pptx)$/i.test(p)) return { error: '不是 PDF/PPT 文件' };
+  try {
+    const stat = await fs.promises.stat(p);
+    if (!stat.isFile() || stat.size > 300 * 1024 * 1024) {
+      return { error: '文件太大或不存在' };
+    }
+    const key = p + '|' + stat.mtimeMs + '|' + stat.size;
+    if (docCache.has(key)) return docCache.get(key);
+    let result;
+    if (/\.pdf$/i.test(p)) {
+      const buf = await fs.promises.readFile(p);
+      result = { kind: 'pdf', pageCount: pdfPageCount(buf) };
+    } else if (/\.pptx$/i.test(p)) {
+      result = parsePptx(await fs.promises.readFile(p));
+      if (!result.pageCount) result = { error: 'PPTX 里没有读到页面' };
+    } else {
+      // 旧 .ppt 二进制格式：有 LibreOffice 就转 PDF 逐页播，没有明说
+      const { execFile } = require('child_process');
+      const outDir = path.join(app.getPath('userData'), 'doc-cache');
+      await fs.promises.mkdir(outDir, { recursive: true });
+      const pdfPath = path.join(outDir,
+        path.basename(p).replace(/\.ppt$/i, '') + '-' +
+        Math.round(stat.mtimeMs) + '.pdf');
+      result = await new Promise((resolve) => {
+        execFile('soffice', ['--headless', '--convert-to', 'pdf',
+          '--outdir', outDir, p], { timeout: 120000 }, async (err) => {
+          if (err) {
+            resolve({ error: '旧版 .ppt 打不开：请另存为 .pptx 或 PDF 再拖进来' });
+            return;
+          }
+          const made = path.join(outDir,
+            path.basename(p).replace(/\.ppt$/i, '.pdf'));
+          try {
+            await fs.promises.rename(made, pdfPath);
+            const buf = await fs.promises.readFile(pdfPath);
+            resolve({ kind: 'pdf', pageCount: pdfPageCount(buf), pdfPath });
+          } catch (_e) {
+            resolve({ error: '旧版 .ppt 转换失败：请另存为 .pptx 或 PDF' });
+          }
+        });
+      });
+    }
+    if (!result.error) {
+      if (docCache.size > 8) docCache.clear();
+      docCache.set(key, result);
+    }
+    return result;
+  } catch (e) {
+    return { error: '文档读取失败：' + String(e && e.message || e) };
+  }
 });
 
 ipcMain.handle('save-project', async (event, jsonText, defaultName, existingPath) => {

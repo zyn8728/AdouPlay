@@ -234,6 +234,8 @@
     layer.playTimes = Math.max(1, Math.floor(finNum(layer.playTimes, 1)) || 1);
     layer.playDurationSec = Math.max(0, finNum(layer.playDurationSec, 0));
     layer.pdfPage = Math.max(1, Math.floor(finNum(layer.pdfPage, 1)) || 1);
+    layer.pageCount = Math.max(0, Math.floor(finNum(layer.pageCount, 0)) || 0);
+    if (layer.pageCount > 0) layer.pdfPage = Math.min(layer.pdfPage, layer.pageCount);
     const crop = isObj(layer.crop) ? layer.crop : {};
     layer.crop = {
       left: Math.max(0, finNum(crop.left, 0)),
@@ -312,7 +314,8 @@
       endMode: 'freeze',      // 旧字段兼容：freeze/hide/black/nextCue（界面已不用）
       endAction: null,        // 清单112 {type:loop|freeze|next|goto,targetId}，null=按旧字段推导
       staySec: 0,             // 清单112 图片停留秒数（0=不自动跳）
-      pdfPage: 1,             // pdf 图层显示页码（从 1 起）
+      pdfPage: 1,             // pdf/ppt 图层显示页码（从 1 起，三处共用这一个）
+      pageCount: 0,           // 总页数（0=还没读出来）
       restartOnTake: true,    // 切换时从头播放；false = 延续进度
       trimIn: 0,              // 时间裁剪入点（秒）
       trimOut: 0,             // 时间裁剪出点（秒，0 = 到结尾）
@@ -1713,8 +1716,26 @@
     if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) return 'video';
     if (['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'flac', 'opus'].includes(ext)) return 'audio';
     if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext)) return 'image';
-    if (ext === 'pdf') return 'pdf';
+    if (['pdf', 'ppt', 'pptx'].includes(ext)) return 'pdf'; // PDF/PPT 同为逐页文档图层
     return null;
+  }
+
+  /** PDF/PPT 逐页：翻页笔只翻页不切预案。
+      返回 {layer, page} 可翻；null = 没有文档或已到头（停住）。 */
+  function docFlipTarget(scene, dir) {
+    const layers = (scene && Array.isArray(scene.layers)) ? scene.layers : [];
+    const layer = layers.filter((l) => l && l.type === 'pdf' && l.visible && l.src)
+      .pop() || null;
+    if (!layer) return null;
+    const page = Math.max(1, Math.floor(finNum(layer.pdfPage, 1)) || 1);
+    const count = Math.max(0, Math.floor(finNum(layer.pageCount, 0)) || 0);
+    const next = page + (dir > 0 ? 1 : -1);
+    if (next < 1) return null;
+    if (count > 0 && next > count) return null;
+    return { layer: layer, page: next };
+  }
+  function isDocPath(filePath) {
+    return /\.(pdf|ppt|pptx)$/i.test(String(filePath || '').split('#')[0]);
   }
 
   function pathToFileUrl(filePath) {
@@ -3124,7 +3145,7 @@
     createHistory, midiMatches,
     normalizeProject, AUDIO_LAYER_TYPES, isAudioLayer, audioLayersOf,
     normalizeSceneAudio, toggleSceneSound, designateNewAudioLayer, decideAudioOwner,
-    mediaTypeForPath, pathToFileUrl, fileUrlToPath, fileNameOf, joinPath,
+    mediaTypeForPath, docFlipTarget, isDocPath, pathToFileUrl, fileUrlToPath, fileNameOf, joinPath,
     packageProjectData, applyBaseDir, normalizeWebUrl, sceneMissingMedia, audioLevelFromDb, presetEndActionIcon,
     nextPresetIndex, currentPresetIndex, shortcutBadgeText, assignShortcut, deletePresetGroup,
     isValidThumbnail, thumbnailSize, dragLayerRect, topLayerAtPoint,

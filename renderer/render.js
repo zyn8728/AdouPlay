@@ -31,6 +31,21 @@
       ? 'loop' : (layer.endMode || 'freeze');
   }
 
+  /* PDF/PPT 文档模型缓存：同一窗口画布/回看共用一份，不各读各的。
+     页码权威在图层 pdfPage，三处只按它画同一页。 */
+  const docCache = new Map();
+  function loadDoc(src) {
+    if (!docCache.has(src)) {
+      const path = L.fileUrlToPath ? L.fileUrlToPath(src) : '';
+      const api = root.playout;
+      const promise = (api && api.readDoc && path)
+        ? api.readDoc(path).catch((e) => ({ error: String(e && e.message || e) }))
+        : Promise.resolve({ error: '文档读取通道不可用' });
+      docCache.set(src, promise);
+    }
+    return docCache.get(src);
+  }
+
   function createRenderer(container) {
     container.classList.add('stage-canvas');
     /** layerId -> {el, type, playlistState} */
@@ -41,6 +56,8 @@
     const CONTINUE_POOL_MAX = 8;
     const CONTINUE_POOL_TTL_MS = 30 * 60 * 1000;
     let lastSceneId = null;
+    let currentSceneIds = new Set();
+    let cloneRaf = 0;
     let widgetTimer = null;
     /** 最近一次 render 的 options：{restartVideosOnSceneChange, blackout, blackoutMute, onLayerEnded} */
     let currentOptions = {};
@@ -73,10 +90,79 @@
       return !!(layer && layer.type === 'video' && ids &&
         (typeof ids.has === 'function' ? ids.has(effId) : ids.includes(effId)));
     }
+    /* 克隆只解一份（Zhang 2026-12-27：克隆 3 份又卡又不同步）：
+       克隆视频一律从属——不建自己的解码，逐帧贴源图层的同一帧，
+       所以必然同步、只一份解码。源不在本场景才回退自己解码。 */
+    function isCloneSlave(layer) {
+      return !!(layer && layer.type === 'video' && layer.cloneOf &&
+        currentSceneIds.has(layer.cloneOf));
+    }
     function isSlaveVideo(layer) {
+      if (isCloneSlave(layer)) return true;
       const ids = currentOptions.slaveVideoLayerIds;
       return !!(layer && layer.type === 'video' && ids &&
         (typeof ids.has === 'function' ? ids.has(layer.cloneOf||layer.id) : ids.includes(layer.cloneOf||layer.id)));
+    }
+    function drawCloneFrames() {
+      elements.forEach(function (entry) {
+        const layer = entry.layer;
+        if (!isCloneSlave(layer) || !layer.visible) return;
+        const source = elements.get(layer.cloneOf);
+        if (!source) return;
+        // 源画面来源：原生纹理 canvas > mpv 共享帧图 > 浏览器 video
+        let master = null;
+        const ncv = source.el.querySelector('canvas.native-texture-canvas');
+        if (ncv && ncv.style.display !== 'none' && ncv.width > 2) master = ncv;
+        if (!master) {
+          const img = source.el.querySelector('.shared-frame-img');
+          if (img && img.style.display !== 'none' && img.complete &&
+              img.naturalWidth > 0) master = img;
+        }
+        if (!master) {
+          const v = source.el.querySelector('video');
+          if (v && v.readyState >= 2 && v.videoWidth > 0) master = v;
+        }
+        if (!master) return;
+        let cv = entry.el.querySelector('.shared-slave-canvas');
+        if (!cv) {
+          cv = document.createElement('canvas');
+          cv.className = 'shared-slave-canvas';
+          entry.el.appendChild(cv);
+        }
+        cv.style.display = '';
+        const rs = currentOptions.renderScale > 0
+          ? Math.min(1, currentOptions.renderScale) : 1;
+        const bw = Math.max(2, Math.min(2560, Math.round(layer.width * rs)));
+        const bh = Math.max(2, Math.round(bw * layer.height /
+          Math.max(1, layer.width)));
+        if (cv.width !== bw || cv.height !== bh) { cv.width = bw; cv.height = bh; }
+        const ctx = cv.getContext('2d');
+        const box = L.cropBox ? L.cropBox(layer)
+          : { widthPct: 100, heightPct: 100, marginLeftPct: 0, marginTopPct: 0 };
+        const sx = bw / layer.width, sy = bh / layer.height;
+        try {
+          ctx.drawImage(master,
+            layer.width * box.marginLeftPct / 100 * sx,
+            layer.height * box.marginTopPct / 100 * sy,
+            layer.width * box.widthPct / 100 * sx,
+            layer.height * box.heightPct / 100 * sy);
+        } catch (_e) { /* 源帧未就绪，下一帧再画 */ }
+        entry.el.dataset.cloneSlave = '1';
+      });
+    }
+    function scheduleCloneFrames() {
+      if (cloneRaf) return;
+      const step = () => {
+        cloneRaf = 0;
+        let has = false;
+        elements.forEach((entry) => {
+          if (isCloneSlave(entry.layer)) has = true;
+        });
+        if (!has) return;
+        drawCloneFrames();
+        cloneRaf = requestAnimationFrame(step);
+      };
+      cloneRaf = requestAnimationFrame(step);
     }
     /** 清单154 原生纹理芯图层：healthy=已确认真帧可接管；
         pending=确认中，canvas 先藏着画、旧芯画面照常显示不黑。 */
@@ -261,13 +347,27 @@
         label.className = 'stage-web-label';
         el.appendChild(label);
       } else if (layer.type === 'pdf') {
+        // PDF/PPT 逐页：一页一页播，不上下滚动。embed 不吃鼠标
+        // （以前每处各开一份、各自滚动，画布/回看/OBS 各显各的页）；
+        // 页码只认图层 pdfPage，翻页笔改它、三处一起换页。
         const embed = document.createElement('embed');
         embed.type = 'application/pdf';
-        embed.style.width = '100%';
-        embed.style.height = '100%';
-        embed.style.display = 'block';
-        embed.style.border = 'none';
+        embed.className = 'stage-doc-embed';
+        embed.style.cssText = 'width:100%;height:100%;display:block;' +
+          'border:none;pointer-events:none;background:#fff';
         el.appendChild(embed);
+        const slide = document.createElement('div');
+        slide.className = 'stage-doc-slide';
+        slide.style.cssText = 'position:absolute;inset:0;display:none;' +
+          'overflow:hidden;background:#fff;pointer-events:none';
+        el.appendChild(slide);
+        const msg = document.createElement('div');
+        msg.className = 'stage-doc-msg';
+        msg.style.cssText = 'position:absolute;inset:0;display:none;' +
+          'align-items:center;justify-content:center;color:#333;' +
+          'background:#fff;font-size:28px;padding:24px;text-align:center;' +
+          'pointer-events:none';
+        el.appendChild(msg);
       }
       return el;
     }
@@ -658,6 +758,13 @@
           }
           return;
         }
+        if (layer.type === 'video' && isCloneSlave(layer)) {
+          // 克隆贴源同一帧（drawCloneFrames），播完状态跟源走、不重复通知
+          entry.ended = source.ended;
+          entry.endNotified = !!source.ended;
+          applyEndedVisibility(entry, layer);
+          return;
+        }
         if (layer.type !== 'video' && layer.type !== 'audio') return;
         if (isSlaveVideo(layer)) return;
         const v = mediaEl(entry);
@@ -745,6 +852,108 @@
       child.style.marginLeft = box.marginLeftPct ? box.marginLeftPct + '%' : '';
       child.style.marginTop = box.marginTopPct ? box.marginTopPct + '%' : '';
       child.style.clipPath = '';
+    }
+
+    function applyDocLayer(entry, layer) {
+      const el = entry.el;
+      const embed = el.querySelector('.stage-doc-embed');
+      const slide = el.querySelector('.stage-doc-slide');
+      const msg = el.querySelector('.stage-doc-msg');
+      if (!embed || !slide || !msg) return;
+      const page = Math.max(1, Math.floor(layer.pdfPage) || 1);
+      const src = String(layer.src || '').split('#')[0];
+      const isPptx = /\.pptx$/i.test(src);
+      const showMsg = (text) => {
+        embed.style.display = 'none';
+        slide.style.display = 'none';
+        msg.style.display = text ? 'flex' : 'none';
+        if (text && msg.textContent !== text) msg.textContent = text;
+      };
+      if (!src) { showMsg(''); entry.pdfKey = ''; return; }
+      // 先问主进程要页数/逐页模型（缓存共用），回来再落页；
+      // 期间 PDF 先按当前页显示，不黑屏等。
+      const docKey = src + '|' + page;
+      if (entry.docKey !== docKey) {
+        entry.docKey = docKey;
+        loadDoc(src).then((doc) => {
+          if (entry.docKey !== docKey || !entry.layer ||
+              String(entry.layer.src || '').split('#')[0] !== src) return;
+          entry.doc = doc;
+          if (doc && doc.pageCount > 0 &&
+              entry.layer.pageCount !== doc.pageCount) {
+            entry.layer.pageCount = doc.pageCount;
+          }
+          applyDocLayer(entry, entry.layer);
+        });
+      }
+      const doc = entry.doc;
+      if (doc && doc.error) { showMsg(doc.error); return; }
+      if (isPptx) {
+        if (!doc || doc.kind !== 'pptx') { showMsg('PPT 打开中…'); return; }
+        const idx = Math.min(page, doc.slides.length) - 1;
+        const data = doc.slides[idx];
+        if (!data) { showMsg('PPT 没有页面'); return; }
+        embed.style.display = 'none';
+        msg.style.display = 'none';
+        slide.style.display = 'block';
+        const rs = currentOptions.renderScale > 0
+          ? Math.min(1, currentOptions.renderScale) : 1;
+        const dispH = Math.max(1, layer.height * rs);
+        const ptPx = dispH / Math.max(1, doc.slideH / 12700);
+        const key = src + '|' + idx + '|' + Math.round(dispH);
+        if (entry.slideKey !== key) {
+          entry.slideKey = key;
+          slide.style.background = data.bg || '#fff';
+          slide.textContent = '';
+          (data.shapes || []).forEach((sh) => {
+            const d = document.createElement('div');
+            d.style.cssText = 'position:absolute;overflow:hidden;' +
+              'left:' + (sh.x * 100) + '%;top:' + (sh.y * 100) + '%;' +
+              'width:' + (sh.w * 100) + '%;height:' + (sh.h * 100) + '%;' +
+              (sh.fill ? 'background:' + sh.fill + ';' : '');
+            if (sh.img) {
+              const img = document.createElement('img');
+              img.src = sh.img;
+              img.style.cssText = 'width:100%;height:100%;display:block;object-fit:fill';
+              d.appendChild(img);
+            }
+            (sh.paras || []).forEach((runs) => {
+              const pEl = document.createElement('div');
+              pEl.style.cssText = 'line-height:1.25;white-space:pre-wrap;' +
+                'word-break:break-word';
+              runs.forEach((run) => {
+                const span = document.createElement('span');
+                span.textContent = run.text;
+                span.style.fontSize = Math.max(6, run.sizePt * ptPx) + 'px';
+                span.style.fontWeight = run.bold ? '700' : '400';
+                span.style.color = run.color || '#000';
+                pEl.appendChild(span);
+              });
+              d.appendChild(pEl);
+            });
+            slide.appendChild(d);
+          });
+        }
+        el.dataset.docPage = String(idx + 1);
+        el.dataset.docPages = String(doc.slides.length);
+        return;
+      }
+      // PDF（或 .ppt 转好的 PDF）：只显示当前一页，整页铺满、无滚动条
+      slide.style.display = 'none';
+      msg.style.display = 'none';
+      embed.style.display = 'block';
+      let base = src;
+      if (doc && doc.pdfPath && L.pathToFileUrl) {
+        base = L.pathToFileUrl(doc.pdfPath);
+      }
+      const fullSrc = base + '#toolbar=0&navpanes=0&scrollbar=0' +
+        '&view=Fit&page=' + page;
+      if (entry.pdfKey !== fullSrc) {
+        entry.pdfKey = fullSrc;
+        embed.src = fullSrc;
+      }
+      el.dataset.docPage = String(page);
+      if (doc && doc.pageCount) el.dataset.docPages = String(doc.pageCount);
     }
 
     function applyLayer(entry, layer) {
@@ -1101,20 +1310,7 @@
           label.style.display = url ? 'none' : 'flex';
         }
       } else if (layer.type === 'pdf') {
-        const embed = el.querySelector('embed');
-        if (embed) {
-          embed.style.width = '100%';
-          embed.style.height = '100%';
-          const page = Math.max(1, Math.floor(layer.pdfPage) || 1);
-          const base = String(layer.src || '').split('#')[0];
-          const fullSrc = base ? base + '#toolbar=0&navpanes=0&page=' + page : '';
-          // 只在 src/页码变化时重设，避免每次 render 都重新加载 PDF
-          if (entry.pdfKey !== fullSrc) {
-            entry.pdfKey = fullSrc;
-            if (fullSrc) embed.src = fullSrc;
-            else embed.removeAttribute('src');
-          }
-        }
+        applyDocLayer(entry, layer);
       }
     }
 
@@ -1184,6 +1380,8 @@
       const seen = new Set();
       const layers = (scene && Array.isArray(scene.layers))
         ? scene.layers : [];
+      currentSceneIds = new Set(layers
+        .filter((l) => l && typeof l.id === 'string').map((l) => l.id));
       layers.forEach(function (layer, i) {
         // 畸形/重复 id 图层跳过，不能按 id 串到同一元素上
         if (!layer || typeof layer.id !== 'string' || !layer.id ||
@@ -1255,6 +1453,8 @@
           if (v) { v.pause(); v.muted = true; resetRate(v); }
         });
       }
+      scheduleCloneFrames();
+      drawCloneFrames();
       for (const [id, entry] of [...elements.entries()]) {
         if (!seen.has(id)) {
           const v = mediaEl(entry);
@@ -1306,6 +1506,7 @@
       elements.clear();
       continuePool.clear();
       if (widgetTimer) { clearInterval(widgetTimer); widgetTimer = null; }
+      if (cloneRaf) { cancelAnimationFrame(cloneRaf); cloneRaf = 0; }
     }
 
     return { render: render, elementFor: elementFor, pauseAll: pauseAll, destroy: destroy, setAudioGain: setAudioGain };

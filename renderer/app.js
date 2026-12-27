@@ -173,12 +173,12 @@
   const WIDGET_LABEL = {
     subtitle: '字幕', clock: '数字时钟', countdown: '倒计时', countup: '正计时',
   };
-  const MEDIA_TYPE_LABEL = { video: '视频', image: '图片', pdf: 'PDF', audio: '音乐' };
+  const MEDIA_TYPE_LABEL = { video: '视频', image: '图片', pdf: 'PDF/PPT', audio: '音乐' };
 
   function mediaTypeForPath(p) {
     const t = L.mediaTypeForPath ? L.mediaTypeForPath(p) : null;
     if (t) return t;
-    return /\.pdf$/i.test(String(p)) ? 'pdf' : null;
+    return /\.(pdf|ppt|pptx)$/i.test(String(p)) ? 'pdf' : null;
   }
   function midiMatchesSafe(mapping, msg) {
     if (!mapping || !msg) return false;
@@ -2204,9 +2204,7 @@
     } else if (layer.type === 'web') {
       enterWebInteract(layer); // 清单150 双击进网页
     } else if (layer.type === 'pdf') {
-      layer.pdfPage = Math.max(1, (layer.pdfPage || 1) + 1);
-      renderLayerProps(); renderMonitors(); touch();
-      setStatus('PDF 已翻到第 ' + layer.pdfPage + ' 页。');
+      flipDoc(1);
     }
   });
   $('preview-monitor').addEventListener('contextmenu', (e) => {
@@ -3789,6 +3787,56 @@
     return L.currentPresetIndex(state.scenes, state.pendingPresetId,
       state.programSceneId, state.previewSceneId, preferProgram);
   }
+  /* PDF/PPT 逐页（Zhang 2026-12-27）：拖进来就是播放状态，
+     翻页笔只翻页、不切预案（翻到头停住）。没有文档时翻页笔
+     才切预案。页码只有一个权威，画布/回看/输出三处按同一个
+     pdfPage 显示同一页，不各显各的。 */
+  function setDocPage(layerId, page, pageCount) {
+    [state.previewScene, state.programSnapshot].forEach((scene) => {
+      ((scene && scene.layers) || []).forEach((l) => {
+        if (l.id === layerId && l.type === 'pdf') {
+          l.pdfPage = page;
+          if (pageCount > 0) l.pageCount = pageCount;
+        }
+      });
+    });
+    renderMonitors();
+    pushProgram(false);
+    renderLayerProps();
+  }
+  async function flipDoc(dir) {
+    const scenes = [state.programSnapshot, state.previewScene];
+    for (const scene of scenes) {
+      const layers = ((scene && scene.layers) || [])
+        .filter((l) => l.type === 'pdf' && l.visible && l.src);
+      if (!layers.length) continue;
+      const layer = layers[layers.length - 1];
+      if (!(layer.pageCount > 0) && api && api.readDoc && L.fileUrlToPath) {
+        try {
+          const doc = await api.readDoc(
+            L.fileUrlToPath(String(layer.src).split('#')[0]));
+          if (doc && doc.pageCount > 0) layer.pageCount = doc.pageCount;
+          if (doc && doc.error) { setStatus(doc.error); return true; }
+        } catch (_e) { /* 页数读不到就先翻，渲染端会报错提示 */ }
+      }
+      const target = L.docFlipTarget ? L.docFlipTarget(scene, dir) : null;
+      if (!target) {
+        // 有文档就只翻页：到头停住，绝不切预案
+        setStatus(dir > 0 ? '已经是最后一页。' : '已经是第一页。');
+        return true;
+      }
+      setDocPage(target.layer.id, target.page, layer.pageCount || 0);
+      setStatus('第 ' + target.page + ' 页' +
+        (layer.pageCount > 0 ? ' / 共 ' + layer.pageCount + ' 页' : '') + '。');
+      return true;
+    }
+    return false;
+  }
+  function advanceOrFlipDoc(delta, output, source) {
+    flipDoc(delta).then((flipped) => {
+      if (!flipped) advancePreset(delta, output, source);
+    });
+  }
   function advancePreset(delta, output, source) {
     if (!state.scenes.length) return;
     const idx = L.nextPresetIndex(currentPresetIndex(output),
@@ -4079,7 +4127,7 @@
         (f.type.startsWith('video/') ? 'video'
           : f.type.startsWith('audio/') ? 'audio'
             : f.type.startsWith('image/') ? 'image'
-              : f.type === 'application/pdf' ? 'pdf' : null);
+              : (f.type === 'application/pdf' || /\.(ppt|pptx)$/i.test(f.name)) ? 'pdf' : null);
       if (!type) return;
       if (L.findDuplicateMedia(state.media, { name: f.name, size: f.size })) return;
       const media = {
@@ -4107,7 +4155,7 @@
         const n = addMediaListToCanvas(all);
         setStatus(n
           ? '已把 ' + n + ' 个素材放到画布上。'
-          : '没有可导入的视频/音乐/图片/PDF 文件。');
+          : '没有可导入的视频/音乐/图片/PDF/PPT 文件。');
       }
     } else {
       $('file-import-fallback').click();
@@ -4119,7 +4167,7 @@
     const n = addMediaListToCanvas(added);
     setStatus(n
       ? '已把 ' + n + ' 个素材放到画布上（浏览器预览临时文件，刷新后失效）。'
-      : '没有可导入的视频/音乐/图片/PDF 文件。');
+      : '没有可导入的视频/音乐/图片/PDF/PPT 文件。');
   });
 
   let missingCheckSeq = 0;
@@ -4415,7 +4463,7 @@
         else addLayerFromMedia(existing, null);
         return;
       }
-      setStatus('拖入的文件里没有可导入的视频/音乐/图片/PDF。');
+      setStatus('拖入的文件里没有可导入的视频/音乐/图片/PDF/PPT。');
       return;
     }
     if (point) {
@@ -5635,7 +5683,8 @@
         '" placeholder="时:分:秒"></div>';
     } else if (layer.type === 'pdf') {
       essential = '<div class="pt-row"><span class="pt-label">页码</span>' +
-        '<input type="number" class="pt-capsule" id="lp-pdf-page" min="1" step="1" value="' + layer.pdfPage + '"></div>';
+        '<input type="number" class="pt-capsule" id="lp-pdf-page" min="1" step="1" value="' + layer.pdfPage + '">' +
+        (layer.pageCount > 0 ? '<span>共 ' + layer.pageCount + ' 页</span>' : '') + '</div>';
     } else if (layer.type === 'playlist') {
       essential = '<div class="pt-row"><span class="pt-label">条目</span><span>' +
         layer.items.length + ' 条</span></div>';
@@ -5882,7 +5931,12 @@
         paint(); update(); pushProgram(false); setStatus('视频裁切已复原。'); });
       paint();
     })();
-    bindNum('lp-pdf-page', 'pdfPage', 1);
+    on('lp-pdf-page', 'change', (e) => {
+      const page = Math.max(1, Math.floor(Number(e.target.value)) || 1);
+      setDocPage(layer.id,
+        layer.pageCount > 0 ? Math.min(page, layer.pageCount) : page,
+        layer.pageCount || 0);
+    });
     on('lp-locked', 'click', () => {
       layer.locked = !layer.locked; renderLayers(); renderLayerProps(); touch();
     });
@@ -6644,9 +6698,9 @@
       if (e.code === 'Space') {
         e.preventDefault(); toggleProgressPlay(); // 空格=暂停/继续
       } else if (isNextKey || e.key === 'ArrowRight') {
-        e.preventDefault(); advancePreset(1, true, '翻页笔');
+        e.preventDefault(); advanceOrFlipDoc(1, true, '翻页笔');
       } else if (isPrevKey || e.key === 'ArrowLeft') {
-        e.preventDefault(); advancePreset(-1, true, '翻页笔');
+        e.preventDefault(); advanceOrFlipDoc(-1, true, '翻页笔');
       }
       return;
     }
@@ -6716,8 +6770,8 @@
       }
     }
     const layer = selectedLayer();
-    if (isNextKey) { e.preventDefault(); advancePreset(1, false, '翻页笔'); return; }
-    if (isPrevKey) { e.preventDefault(); advancePreset(-1, false, '翻页笔'); return; }
+    if (isNextKey) { e.preventDefault(); advanceOrFlipDoc(1, false, '翻页笔'); return; }
+    if (isPrevKey) { e.preventDefault(); advanceOrFlipDoc(-1, false, '翻页笔'); return; }
     if (e.code === 'Space') {
       // 空格 = 视频暂停/继续（Zhang 定），不再切下一个预案；
       // 输入框聚焦时上面已 return，空格正常打字。
@@ -6731,7 +6785,7 @@
       if (!nudge) {
         // 左右键 = 上一个/下一个预案，以当前正在播的为基准
         e.preventDefault();
-        advancePreset(e.key === 'ArrowRight' ? 1 : -1, false, '快捷键');
+        advanceOrFlipDoc(e.key === 'ArrowRight' ? 1 : -1, false, '快捷键');
         return;
       }
       if (layer && !layer.locked && state.blackout && state.settings.blackoutNoEdit &&
