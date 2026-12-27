@@ -1796,3 +1796,72 @@ background:linear-gradient(to right,#e85d04,#ff9f0a 62%,#ffc233);pointer-events:
 .preset-size-track input[type=range]{height:17px;background-color:transparent;
 background-size:100% 5px;background-repeat:no-repeat;background-position:center}
 .preset-size-track input[type=range]::-webkit-slider-runnable-track{height:5px;background:transparent}
+
+/* v0.20.9 Zhang 真机反馈：顶栏/预案行文字统一去胶囊、模式居中、
+   参数疏一点、声音数字进药丸、裁切/调整小字在标题行中间 */
+.menu-row{gap:18px;padding:10px 6px 4px}
+.menu-row .brand-name,.menu-row .menu-item,.menu-row .tool-btn,
+.menu-row .project-name,.menu-row .lock-btn,.menu-row .win-btn{
+  font-size:14px;background:transparent!important;border:none!important;
+  border-radius:6px;padding:4px 2px;color:#f5f5f7;min-height:28px}
+.menu-row .menu-item:hover,.menu-row .tool-btn:hover,.menu-row .win-btn:hover{
+  background:#2c2c2e!important}
+.menu-row .win-btn{width:30px;height:28px;border-radius:6px}
+.menu-row .tool-screen{font-weight:600}
+#module-presets .module-title{font-size:14px;gap:14px}
+#module-presets .module-name,#module-presets .preset-group-btn,
+#module-presets .preset-size-ctl,#module-presets #btn-shortcut-set{
+  font-size:14px;background:transparent!important;border:none!important;
+  border-radius:6px;padding:4px 2px;color:#f5f5f7;min-height:28px}
+#module-presets .preset-group-btn.active{color:#ff9f0a;font-weight:700}
+#module-presets .preset-group-add{font-size:18px;line-height:1;padding:2px 6px}
+#module-presets .preset-size-ctl{margin-right:0;gap:10px}
+#module-presets .preset-size-bubble{position:static;transform:none;
+  background:transparent;color:#f5f5f7;font-size:14px;font-weight:400;padding:0}
+#module-presets .preset-size-track input[type=range]{width:150px}
+#module-canvas .canvas-title{position:relative}
+#module-canvas .canvas-title .mode-tabs{position:absolute;left:50%;
+  transform:translateX(-50%);margin-left:0;z-index:2}
+@media(max-width:1100px){#module-canvas .canvas-title .mode-tab{padding:5px 10px}}
+/* 参数不挤：标签收窄、行距和内边距放开一点 */
+#module-params .module-body{padding:0 12px 12px}
+.param-target{font-size:12.5px}
+.pt-row{gap:8px;margin:7px 0;min-height:30px}
+.pt-label{width:68px;font-size:12.5px}
+.pt-capsule{padding:7px 12px}
+.pt-xy{gap:6px}
+.pt-numcell{padding:5px 8px;gap:5px}
+.pt-crop-grid{gap:6px}
+.pt-divider{margin:10px -2px}
+.pt-subhint{flex:1;min-width:0;text-align:center;color:#8e8e93;
+  font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pt-trim-track{border-radius:12px}
+.pt-ruler-row{display:flex;align-items:center;gap:8px}
+.pt-ruler{flex:1}
+.pt-ruler-end{color:#8e8e93;font-size:11px;font-variant-numeric:tabular-nums}
+.pt-ruler-handle{position:absolute;top:0;bottom:0;width:4px;margin-left:-2px;
+  background:#ffd60a;border-radius:2px;cursor:ew-resize;z-index:2}
+.pt-ruler-handle::before{content:"";position:absolute;top:-3px;left:50%;
+  transform:translateX(-50%);width:10px;height:10px;border-radius:50%;
+  background:#ffd60a}
+/* 声音数字放药丸里面右边；拖动中间没有框框/把手 */
+.vp-vol-capsule .vp-vol-num{position:absolute;right:12px;top:50%;
+  transform:translateY(-50%);z-index:2;width:auto;text-align:right;
+  color:#fff;font-weight:600;font-variant-numeric:tabular-nums;
+  text-shadow:0 1px 3px rgba(0,0,0,.55);pointer-events:none}
+.vp-vol-capsule .vp-vol{background:transparent!important;outline:none}
+.vp-vol-capsule .vp-vol::-webkit-slider-thumb{width:0;height:38px;
+  background:transparent;border:none;box-shadow:none}
+.vp-vol-capsule .vp-vol::-webkit-slider-runnable-track{background:transparent;border:none}
+.pt-volume-capsule .pt-vol-num{position:absolute;right:8px;top:50%;
+  transform:translateY(-50%);z-index:2;width:40px;background:transparent!important;
+  border:none!important;outline:none;text-align:right;color:#fff;font-weight:600;
+  text-shadow:0 1px 3px rgba(0,0,0,.55);padding:2px 0}
+.menu-row{padding:4px 6px 2px}
+.menu-row .menu-item,.menu-row .tool-btn,.menu-row .win-btn{min-height:24px;padding:2px}
+#module-canvas .canvas-title .mode-tabs{left:50%!important;
+  transform:translateX(-50%)!important;margin-left:0!important;
+  background:#2c2c2e;border-radius:999px;padding:3px}
+#menubar{height:40px}
+.menu-row{height:40px;padding:0 6px;align-items:center}
+.menu-row .brand{padding:0;line-height:1.2}

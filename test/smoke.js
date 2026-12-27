@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.8');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.9');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -287,7 +287,7 @@ async function main() {
         groups.textContent.includes('分组 1') &&
         !groups.textContent.includes('全部预案') &&
         !/分组 1 \d/.test(groups.textContent) &&
-        groups.textContent.includes('新建分组'),
+        [...groups.querySelectorAll('button')].some((b) => b.getAttribute('aria-label') === '新建分组' && b.textContent.trim() === '＋'),
       noLibrary: !document.getElementById('module-library') &&
         document.getElementById('zone-left').style.display === 'none',
       noCanvasLabel: !document.getElementById('canvas-size-label') &&
@@ -1266,7 +1266,7 @@ async function main() {
     await js(`document.querySelectorAll('.module-collapse').length`) === 0);
   // 新建分组（ask 对话框）+ 移入 + 切换
   await js(`[...document.querySelectorAll('.preset-group-btn')]
-    .find((b) => b.textContent.includes('新建分组')).click()`);
+    .find((b) => b.getAttribute('aria-label') === '新建分组').click()`);
   await sleep(400);
   check('新建分组弹出输入框', await js(`!!document.getElementById('ask-dialog')`) === true);
   await js(`document.getElementById('ask-dialog-input').value = '开场组'`);
@@ -2057,7 +2057,7 @@ async function main() {
   await sleep(600);
   // 98 空分组无提示文字
   await js(`[...document.querySelectorAll('.preset-group-btn')]
-    .find((b) => b.textContent.includes('新建分组')).click()`);
+    .find((b) => b.getAttribute('aria-label') === '新建分组').click()`);
   await sleep(400);
   await js(`document.getElementById('ask-dialog-input').value = '空组98'`);
   key('Return');
@@ -2319,7 +2319,7 @@ async function main() {
   // 105 删除分组预案一起删
   await js(`(() => { window.confirm = () => true; return true; })()`);
   await js(`[...document.querySelectorAll('.preset-group-btn')]
-    .find((b) => b.textContent.includes('新建分组')).click()`);
+    .find((b) => b.getAttribute('aria-label') === '新建分组').click()`);
   await sleep(400);
   await js(`document.getElementById('ask-dialog-input').value = '待删组105'`);
   key('Return');
@@ -2876,13 +2876,40 @@ async function main() {
       noEmoji: !document.body.textContent.includes('\u{1F50A}') &&
         !document.body.textContent.includes('\u{1F507}') };
   })()`);
-  check('苹果喇叭+音量渐变药丸+调整大小药丸无80/600（v0.20.8）',
+  check('苹果喇叭+音量渐变药丸+调整大小无80/600（v0.20.9）',
     v208.label === '调整大小' && !v208.ctlText.includes('80') &&
     !v208.ctlText.includes('600') && v208.min === '80' && v208.max === '600' &&
     v208.step === '1' && Number(v208.bubble) >= 80 &&
     v208.caps === 2 && v208.speakerSvg === 2 && v208.mutedSlash &&
     v208.grad.includes('linear-gradient') && v208.noEmoji, JSON.stringify(v208));
-  await shot('01-v0.20.8苹果喇叭渐变音量调整大小药丸.png');
+  const v209 = await js(`(() => {
+    const cap = document.querySelector('.vp-vol-capsule');
+    const num = cap && cap.querySelector('.vp-vol-num');
+    const topBtns = [...document.querySelectorAll('.menu-row .menu-item, .menu-row .tool-btn')];
+    const fonts = [...new Set(topBtns.map((b) => getComputedStyle(b).fontSize))];
+    const tabs = document.querySelector('#module-canvas .mode-tabs');
+    const title = document.querySelector('#module-canvas .canvas-title');
+    const tr = tabs.getBoundingClientRect(); const ti = title.getBoundingClientRect();
+    const canvasVideos = [...document.querySelectorAll('#preview-stage video')];
+    return { numInside: !!num, fonts,
+      topBg: topBtns.length ? getComputedStyle(topBtns[0]).backgroundColor : '',
+      modeCenterOff: Math.abs((tr.left + tr.width / 2) - (ti.left + ti.width / 2)),
+      audioOwner: document.body.dataset.audioOwner || '',
+      canvasAudible: canvasVideos.some((v) => !v.muted),
+      trimPlay: !!document.getElementById('lp-trim-play'),
+      adjustHandle: !!document.querySelector('.pt-ruler-handle'),
+      adjustPill: !!document.getElementById('lp-adjust-pill'),
+      subhints: document.querySelectorAll('.pt-subhint').length,
+      groupAdd: (() => { const b = document.querySelector('.preset-group-add');
+        return b ? b.textContent.trim() : ''; })() };
+  })()`);
+  check('v0.20.9 数字进药丸+顶栏统一去胶囊+模式居中+实时画布出声+裁切无播放键',
+    v209.numInside && v209.fonts.length === 1 && v209.fonts[0] === '14px' &&
+    v209.modeCenterOff < 6 && ['output','canvas'].includes(v209.audioOwner) &&
+    (v209.audioOwner !== 'canvas' || v209.canvasAudible) && !v209.trimPlay &&
+    v209.adjustHandle && !v209.adjustPill && v209.subhints === 2 &&
+    v209.groupAdd === '＋', JSON.stringify(v209));
+  await shot('01-v0.20.9实时声音数字进药丸去胶囊.png');
   await shot('01-v0.20.3输出音柱无预案倒数.png');
   // v0.20.4 单击未播预案参数只显示三项 + 播完动作自动保存
   const gotoCard = await cardCenter('v18-goto');

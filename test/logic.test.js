@@ -1732,6 +1732,12 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
   assert.strictEqual(L.mpvLayerEligible(bright), false, '改了亮度走浏览器核心');
 }
 
+// v0.20.9 实时没声音：输出窗没开时实时声音归画布，预编归回显，只出一份
+assert.strictEqual(L.decideAudioOwner(true, false), 'canvas', '实时无输出窗画布出声');
+assert.strictEqual(L.decideAudioOwner(false, false), 'echo', '预编无输出窗回显出声');
+assert.strictEqual(L.decideAudioOwner(true, true), 'output', '输出窗开着归输出');
+assert.strictEqual(L.decideAudioOwner(false, true), 'output', '预编输出窗开着归输出');
+
 // 清单125 mpv 抓帧：双文件乒乓、失败不发旧帧（假 IPC，不起进程）
 (async () => {
   const fs125 = require('fs');

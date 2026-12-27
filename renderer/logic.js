@@ -1490,6 +1490,13 @@
     return scene.soundLayerId;
   }
   /** 点喇叭图标：把某图层设为主声音；再点一次全部静音（allowMulti 时独立开关） */
+  /** 声音归谁（只出一份）：输出窗真开着归输出；没开时实时归画布
+      （画布=节目画面且是唯一解码，回显从属停解码出不了声），
+      预编归回显。以前实时画布强制静音+回显从属 = 实时没声音。 */
+  function decideAudioOwner(realtime, hasLiveOutputWindow) {
+    if (hasLiveOutputWindow) return 'output';
+    return realtime ? 'canvas' : 'echo';
+  }
   function toggleSceneSound(scene, layerId, allowMulti) {
     const layer = audioLayersOf(scene).find((l) => l.id === layerId);
     if (!layer) return null;
@@ -2348,7 +2355,7 @@
   function defaultLayout() {
     return {
       zones: { left: [], right: ['monitor', 'params'], bottom: ['presets'] },
-      sizes: { leftWidth: 290, rightWidth: 320, bottomHeight: 316, outputWidth: 320,
+      sizes: { leftWidth: 290, rightWidth: 392, bottomHeight: 316, outputWidth: 320,
         moduleHeights: { monitor: 256, params: 224 } },
       collapsed: [],
       hidden: [],
@@ -3116,7 +3123,7 @@
     createCue, advanceCue,
     createHistory, midiMatches,
     normalizeProject, AUDIO_LAYER_TYPES, isAudioLayer, audioLayersOf,
-    normalizeSceneAudio, toggleSceneSound, designateNewAudioLayer,
+    normalizeSceneAudio, toggleSceneSound, designateNewAudioLayer, decideAudioOwner,
     mediaTypeForPath, pathToFileUrl, fileUrlToPath, fileNameOf, joinPath,
     packageProjectData, applyBaseDir, normalizeWebUrl, sceneMissingMedia, audioLevelFromDb, presetEndActionIcon,
     nextPresetIndex, currentPresetIndex, shortcutBadgeText, assignShortcut, deletePresetGroup,

@@ -32,6 +32,18 @@
       '<path d="M14 9.2a4 4 0 0 1 0 5.6M16.4 6.8a7.4 7.4 0 0 1 0 10.4M18.8 4.4a10.8 10.8 0 0 1 0 15.2" ' +
       'fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>';
   }
+  /* 音量拉到 0 就是静音：图标/状态都按有效静音显示（Zhang 2026-12-27） */
+  const prevVolumeByLayer = new Map();
+  function layerVolumePct(layer) {
+    return Math.round((layer && layer.volume != null ? layer.volume : 1) * 100);
+  }
+  function layerEffMuted(layer) {
+    return !layer || !!layer.muted || layerVolumePct(layer) <= 0;
+  }
+  function rememberVolume(layer) {
+    const v = layerVolumePct(layer);
+    if (layer && v > 0) prevVolumeByLayer.set(layer.id, v);
+  }
   function clampNum(v, min, max, fallback) {
     const n = Number(v);
     if (Number.isNaN(n)) return fallback;
@@ -524,6 +536,7 @@
     oldStage.style.opacity = '0';
     oldProgramRenderer.pauseAll();
     if (programRenderer.setAudioGain) programRenderer.setAudioGain(1);
+    if (previewRenderer.setAudioGain) previewRenderer.setAudioGain(1);
     const echo = typeof firstEchoRenderer === 'function' ? firstEchoRenderer() : null;
     if (echo && echo.setAudioGain) echo.setAudioGain(1);
   }
@@ -541,6 +554,7 @@
         const gain = L.fadeEnvelope(p).into;
         const echo = firstEchoRenderer();
         if (echo && echo.setAudioGain) echo.setAudioGain(gain);
+        if (previewRenderer.setAudioGain) previewRenderer.setAudioGain(gain);
         if (p < 1) activeTransition.raf = requestAnimationFrame(stepGain);
         else finishMonitorTransition();
       };
@@ -556,7 +570,7 @@
       blackout: false, blackoutMute: state.settings.blackoutMute,
       transportPaused: state.programPaused,
         independentAudioLayerIds: [...(state.independentMusicIds || [])],
-      audioEnabled: !outputOwnsAudio(),
+      audioEnabled: !outputOwnsAudio() && !canvasOwnsAudio(),
       audioGain: currentTransitionGain(),
       audioGain: 1,
       volumeScale: (state.settings.outputVolume == null
@@ -1826,7 +1840,7 @@
         transportPaused: state.programPaused,
         independentAudioLayerIds: [...(state.independentMusicIds || [])],
         // 清单120：回显第一路接管声音+播完回调，隐藏节目渲染器停解码
-        audioEnabled: first && !outputOwnsAudio(),
+        audioEnabled: first && !outputOwnsAudio() && !canvasOwnsAudio(),
         audioGain: currentTransitionGain(),
         volumeScale: (state.settings.outputVolume == null
           ? 80 : state.settings.outputVolume) / 100,
@@ -2284,17 +2298,35 @@
   }
   /** 输出窗口是否正在播：是则声音归输出窗口，控制端监视器静音，
       避免同一声音响两遍；否则监视器出声方便试听。 */
+  /* 真正会打开的输出口：没被关掉，且主屏要已点播放武装过。
+     只绑了显示器但输出窗没开时不能把声音判给输出窗，
+     否则控制端全静音、输出窗又不存在 = 没声音。 */
+  function audioPort() {
+    if (!api || !state.outputLive || state.blackout) return null;
+    return livePorts().find((port) => {
+      if (state.closedOutputIds.has(String(port.outputId))) return false;
+      const d = state.displays.find((x) =>
+        String(x.id) === String(port.outputId));
+      if (d && d.primary && !state.primaryOutputArmed) return false;
+      return true;
+    }) || null;
+  }
   function outputOwnsAudio() {
     // 清单102：关闭输出=输出窗口关掉回桌面，声音不再归输出窗口
-    if (state.blackout) return false;
-    return !!(api && state.outputLive && livePorts().some((port) =>
-      !state.closedOutputIds.has(String(port.outputId))));
+    return !!audioPort();
   }
   function audioDisplayId() {
-    if (!state.outputLive) return null;
-    const port = livePorts().find((pt) =>
-      !state.closedOutputIds.has(String(pt.outputId)));
+    const port = audioPort();
     return port ? port.outputId : null;
+  }
+  /* 声音归谁（只出一份）：输出窗真开着归输出窗；没开时实时归画布
+     （画布就是节目画面、也是唯一解码，回显从属停解码没法出声，
+     以前画布强制静音+回显从属 = 实时没声音、预编反而有声）；
+     预编归回显/节目渲染器，画布编辑不发声。 */
+  function canvasOwnsAudio() {
+    return L.decideAudioOwner
+      ? L.decideAudioOwner(!!state.settings.realtime, outputOwnsAudio()) === 'canvas'
+      : !!state.settings.realtime && !outputOwnsAudio();
   }
   function renderMonitors() {
     const restart = programRestartPending;
@@ -2303,6 +2335,9 @@
     previewRestartPending = false;
     // 编辑画布永远静音（只是编辑视图）；输出监视仅在无输出窗口时出声
     const profile124 = currentPreviewProfile();
+    document.body.dataset.audioOwner = L.decideAudioOwner
+      ? L.decideAudioOwner(!!state.settings.realtime, outputOwnsAudio())
+      : '';
     document.body.dataset.previewProfile = JSON.stringify(profile124);
     previewRenderer.render(state.previewScene, state.canvas, {
       renderScale: window.PlaybackCore
@@ -2316,7 +2351,10 @@
       restartVideosOnSceneChange: previewRestart,
       // 清单112/120：实时画布就是节目画面，图层播完以画布这份解码为准
       onLayerEnded: state.settings.realtime ? handleProgramLayerEnded : null,
-      audioEnabled: false,
+      audioEnabled: canvasOwnsAudio(),
+      audioGain: currentTransitionGain(),
+      volumeScale: (state.settings.outputVolume == null
+        ? 80 : state.settings.outputVolume) / 100,
       transportPaused: state.canvasPaused ||
         (state.settings.realtime && state.blackout && state.settings.blackoutMute),
       independentAudioLayerIds: [...(state.independentMusicIds || [])],
@@ -2342,7 +2380,7 @@
       blackoutMute: state.settings.blackoutMute,
       transportPaused: state.programPaused,
         independentAudioLayerIds: [...(state.independentMusicIds || [])],
-      audioEnabled: !outputOwnsAudio(),
+      audioEnabled: !outputOwnsAudio() && !canvasOwnsAudio(),
       volumeScale: (state.settings.outputVolume == null
         ? 80 : state.settings.outputVolume) / 100,
       editBadges: false,
@@ -4854,7 +4892,9 @@
     });
     const add = document.createElement('button');
     add.className = 'preset-group-btn preset-group-add';
-    add.textContent = '+ 新建分组';
+    add.textContent = '＋';
+    add.title = '新建分组';
+    add.setAttribute('aria-label', '新建分组');
     add.addEventListener('click', addSceneGroup);
     col.appendChild(add);
   }
@@ -5508,10 +5548,10 @@
     const trimHtml = layer.type === 'video'
       ? '<div class="pt-trim"><div class="pt-row pt-subhead">' +
         '<span class="pt-subicon" aria-hidden="true">▭▶</span><span class="pt-subtitle">视频裁切</span>' +
+        '<span class="pt-subhint">拖黄色两端 ‹ › 去头去尾</span>' +
         '<span class="menu-spacer"></span>' +
         '<button type="button" class="pt-restore-red" id="lp-trim-reset" title="裁切复原">复原</button></div>' +
         '<div class="pt-trim-wrap">' +
-        '<button type="button" class="pt-trim-play" id="lp-trim-play" title="预览剪后那段" aria-label="预览剪后那段">▶</button>' +
         '<div class="pt-trim-track" id="lp-trim-track" data-duration="' + trimDur + '"' +
           (trimThumb ? ' style="background-image:url(&quot;' + trimThumb + '&quot;)"' : '') + '>' +
         '<div class="pt-trim-dim left" id="lp-trim-dim-l"></div>' +
@@ -5522,7 +5562,6 @@
         '<span class="pt-trim-handle left" data-trim="in">‹</span>' +
         '<span class="pt-trim-playhead"></span>' +
         '<span class="pt-trim-handle right" data-trim="out">›</span></div></div></div>' +
-        '<div class="pt-trim-hint">拖黄色两端 ‹ › 去头去尾 · 点播放预览剪后</div>' +
         '<div class="pt-row pt-trim-manual"><span>从</span>' +
         '<input type="text" class="pt-capsule" id="lp-trim-in" value="' + L.formatTrimTime(trimNorm.trimIn) + '" title="分:秒.百分秒">' +
         '<span>到</span><input type="text" class="pt-capsule" id="lp-trim-out" value="' +
@@ -5582,7 +5621,10 @@
     const adjustHtml =
       '<div class="pt-adjust"><div class="pt-row pt-subhead">' +
       '<span class="pt-subicon pt-adjust-icon" aria-hidden="true">◉</span>' +
-      '<span class="pt-subtitle">调整</span><span class="menu-spacer"></span>' +
+      '<span class="pt-subtitle">调整</span>' +
+      '<span class="pt-subhint">← 左右滑 → 共 17 项 · 第 ' +
+        (ADJUST_ITEMS.indexOf(adjSel) + 1) + '/17 项 · 改过的圆圈变黄边</span>' +
+      '<span class="menu-spacer"></span>' +
       '<button type="button" class="pt-restore-red" id="lp-adjust-reset" title="调整复原">复原</button></div>' +
       '<div class="pt-adjust-strip" id="lp-adjust-strip" role="listbox" aria-label="调整项目">' +
       ADJUST_ITEMS.map((it) => {
@@ -5595,16 +5637,13 @@
           '<span class="pt-adjust-name">' + it.label + '</span>' +
           '<span class="pt-adjust-val">' + (v > 0 ? '+' + v : String(v)) + '</span></button>';
       }).join('') + '</div>' +
-      '<div class="pt-adjust-hint">← 左右滑 → 共 17 项 · 第 ' +
-        (ADJUST_ITEMS.indexOf(adjSel) + 1) + '/17 项 · 改过的圆圈变黄边</div>' +
-      '<div class="pt-adjust-pill" id="lp-adjust-pill">' + adjSel.label + ' ' +
-        (adjSelVal > 0 ? '+' + adjSelVal : String(adjSelVal)) + '</div>' +
-      '<div class="pt-ruler" id="lp-adjust-ruler" title="点哪到哪，滚轮微调" role="slider" aria-label="' +
+      '<div class="pt-ruler-row"><span class="pt-ruler-end">-100</span>' +
+      '<div class="pt-ruler" id="lp-adjust-ruler" title="拖黄色竖条，点哪到哪，滚轮微调" role="slider" aria-label="' +
         adjSel.label + '" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="' + adjSelVal + '" tabindex="0">' +
       '<span class="pt-ruler-center"></span>' +
-      '<span class="pt-ruler-dot" id="lp-adjust-dot" style="left:' +
+      '<span class="pt-ruler-handle" id="lp-adjust-dot" style="left:' +
         ((adjSelVal + 100) / 2) + '%"></span></div>' +
-      '<div class="pt-ruler-scale"><span>-100</span><span>0</span><span>+100</span></div></div>';
+      '<span class="pt-ruler-end">+100</span></div></div>';
     box.innerHTML =
       '<div class="param-target">' +
       '<div class="pt-row"><span class="pt-label">媒体名称</span>' +
@@ -5628,13 +5667,13 @@
       (audible
         ? '<div class="pt-row"><span class="pt-label">音量</span>' +
             '<div class="pt-volume-capsule" id="lp-volume-capsule" title="拖动调音量，点喇叭静音">' +
-            '<button type="button" class="pt-speaker' + (layer.muted ? ' muted' : '') + '" id="lp-sound-toggle" title="' +
-              (layer.muted ? '静音，点此设为主声音' : '有声，点此静音') + '">' +
-              speakerIcon(layer.muted) + '</button>' +
+            '<button type="button" class="pt-speaker' + (layerEffMuted(layer) ? ' muted' : '') + '" id="lp-sound-toggle" title="' +
+              (layerEffMuted(layer) ? '静音，点此恢复声音' : '有声，点此静音') + '">' +
+              speakerIcon(layerEffMuted(layer)) + '</button>' +
             '<div class="pt-volume-fill" id="lp-volume-fill" style="width:' +
-              (layer.muted ? 0 : volPct) + '%"></div></div>' +
-            '<input type="number" class="pt-vol-num" id="lp-volume-num" min="0" max="100" step="1" value="' +
-              (layer.muted ? 0 : volPct) + '">' +
+              (layer.muted ? 0 : volPct) + '%"></div>' +
+            '<input type="number" class="pt-vol-num" id="lp-volume-num" min="0" max="100" step="1" aria-label="音量数字" value="' +
+              (layer.muted ? 0 : volPct) + '"></div>' +
             '<input type="range" class="hidden" id="lp-volume" min="0" max="100" step="1" value="' +
               (layer.muted ? 0 : volPct) + '"></div>'
         : '') +
@@ -5741,13 +5780,6 @@
         if (state.programSnapshot) state.programSnapshot.layers.forEach((l) => {
           if (l.id === srcLayer.id || l.cloneOf === srcLayer.id || l.id === layer.id) { l.trimIn = 0; l.trimOut = 0; } });
         paint(); update(); pushProgram(false); setStatus('视频裁切已复原。'); });
-      on('lp-trim-play', 'click', () => {
-        const n = paint();
-        srcLayer.playing = true; layer.playing = true;
-        seekLayerByFraction(state.settings.realtime ? 'program' : 'preview',
-          srcLayer, dur ? n.trimIn / dur : 0);
-        renderMonitors(); if (state.settings.realtime) pushProgram(false);
-      });
       paint();
     })();
     bindNum('lp-pdf-page', 'pdfPage', 1);
@@ -5797,11 +5829,23 @@
       update();
     });
     on('lp-sound-toggle', 'click', () => {
-      if (L.toggleSceneSound) L.toggleSceneSound(state.previewScene, layer.id, allowMultiAudio());
+      if (!layer.muted && layerVolumePct(layer) <= 0) {
+        // 拉到 0 的静音：点喇叭恢复拉之前音量（没有记录给 80）
+        layer.volume = (prevVolumeByLayer.get(layer.id) || 80) / 100;
+        if (L.normalizeSceneAudio) {
+          state.previewScene.soundLayerId = layer.id;
+          L.normalizeSceneAudio(state.previewScene, allowMultiAudio());
+        }
+      } else {
+        rememberVolume(layer);
+        if (L.toggleSceneSound) L.toggleSceneSound(state.previewScene, layer.id, allowMultiAudio());
+      }
+      syncLayerAudioToProgram(layer);
       renderLayers(); renderLayerProps(); update();
     });
     const setVolume = (pct) => {
       const v = Math.max(0, Math.min(100, Number(pct) || 0));
+      if (v > 0) prevVolumeByLayer.set(layer.id, v);
       layer.volume = v / 100;
       if (v > 0 && layer.muted && L.toggleSceneSound) {
         L.toggleSceneSound(state.previewScene, layer.id, allowMultiAudio());
@@ -5812,6 +5856,14 @@
       if (n && document.activeElement !== n) n.value = layer.muted ? 0 : v;
       const fill = $('lp-volume-fill');
       if (fill) fill.style.width = (layer.muted ? 0 : v) + '%';
+      const spk = $('lp-sound-toggle');
+      if (spk) {
+        const eff = layerEffMuted(layer);
+        spk.innerHTML = speakerIcon(eff);
+        spk.classList.toggle('muted', eff);
+        spk.title = eff ? '静音，点此恢复声音' : '有声，点此静音';
+      }
+      syncLayerAudioToProgram(layer);
       update();
     };
     on('lp-volume', 'input', (e) => setVolume(e.target.value));
@@ -5824,7 +5876,7 @@
           (e.clientX - r.left) / Math.max(1, r.width))) * 100));
       };
       cap.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('#lp-sound-toggle')) return;
+        if (e.target.closest('#lp-sound-toggle, #lp-volume-num')) return;
         e.preventDefault();
         try { cap.setPointerCapture(e.pointerId); } catch (_e) {}
         fromEvent(e);
@@ -5883,8 +5935,6 @@
         const item = ADJUST_ITEMS.find((it) => it.key === adjustSelKey);
         const dot = $('lp-adjust-dot');
         if (dot) dot.style.left = ((v + 100) / 2) + '%';
-        const pill = $('lp-adjust-pill');
-        if (pill && item) pill.textContent = item.label + ' ' + (v > 0 ? '+' + v : String(v));
         ruler.setAttribute('aria-valuenow', String(v));
         const btn = strip.querySelector('[data-adjust="' + adjustSelKey + '"]');
         if (btn) {
@@ -7371,8 +7421,8 @@
         '<span class="vp-volume"><span class="vp-vol-capsule">' +
           '<span class="vp-vol-fill"></span>' +
           '<button class="vp-speaker" title="点喇叭静音/有声">' + speakerIcon(false) + '</button>' +
-          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="拖动调音量"></span>' +
-          '<span class="vp-vol-num">100</span></span>';
+          '<input type="range" class="vp-vol" min="0" max="100" step="1" value="100" title="拖动调音量">' +
+          '<span class="vp-vol-num">100</span></span></span>';
       // 鼠标放进度条上，对应视频亮框（不用点，不误触进度）
       row.addEventListener('mouseenter', () => {
         document.querySelectorAll('#preview-stage [data-layer-id="' + layer.id + '"]')
@@ -7395,8 +7445,17 @@
       });
       row.querySelector('.vp-speaker').addEventListener('click', () => {
         const cur = state.previewScene.layers.find((l) => l.id === layer.id) || layer;
-        if (L.toggleSceneSound) {
-          L.toggleSceneSound(state.previewScene, cur.id, allowMultiAudio());
+        if (!cur.muted && layerVolumePct(cur) <= 0) {
+          cur.volume = (prevVolumeByLayer.get(cur.id) || 80) / 100;
+          state.previewScene.soundLayerId = cur.id;
+          if (L.normalizeSceneAudio) {
+            L.normalizeSceneAudio(state.previewScene, allowMultiAudio());
+          }
+        } else {
+          rememberVolume(cur);
+          if (L.toggleSceneSound) {
+            L.toggleSceneSound(state.previewScene, cur.id, allowMultiAudio());
+          }
         }
         syncLayerAudioToProgram(cur);
         renderLayers(); renderLayerProps(); renderMonitors();
@@ -7408,6 +7467,7 @@
       row.querySelector('.vp-vol').addEventListener('input', (e) => {
         const cur = state.previewScene.layers.find((l) => l.id === layer.id) || layer;
         const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+        if (v > 0) prevVolumeByLayer.set(cur.id, v);
         cur.volume = v / 100;
         if (v > 0 && cur.muted && L.toggleSceneSound) {
           L.toggleSceneSound(state.previewScene, cur.id, allowMultiAudio());
@@ -7585,10 +7645,10 @@
           (p.el && p.el.paused && !sharedProgress(layer));
         row.querySelector('.vp-toggle').textContent = paused ? '▶' : '⏸';
         const stateEl = row.querySelector('.vp-sound-state');
-        stateEl.textContent = layer.muted ? '静音' : '有声';
-        stateEl.classList.toggle('on', !layer.muted);
+        stateEl.textContent = layerEffMuted(layer) ? '静音' : '有声';
+        stateEl.classList.toggle('on', !layerEffMuted(layer));
         const speaker = row.querySelector('.vp-speaker');
-        const mutedNow = !!layer.muted;
+        const mutedNow = layerEffMuted(layer);
         if (speaker.dataset.muted !== String(mutedNow)) {
           speaker.dataset.muted = String(mutedNow);
           speaker.innerHTML = speakerIcon(mutedNow);
