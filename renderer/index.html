@@ -12,17 +12,23 @@
     <div class="menu-row top-row">
       <div class="brand"><span class="brand-name">AdouPlay</span></div>
       <nav id="main-menu" aria-label="主菜单">
-        <button type="button" class="menu-item" data-menu="file" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown">▭ 文件</button>
-        <button type="button" class="menu-item" data-menu="settings" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown">⚙ 设置</button>
+        <button type="button" class="menu-item" data-menu="file" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>文件</button>
+        <button type="button" class="menu-item" data-menu="settings" aria-haspopup="menu" aria-expanded="false" aria-controls="menu-dropdown"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg>设置</button>
       </nav>
-      <button type="button" id="btn-layout-menu" class="tool-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="context-menu" title="模块布局：移动/调大小/恢复默认">▦ 布局</button>
-      <button type="button" id="btn-screen-manager" class="tool-btn text-btn tool-screen" title="屏幕管理：添加显示器和屏幕，把画面映射到大屏">▭ 屏幕管理</button>
+      <button type="button" id="btn-layout-menu" class="tool-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="context-menu" title="模块布局：移动/调大小/恢复默认"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 10h17M10 10v10"/></svg>布局</button>
+      <span class="top-sep" aria-hidden="true"></span>
+      <button type="button" id="btn-screen-manager" class="tool-btn text-btn tool-screen" title="屏幕管理：添加显示器和屏幕，把画面映射到大屏"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M12 16.5V20M8.5 20h7"/></svg>屏幕管理</button>
       <button type="button" id="btn-blackout" class="tool-btn tool-black" title="关闭输出：只关输出画面，显示器回桌面" aria-label="关闭输出" aria-pressed="false"><svg class="display-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="2.5" y="4" width="19" height="12.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect class="display-icon-screen" x="5" y="6.5" width="14" height="7.5" rx="0.8" fill="currentColor"/><path d="M12 16.5v3M8 21h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg> 输出</button>
+      <span class="top-sep" aria-hidden="true"></span>
+      <span class="out-adjust top-out-adjust" title="输出亮度 / 对比度">
+        <span title="输出亮度"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/></svg>亮度 <input id="out-brightness" type="number" aria-label="输出亮度" min="-100" max="100" step="5" value="0"></span>
+        <span title="输出对比度"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/></svg>对比度 <input id="out-contrast" type="number" aria-label="输出对比度" min="-100" max="100" step="5" value="0"></span>
+      </span>
       <div class="menu-spacer"></div>
       <span id="project-name" class="project-name">未命名工程</span>
       <button type="button" id="btn-lock" class="lock-btn hidden" title="锁屏" aria-label="锁屏">🔒 锁屏</button>
       
-      <button type="button" id="btn-lock-toolbar" class="tool-btn" title="锁屏" aria-label="锁屏">🔒</button>
+      <button type="button" id="btn-lock-toolbar" class="tool-btn" title="锁屏" aria-label="锁屏"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg></button>
       <span class="win-controls">
         <button type="button" id="btn-win-min" class="win-btn" title="缩小" aria-label="缩小窗口">—</button>
         <button type="button" id="btn-win-max" class="win-btn" title="放大 / 还原" aria-label="放大或还原窗口">☐</button>
@@ -38,7 +44,7 @@
 
     <section id="module-canvas" class="module module-canvas">
       <div class="module-title canvas-title">
-        <span class="module-name canvas-icon" role="heading" aria-level="2" aria-label="画布" title="画布">▦</span>
+        <span class="module-name canvas-icon" role="heading" aria-level="2" aria-label="画布" title="画布"><svg class="top-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 10h17M10 10v10"/></svg></span>
         <span id="preview-dirty" class="dirty-badge hidden">● 已修改，未保存到预案</span>
         <div class="mode-tabs" role="tablist" aria-label="播出模式">
           <button type="button" id="mode-realtime" class="mode-tab active" role="tab" aria-selected="true" title="实时模式：单击预案只选中，画布与输出一致；双击播出，编辑去预编模式">实时模式</button>
@@ -95,7 +101,7 @@
   <div id="zone-bottom" class="dock-zone dock-zone-bottom"></div>
 
   <footer id="statusbar">
-    <span class="status-ver">版本 0.20.9</span><span class="status-keys">空格暂停&nbsp;&nbsp;→ 下一个预案&nbsp;&nbsp;← 上一个预案</span><span id="status-line" role="status" aria-live="polite" aria-atomic="true">正在启动…</span>
+    <span class="status-ver">版本 0.20.10</span><span class="status-keys">空格暂停&nbsp;&nbsp;→ 下一个预案&nbsp;&nbsp;← 上一个预案</span><span id="status-line" role="status" aria-live="polite" aria-atomic="true">正在启动…</span>
     <span class="menu-spacer"></span>
     <span id="perf-readout" class="perf"></span>
     
@@ -107,23 +113,16 @@
 <div id="module-store" class="hidden">
   <section id="module-monitor" class="module" data-module="monitor">
     <div class="module-title module-drag" title="拖动标题栏可移动模块">
-      <span class="module-grip" aria-hidden="true">⠿</span><span class="module-name" role="heading" aria-level="2">输出</span>
+      <span class="module-grip" aria-hidden="true">⠿</span><span class="module-name" role="heading" aria-level="2">回看</span>
       <span id="monitor-live-badge" class="live-badge" role="status" aria-live="polite">● 播出中</span>
-      <span class="monitor-transport monitor-transport-inline">
-        <button type="button" id="mon-full" title="放大实时画面" aria-label="放大实时画面" aria-pressed="false">⛶</button>
-      </span>
       <span class="menu-spacer"></span>
-      <span class="out-adjust" title="输出亮度 / 对比度">
-        <span title="输出亮度">☀ <input id="out-brightness" type="number" aria-label="输出亮度" min="-100" max="100" step="5" value="0"></span>
-        <span title="输出对比度">◐ <input id="out-contrast" type="number" aria-label="输出对比度" min="-100" max="100" step="5" value="0"></span>
-      </span>
       <span id="monitor-preset-name" class="hidden"></span>
       <span id="monitor-time" class="hidden"></span><span id="program-scene-name" class="hidden"></span>
       <span id="stat-files" class="hidden"></span><span id="stat-presets" class="hidden"></span>
     </div>
     <div class="module-body output-body">
       <div class="output-main">
-      <div class="monitor monitor-program" id="program-monitor" role="region" aria-label="输出画面" title="大屏上正在播出的画面（双击放大/还原）">
+      <div class="monitor monitor-program" id="program-monitor" role="region" aria-label="回看画面" title="实际舞台：大屏上正在播出的画面">
         <div class="monitor-stage" id="program-stage"></div>
         <div class="monitor-stage program-stage-old hidden" id="program-stage-old"></div>
         <div id="program-echo" class="program-echo hidden"></div>
@@ -399,7 +398,7 @@
         <tr><td>方向键 / Shift+方向键</td><td>微调选中图层</td></tr>
         <tr><td>Ctrl++ / Ctrl+- / Ctrl+0</td><td>画布放大 / 缩小 / 适应窗口</td></tr>
       </table>
-      <p class="panel-hint">AdouPlay v0.20.9 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
+      <p class="panel-hint">AdouPlay v0.20.10 · 图层不限数量 · 输出口随连接的显示设备动态增减。</p>
     </div>
   </div>
 </div>

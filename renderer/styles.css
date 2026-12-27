@@ -1865,3 +1865,38 @@ background-size:100% 5px;background-repeat:no-repeat;background-position:center}
 #menubar{height:40px}
 .menu-row{height:40px;padding:0 6px;align-items:center}
 .menu-row .brand{padding:0;line-height:1.2}
+
+/* v0.20.10 Zhang 真机反馈一轮：顶栏图标/回看/开关/画布进度一体 */
+#app{gap:4px}
+#workspace{gap:6px}
+.dock-zone{gap:6px}
+.menu-row{gap:14px}
+.menu-row .menu-item,.menu-row .tool-btn{display:inline-flex;align-items:center;gap:7px}
+.top-icon{width:17px;height:17px;flex:none}
+.canvas-icon .top-icon{width:18px;height:18px;display:block}
+.top-sep{width:1px;height:18px;background:#38383a;flex:none}
+.menu-row .tool-screen{color:#ff9f0a!important;font-weight:700}
+.menu-row #btn-blackout{color:#30d158!important}
+.menu-row #btn-blackout.active{color:#8e8e93!important;background:transparent!important}
+.top-out-adjust{display:flex;align-items:center;gap:14px;font-size:14px;color:#f5f5f7;white-space:nowrap;flex:none}
+.top-out-adjust>span{display:inline-flex;align-items:center;gap:6px}
+.top-out-adjust input{width:52px;height:26px;border-radius:999px;background:#2c2c2e;border:none;text-align:center;padding:2px 4px;color:#f5f5f7}
+@media(max-width:1150px){.top-out-adjust{gap:8px}.top-out-adjust input{width:42px}.menu-row{gap:9px}}
+@media(max-width:900px){.top-out-adjust{display:none}}
+/* 开关变小，和行高协调 */
+.pt-switch{display:inline-block;width:40px;height:24px}
+.pt-switch span::before{left:2px;top:2px;width:20px;height:20px}
+.pt-switch input:checked+span::before{transform:translateX(16px)}
+.pt-switch-small{width:36px;height:22px}
+.pt-switch-small span::before{width:18px;height:18px}
+.pt-switch-small input:checked+span::before{transform:translateX(14px)}
+.pt-label{width:80px}
+.pt-row{gap:7px}
+.pt-section-row{min-height:28px;margin:2px 0}
+.pt-section-row .pt-lock{font-size:16px;padding:2px 4px}
+button.pt-shortcut-value{text-align:left;cursor:pointer;color:#f5f5f7}
+button.pt-shortcut-value.capturing{outline:2px solid #ff9f0a;outline-offset:-2px;color:#ff9f0a;font-weight:700}
+/* 画布和进度条一整块：中间只一条细线，没有空隙 */
+#preview-monitor{margin-bottom:0;border-radius:12px 12px 0 0}
+.module-canvas{padding-bottom:10px}
+.transport-panel{margin:0 12px;background:#000;border-top:1px solid #38383a;border-radius:0 0 12px 12px;padding:8px 10px}

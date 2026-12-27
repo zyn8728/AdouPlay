@@ -767,6 +767,10 @@
       el.classList.toggle('edit-frame', !!currentOptions.editBadges &&
         ['video', 'image', 'playlist', 'pdf', 'web'].includes(layer.type));
       el.classList.toggle('shared-slave', isSlaveVideo(layer));
+      // 切预编等离开从属后，旧同帧 canvas 必须藏掉，否则冻结帧
+      // 盖住回看自己解码的画面（回看不跟实时输出走，Zhang 2026-12-27）
+      const slaveCv = el.querySelector('.shared-slave-canvas');
+      if (slaveCv) slaveCv.style.display = isSlaveVideo(layer) ? '' : 'none';
       el.classList.toggle('low-fps-preview', isLowFpsVideo(layer));
       // 苹果式「调整」17 项：旧 5 项字段 + adjust 新增 12 项，
       // 合成一条 CSS 滤镜（近似苹果效果，画布/回显/输出同一条）。

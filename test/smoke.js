@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.9');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.10');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -373,7 +373,7 @@ async function main() {
   check('画布黑色提示框已去掉', merged.noEmptyHint === true);
   check('画布进度条与 transport 一行', merged.seekInTransport === true);
   check('画布标题只留图标（v0.20.6）',
-    merged.canvasTitle === '▦' && merged.noCanvasName, JSON.stringify(merged));
+    merged.canvasTitle === '' && merged.noCanvasName, JSON.stringify(merged));
   check('顶栏网格/文件夹/保存/撤销重做图标已删（清单76）',
     merged.noTopIcons === true, JSON.stringify(merged));
   check('播出按钮已删默认自动播出（清单78）', merged.noBroadcastBtn === true);
@@ -2050,8 +2050,8 @@ async function main() {
   await sleep(600);
   const progRows95 = await js(`[...document.querySelectorAll(
     '#monitor-progress-list .prog-tag')].map((e) => e.textContent)`);
-  check('只显示输出预案进度、无预编行（清单95）',
-    progRows95.length > 0 && progRows95.every((t) => t === '输出'),
+  check('只显示回看预案进度、无预编行（清单95）',
+    progRows95.length > 0 && progRows95.every((t) => t === '回看'),
     JSON.stringify(progRows95));
   await js(`document.getElementById('mode-realtime').click()`);
   await sleep(600);
@@ -2693,16 +2693,18 @@ async function main() {
     const title = document.querySelector('#module-monitor .module-title');
     return { menus, drop, settingsOpen, pt,
       details: document.querySelectorAll('#layer-props details').length,
-      brightInTitle: !!title.querySelector('#out-brightness'),
-      contrastInTitle: !!title.querySelector('#out-contrast'),
+      brightInTitle: !!document.querySelector('#menubar #out-brightness') &&
+        !title.querySelector('#out-brightness'),
+      contrastInTitle: !!document.querySelector('#menubar #out-contrast') &&
+        !title.querySelector('#out-contrast'),
       statsRow: !!document.querySelector('.output-stats'),
       winBtns: ['btn-win-min','btn-win-max','btn-win-close'].every((id) => !!document.getElementById(id)),
       drag: getComputedStyle(document.querySelector('.top-row')).webkitAppRegion };
   })()`);
   check('设置菜单只留设置删预案窗口菜单（清单131/135）',
-    JSON.stringify(v17.menus) === JSON.stringify(['▭ 文件','⚙ 设置']) &&
+    JSON.stringify(v17.menus) === JSON.stringify(['文件','设置']) &&
     v17.drop.length === 0 && v17.settingsOpen, JSON.stringify(v17));
-  check('参数无折叠输出亮度对比度上标题行删重复行（清单132/136）',
+  check('参数无折叠亮度对比度移顶栏回看标题行不放（v0.20.10）',
     v17.details === 0 && v17.brightInTitle && v17.contrastInTitle && !v17.statsRow,
     JSON.stringify(v17));
   check('拖框外落鼠标窗口按钮入顶栏可拖（清单133/138）',
@@ -2789,7 +2791,8 @@ async function main() {
       hasAlpha: !!document.getElementById('lp-alpha'),
       hasContinue: !!document.getElementById('lp-continue'),
       masterText: master ? master.textContent.trim() : '',
-      hasShortcutSet: !!document.getElementById('lp-shortcut-set'),
+      hasShortcutSet: !!document.getElementById('lp-shortcut-value') &&
+        !document.getElementById('lp-shortcut-set'),
       hasEndAction: !!document.getElementById('lp-end-action'),
       endSummary: (document.getElementById('lp-end-summary') || {}).textContent || '',
       transportCountdown: [...document.querySelectorAll('.vp-count')].map(e=>e.textContent),
@@ -2909,7 +2912,7 @@ async function main() {
     (v209.audioOwner !== 'canvas' || v209.canvasAudible) && !v209.trimPlay &&
     v209.adjustHandle && !v209.adjustPill && v209.subhints === 2 &&
     v209.groupAdd === '＋', JSON.stringify(v209));
-  await shot('01-v0.20.9实时声音数字进药丸去胶囊.png');
+  await shot('01-v0.20.10顶栏回看参数.png');
   await shot('01-v0.20.3输出音柱无预案倒数.png');
   // v0.20.4 单击未播预案参数只显示三项 + 播完动作自动保存
   const gotoCard = await cardCenter('v18-goto');
@@ -3084,6 +3087,151 @@ async function main() {
   check('没有视频不显示占位行（清单149）',
     noVideo.display === 'none' && !noVideo.text, JSON.stringify(noVideo));
   await shot('02-v0.18.1清单148-152.png');
+
+  // v0.20.10 Zhang 真机一轮：顶栏SVG/回看/快捷键直输+改键/滚轮音量/预编回看跟随
+  await loadProject(v18);
+  await sleep(1600);
+  const v210a = await js(`(() => {
+    const monTitle = document.querySelector('#module-monitor .module-name');
+    const sw = document.querySelector('.pt-switch') || (() => {
+      const t = document.createElement('label');
+      t.className = 'pt-switch'; t.innerHTML = '<input type="checkbox"><span></span>';
+      document.body.appendChild(t); const w = t.getBoundingClientRect().width;
+      t.remove(); return { getBoundingClientRect: () => ({ width: w }) };
+    })();
+    return {
+      topIcons: document.querySelectorAll('.menu-row .top-icon').length,
+      screenOrange: getComputedStyle(document.getElementById('btn-screen-manager')).color,
+      brightTop: !!document.querySelector('#menubar #out-brightness'),
+      monName: monTitle && monTitle.textContent.trim(),
+      monFull: !!document.getElementById('mon-full'),
+      switchW: sw ? Math.round(sw.getBoundingClientRect().width) : 0,
+      gapCanvasPreset: (() => {
+        const c = document.getElementById('module-canvas').getBoundingClientRect();
+        const pr = document.getElementById('module-presets').getBoundingClientRect();
+        return Math.round(pr.top - c.bottom);
+      })(),
+      transportJoined: (() => {
+        const m = document.getElementById('preview-monitor').getBoundingClientRect();
+        const t = document.getElementById('transport-panel').getBoundingClientRect();
+        return Math.round(t.top - m.bottom);
+      })(),
+    };
+  })()`);
+  check('v0.20.10 顶栏SVG图标屏幕管理橙亮度顶栏回看无放大开关变小画布进度一体',
+    v210a.topIcons >= 6 && v210a.screenOrange === 'rgb(255, 159, 10)' &&
+    v210a.brightTop && v210a.monName === '回看' && !v210a.monFull &&
+    v210a.switchW > 0 && v210a.switchW <= 42 &&
+    v210a.gapCanvasPreset <= 14 && v210a.transportJoined <= 1,
+    JSON.stringify(v210a));
+  // 点预案只看上面三项，点图层看下面；锁在基础参数行
+  const gotoCard210 = await cardCenter('v18-goto');
+  await clickAt(gotoCard210.x, gotoCard210.y);
+  await sleep(400);
+  const presetTop210 = await js(`(() => {
+    const props = document.getElementById('layer-props');
+    return { only: !!props.querySelector('.preset-only-params'),
+      text: props.textContent,
+      shortcutBox: !!document.getElementById('lp-shortcut-value'),
+      setBtn: !!document.getElementById('lp-shortcut-set') };
+  })()`);
+  check('v0.20.10 点预案参数只显示名称快捷键播完动作无设置按钮',
+    presetTop210.only && presetTop210.shortcutBox && !presetTop210.setBtn &&
+    presetTop210.text.includes('媒体名称') &&
+    !presetTop210.text.includes('基础参数'),
+    JSON.stringify(presetTop210));
+  // 快捷键框点一下直接按键：1 再按 2 改成 2
+  await js(`document.getElementById('lp-shortcut-value').click()`);
+  await sleep(200);
+  key('1'); await sleep(250);
+  const sc1 = await js(`document.getElementById('lp-shortcut-value').textContent.trim()`);
+  key('2'); await sleep(250);
+  const sc2 = await js(`document.getElementById('lp-shortcut-value').textContent.trim()`);
+  key('Escape'); await sleep(300);
+  check('v0.20.10 参数快捷键点框直输按1再按2改成2',
+    sc1 === '1' && sc2 === '2', JSON.stringify({ sc1, sc2 }));
+  // 预案行快捷键设置模式：点框按1再按3改成3
+  await js(`document.getElementById('btn-shortcut-set').click()`);
+  await sleep(300);
+  const gotoCard210b = await cardCenter('v18-goto');
+  await clickAt(gotoCard210b.x, gotoCard210b.y);
+  await sleep(300);
+  key('1'); await sleep(250);
+  key('3'); await sleep(350);
+  const scMode = await js(`(() => {
+    const card = document.querySelector('.preset-card[data-scene-id="v18-goto"]');
+    const badge = card && card.querySelector('.icon-shortcut');
+    return badge ? badge.textContent.trim() : '';
+  })()`);
+  key('Delete'); await sleep(250);
+  key('Escape'); await sleep(300);
+  check('v0.20.10 预案快捷键设置按1再按3改成3', scMode === '3', scMode);
+  // 点正在播的预案也只看上面三项，点图层才显示下面+锁在基础参数行
+  const loopCard210 = await cardCenter('v18-loop');
+  await clickAt(loopCard210.x, loopCard210.y);
+  await sleep(400);
+  const playingTop210 = await js(`!!document.querySelector('.preset-only-params')`);
+  const layerPt210 = await js(`(() => {
+    const el = document.querySelector('#preview-stage [data-layer-id="v18-v1"]');
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await clickAt(layerPt210.x, layerPt210.y);
+  await sleep(500);
+  const layerParams210 = await js(`(() => {
+    const props = document.getElementById('layer-props');
+    const lock = document.getElementById('lp-locked');
+    const basicRow = lock && lock.closest('.pt-section-row');
+    const nameRow = [...props.querySelectorAll('.pt-row')]
+      .find((r) => r.textContent.includes('媒体名称'));
+    return { text: props.textContent,
+      lockInBasic: !!(basicRow && basicRow.textContent.includes('基础参数')),
+      lockInName: !!(nameRow && nameRow.querySelector('#lp-locked')) };
+  })()`);
+  check('v0.20.10 点图层显示基础参数锁头在基础参数行不在名称后',
+    playingTop210 && layerParams210.text.includes('基础参数') &&
+    layerParams210.lockInBasic && !layerParams210.lockInName,
+    JSON.stringify(layerParams210));
+  // 音量滚轮：进度条药丸 + 参数药丸
+  const wheel210 = await js(`(async () => {
+    const cap = document.querySelector('.vp-vol-capsule');
+    const num = () => cap.querySelector('.vp-vol-num').textContent.trim();
+    const before = Number(num());
+    cap.dispatchEvent(new WheelEvent('wheel',
+      { deltaY: -120, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 350));
+    const afterTransport = Number(num());
+    const pcap = document.getElementById('lp-volume-capsule');
+    const pnum = () => Number(document.getElementById('lp-volume-num').value);
+    const pBefore = pnum();
+    pcap.dispatchEvent(new WheelEvent('wheel',
+      { deltaY: 120, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 350));
+    return { before, afterTransport, pBefore, pAfter: pnum() };
+  })()`);
+  check('v0.20.10 凡拖动调音量处滚轮都能调大小声',
+    wheel210.afterTransport > wheel210.before &&
+    wheel210.pAfter < wheel210.pBefore, JSON.stringify(wheel210));
+  // 预编回看跟随实时输出：旧同帧canvas藏掉，回看视频自己播
+  await js(`document.getElementById('mode-preedit').click()`);
+  await sleep(1200);
+  const echo210 = await js(`(() => {
+    const slaves = [...document.querySelectorAll('#program-echo .shared-slave-canvas')];
+    const vids = [...document.querySelectorAll('#program-echo video')];
+    return { slaveVisible: slaves.filter((c) =>
+        getComputedStyle(c).display !== 'none').length,
+      echoVideos: vids.length,
+      echoPlaying: vids.some((v) => !v.paused && v.readyState >= 2),
+      monName: document.querySelector('#module-monitor .module-name').textContent.trim() };
+  })()`);
+  check('v0.20.10 切预编回看跟随实时输出不冻结',
+    echo210.slaveVisible === 0 && echo210.monName === '回看' &&
+    (echo210.echoVideos === 0 || echo210.echoPlaying),
+    JSON.stringify(echo210));
+  await js(`document.getElementById('mode-realtime').click()`);
+  await sleep(600);
+  await shot('01-v0.20.10回看快捷键滚轮音量.png');
+
   // v0.19.0 清单154 原生芯状态接线（Linux 无原生芯应明确回退不黑）
   const native154 = await js(`(async () => {
     const status = await window.playout.getMpvStatus();

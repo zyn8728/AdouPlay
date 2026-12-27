@@ -349,7 +349,7 @@
   state.takeCounter = 0;
   state.blackout = false;
   state.selectedPresetId = state.previewSceneId || null; // 清单100 单击只选中
-  state.presetParamsOnly = false; // 单击未播预案：参数只显示名称/快捷键/播完动作
+  state.presetParamsOnly = true; // 点预案：参数只显示名称/快捷键/播完动作；点图层才显示下面
   state.canvasPaused = false;  // 画布传输暂停（预编时只停画布）
   state.programPaused = false; // 输出传输暂停：暂停必静音（监视+输出窗口全停）
   state.locked = false;
@@ -4423,7 +4423,7 @@
     state.previewSceneId = scene.id;
     state.selectedPresetId = scene.id;
     if (scene.groupId) state.activePresetGroupId = scene.groupId;
-    state.presetParamsOnly = false;
+    state.presetParamsOnly = true; // 点预案先看上面三项，点图层看下面
     state.selectedLayerId = null;
     if (!state.settings.realtime) {
       // 清单82：预编点预案不自动播放，停在入点排版/存预案
@@ -4450,11 +4450,12 @@
   function selectPresetOnly(scene) {
     if (!scene) return;
     state.selectedPresetId = scene.id;
-    // 单击未播出的预案：参数只显示媒体名称/快捷键/播完动作，
-    // 隐藏基础参数以下；点正在播的预案恢复完整参数。
-    state.presetParamsOnly = scene.id !== state.programSceneId &&
-      scene.id !== state.previewSceneId;
+    // 点预案：参数显示媒体名称/快捷键/播完动作，基础参数以下
+    // 先不显示；点画布图层才显示下面（Zhang 2026-12-27）。
+    state.presetParamsOnly = true;
+    state.selectedLayerId = null; // 点预案先看上面三项，点图层看下面
     renderPresets();
+    renderLayers();
     renderLayerProps();
     syncV5Chrome();
     setStatus('已选中预案「' + scene.name +
@@ -4614,8 +4615,68 @@
     setStatus(key
       ? '预案「' + scene.name + '」快捷键已设为 ' + key +
         (cleared ? '（原预案「' + cleared.name + '」已自动解绑）' : '') +
-        '。可继续点下一个预案框，Esc 退出。'
+        '。再按别的键就改，点下一个预案框换一个，Esc 退出。'
       : '预案「' + scene.name + '」快捷键已清除。可继续点下一个，Esc 退出。');
+  }
+  /* 参数里快捷键：点框直接按键，不用再点旁边的「设置」
+     （Zhang 2026-12-27）。按 1 再按 2 直接改成 2；Delete 清除，
+     Esc 或点别处完成。框里不放小字提示。 */
+  function bindShortcutValue(el, scene) {
+    if (!el || !scene) return;
+    el.addEventListener('click', () => {
+      if (el.dataset.capturing) return;
+      el.dataset.capturing = '1';
+      el.classList.add('capturing');
+      const paint = () => {
+        el.textContent = scene.shortcut
+          ? L.shortcutBadgeText(scene) : '按按键';
+      };
+      paint();
+      setStatus('给预案「' + scene.name +
+        '」设快捷键：直接按键盘按键，再按别的键就改，Delete 清除，Esc 完成。');
+      const done = () => {
+        document.removeEventListener('keydown', onKey, true);
+        document.removeEventListener('pointerdown', onAway, true);
+        delete el.dataset.capturing;
+        el.classList.remove('capturing');
+        renderLayerProps();
+      };
+      const onAway = (e) => { if (e.target !== el) done(); };
+      const onKey = (e) => {
+        if (!el.isConnected) { done(); return; }
+        e.preventDefault(); e.stopPropagation();
+        if (e.key === 'Escape' || e.key === 'Enter') { done(); return; }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          L.assignShortcut(state.scenes, scene.id, '');
+          if (scene.id === state.previewSceneId) {
+            state.previewScene.shortcut = '';
+          }
+          paint(); renderPresets(); touch({ realtime: false });
+          setStatus('预案「' + scene.name + '」快捷键已清除。');
+          return;
+        }
+        if (e.isComposing || e.keyCode === 229) return;
+        const key = validShortcutKey(e.key);
+        if (!key) {
+          setStatus('这个键不能绑，换个字母 / 数字 / F 键。');
+          return;
+        }
+        const cleared = L.assignShortcut(state.scenes, scene.id, key);
+        if (scene.id === state.previewSceneId) {
+          state.previewScene.shortcut = key;
+        }
+        if (cleared && cleared.id === state.previewSceneId &&
+            scene.id !== state.previewSceneId) {
+          state.previewScene.shortcut = '';
+        }
+        paint(); renderPresets(); touch({ realtime: false });
+        setStatus('预案「' + scene.name + '」快捷键已设为 ' + key +
+          (cleared ? '（原预案「' + cleared.name + '」已自动解绑）' : '') +
+          '。再按别的键就改，Esc 完成。');
+      };
+      document.addEventListener('keydown', onKey, true);
+      document.addEventListener('pointerdown', onAway, true);
+    });
   }
   function buildPresetCard(scene) {
     const card = document.createElement('div');
@@ -5429,8 +5490,7 @@
     // 单击未播出的预案：参数只显示媒体名称/快捷键/播完动作，
     // 基础参数以下全部隐藏（改播完动作自动保存到该预案）。
     const selScene = selectedScene();
-    if (state.presetParamsOnly && selScene &&
-        selScene.id !== state.previewSceneId) {
+    if (state.presetParamsOnly && selScene && !selectedLayer()) {
       const layer = (L.mainVideoLayer && L.mainVideoLayer(selScene)) ||
         selScene.layers.find((l) => l.type === 'image' || l.type === 'audio') ||
         selScene.layers[0] || null;
@@ -5448,17 +5508,14 @@
             ? (state.scenes.indexOf(target) + 1) + ' · ' + target.name : '未选预案'));
       box.innerHTML =
         '<div class="param-target preset-only-params">' +
-        '<div class="pt-row"><span class="pt-label">媒体名称：</span>' +
+        '<div class="pt-row"><span class="pt-label">媒体名称</span>' +
           '<span class="pt-name" title="' + escapeHtml(layer ? layer.name : selScene.name) + '">' +
           escapeHtml(layer ? layer.name : selScene.name) + '</span></div>' +
-        '<div class="pt-row"><span class="pt-label">快捷键：</span>' +
-          '<span class="pt-shortcut-value" id="lp-shortcut-value">' +
-          escapeHtml(selScene.shortcut ? L.shortcutBadgeText(selScene) : '未设置') + '</span>' +
-          '<button class="pt-small-btn" id="lp-shortcut-set">快捷键设置</button>' +
-          (selScene.shortcut
-            ? '<button class="pt-small-btn" id="lp-shortcut-clear">清除</button>' : '') +
+        '<div class="pt-row"><span class="pt-label">快捷键设置</span>' +
+          '<button type="button" class="pt-capsule pt-shortcut-value" id="lp-shortcut-value" title="点这里直接按键盘按键，Delete 清除，Esc 完成">' +
+          escapeHtml(selScene.shortcut ? L.shortcutBadgeText(selScene) : '未设置') + '</button>' +
         '</div>' +
-        '<div class="pt-row"><span class="pt-label">播完动作：</span>' +
+        '<div class="pt-row"><span class="pt-label">播完动作</span>' +
           '<select id="lp-end-action">' +
             '<option value="loop"' + (ea.type === 'loop' ? ' selected' : '') + '>循环播放</option>' +
             '<option value="freeze"' + (ea.type === 'freeze' ? ' selected' : '') + '>播完定格</option>' +
@@ -5466,7 +5523,7 @@
             '<option value="goto"' + (ea.type === 'goto' ? ' selected' : '') + '>跳到指定预案</option>' +
           '</select></div>' +
         (ea.type === 'goto'
-          ? '<div class="pt-row"><span class="pt-label">跳到：</span>' +
+          ? '<div class="pt-row"><span class="pt-label">跳到</span>' +
             '<select id="lp-end-target">' +
             state.scenes.map((sc, i) => '<option value="' + escapeHtml(sc.id) + '"' +
               (ea.targetId === sc.id ? ' selected' : '') + '>' +
@@ -5477,18 +5534,7 @@
           escapeHtml((idx + 1) + ' · ' + selScene.name + '：' + summary) +
           '</span></div></div>';
       const on = (id, event, fn) => { const el = $(id); if (el) el.addEventListener(event, fn); };
-      on('lp-shortcut-set', 'click', () => {
-        capturePresetShortcut(selScene);
-        const poll = setInterval(() => {
-          if (!document.getElementById('shortcut-capture')) {
-            clearInterval(poll); renderLayerProps();
-          }
-        }, 200);
-      });
-      on('lp-shortcut-clear', 'click', () => {
-        L.assignShortcut(state.scenes, selScene.id, '');
-        renderPresets(); renderLayerProps(); touch({ realtime: false });
-      });
+      bindShortcutValue($('lp-shortcut-value'), selScene);
       on('lp-end-action', 'change', (e) => {
         if (!layer) return;
         const type = e.target.value;
@@ -5587,11 +5633,8 @@
           ? (endTargetIndex + 1) + ' · ' + endTarget.name : '未选预案'));
     const shortcutEndHtml =
       '<div class="pt-row"><span class="pt-label">快捷键设置</span>' +
-        '<span class="pt-capsule pt-shortcut-value" id="lp-shortcut-value">' +
-          escapeHtml(propScene.shortcut ? L.shortcutBadgeText(propScene) : '未设置') + '</span>' +
-        '<button type="button" class="pt-small-btn pt-capsule-btn" id="lp-shortcut-set">设置</button>' +
-        (propScene.shortcut
-          ? '<button type="button" class="pt-small-btn pt-capsule-btn" id="lp-shortcut-clear">清除</button>' : '') +
+        '<button type="button" class="pt-capsule pt-shortcut-value" id="lp-shortcut-value" title="点这里直接按键盘按键，Delete 清除，Esc 完成">' +
+          escapeHtml(propScene.shortcut ? L.shortcutBadgeText(propScene) : '未设置') + '</button>' +
       '</div>' +
       '<div class="pt-row"><span class="pt-label">播完动作</span>' +
         '<select class="pt-capsule" id="lp-end-action">' +
@@ -5648,12 +5691,14 @@
       '<div class="param-target">' +
       '<div class="pt-row"><span class="pt-label">媒体名称</span>' +
         '<span class="pt-capsule pt-name" title="' + escapeHtml(layer.name) + '">' +
-          escapeHtml(layer.name) + '</span>' +
-        '<button type="button" class="pt-lock' + (layer.locked ? ' locked' : '') + '" id="lp-locked" title="' +
-          (layer.locked ? '解锁图层' : '锁定图层') + '">' + (layer.locked ? '🔒' : '🔓') + '</button></div>' +
+          escapeHtml(layer.name) + '</span></div>' +
       shortcutEndHtml +
       '<div class="pt-divider"></div>' +
-      '<div class="pt-section">基础参数</div>' +
+      '<div class="pt-row pt-section-row"><span class="pt-section">基础参数</span>' +
+        '<span class="menu-spacer"></span>' +
+        '<button type="button" class="pt-lock' + (layer.locked ? ' locked' : '') + '" id="lp-locked" title="' +
+          (layer.locked ? '已锁定：图层不能在画布上移动，点此解锁' : '锁定图层：锁住后不能在画布上移动') + '">' +
+          (layer.locked ? '🔒' : '🔓') + '</button></div>' +
       essential +
       (timed
         ? '<div class="pt-row"><span class="pt-label">延续进度</span>' +
@@ -5786,25 +5831,11 @@
     on('lp-locked', 'click', () => {
       layer.locked = !layer.locked; renderLayers(); renderLayerProps(); touch();
     });
-    on('lp-shortcut-set', 'click', () => {
+    (() => {
       const scene = selectedScene() ||
         state.scenes.find((sc) => sc.id === state.previewSceneId);
-      if (!scene) { setStatus('先保存预案，再设置快捷键。'); return; }
-      capturePresetShortcut(scene);
-      const poll = setInterval(() => {
-        if (!document.getElementById('shortcut-capture')) {
-          clearInterval(poll); renderLayerProps();
-        }
-      }, 200);
-    });
-    on('lp-shortcut-clear', 'click', () => {
-      const scene = selectedScene() ||
-        state.scenes.find((sc) => sc.id === state.previewSceneId);
-      if (!scene) return;
-      L.assignShortcut(state.scenes, scene.id, '');
-      if (scene.id === state.previewSceneId) state.previewScene.shortcut = '';
-      renderPresets(); renderLayerProps(); touch({ realtime: false });
-    });
+      if (scene) bindShortcutValue($('lp-shortcut-value'), scene);
+    })();
     on('lp-end-action', 'change', (e) => {
       const type = e.target.value;
       const targetId = type === 'goto'
@@ -5875,6 +5906,13 @@
         setVolume(Math.round(Math.max(0, Math.min(1,
           (e.clientX - r.left) / Math.max(1, r.width))) * 100));
       };
+      cap.title = '拖动或滚轮调音量，点喇叭静音';
+      cap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const cur = layer.muted ? 0 : layerVolumePct(layer);
+        setVolume(cur + (e.deltaY < 0 ? 2 : -2));
+        touch({ realtime: false });
+      }, { passive: false });
       cap.addEventListener('pointerdown', (e) => {
         if (e.target.closest('#lp-sound-toggle, #lp-volume-num')) return;
         e.preventDefault();
@@ -6529,7 +6567,8 @@
         }
         e.preventDefault(); e.stopPropagation();
         applyShortcutKey(target, validShortcutKey(e.key));
-        shortcutSetTargetId = null;
+        // 不清目标：按 1 再按 2 直接改成 2（Zhang 2026-12-27 bug）；
+        // 点别的预案框才换目标，Esc 退出。
         renderPresets();
         return;
       }
@@ -6602,7 +6641,7 @@
       if (key === 's') { e.preventDefault(); saveProjectFile(); return; }
       if (key === 'd') { e.preventDefault(); if (!state.presetParamsOnly && !blackoutEditBlocked()) duplicateSelectedLayer(); return; }
       if (key === 'c') { e.preventDefault(); if (!state.presetParamsOnly) copySelectedLayer(); return; }
-      if (key === 'v') { e.preventDefault(); if (!state.presetParamsOnly) pasteLayer(); return; }
+      if (key === 'v') { e.preventDefault(); pasteLayer(); return; }
       if (key === '=' || key === '+') { e.preventDefault(); setCanvasZoom(state.canvasZoom * 1.2); return; }
       if (key === '-') { e.preventDefault(); setCanvasZoom(state.canvasZoom / 1.2); return; }
       if (key === '0') { e.preventDefault(); setCanvasZoom(1); return; }
@@ -6672,7 +6711,7 @@
      v0.3 模块布局：可移动 / 可调大小 / 折叠隐藏 / 双模式记忆
      ============================================================ */
   const MODULE_TITLES = {
-    canvas: '画布', monitor: '输出', params: '参数设置', presets: '预案',
+    canvas: '画布', monitor: '回看', params: '参数设置', presets: '预案',
   };
   let layoutsByMode = loadLayouts();
   function loadLayouts() {
@@ -7464,9 +7503,9 @@
         extraProgressSig = '';
         updateProgressUI();
       });
-      row.querySelector('.vp-vol').addEventListener('input', (e) => {
+      const setRowVolume = (raw) => {
         const cur = state.previewScene.layers.find((l) => l.id === layer.id) || layer;
-        const v = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+        const v = Math.max(0, Math.min(100, Number(raw) || 0));
         if (v > 0) prevVolumeByLayer.set(cur.id, v);
         cur.volume = v / 100;
         if (v > 0 && cur.muted && L.toggleSceneSound) {
@@ -7474,11 +7513,36 @@
           if (cur.muted) cur.muted = false;
         }
         syncLayerAudioToProgram(cur);
+        // 参数面板正显示这个图层时，音量数字/填充一起跟（滚轮调时不脱节）
+        if (state.selectedLayerId === cur.id) {
+          const n = $('lp-volume-num'), f = $('lp-volume-fill'),
+            r2 = $('lp-volume'), spk = $('lp-sound-toggle');
+          const pct = cur.muted ? 0 : layerVolumePct(cur);
+          if (n && document.activeElement !== n) n.value = pct;
+          if (f) f.style.width = pct + '%';
+          if (r2) r2.value = pct;
+          if (spk) {
+            const eff = layerEffMuted(cur);
+            spk.innerHTML = speakerIcon(eff);
+            spk.classList.toggle('muted', eff);
+          }
+        }
         renderMonitors();
         if (state.settings.realtime) pushProgram(false);
         touch({ realtime: false });
         updateProgressUI();
-      });
+      };
+      row.querySelector('.vp-vol').addEventListener('input', (e) =>
+        setRowVolume(e.target.value));
+      // 凡是能拖动调音量的地方，鼠标放上去滚轮都能调（Zhang 2026-12-27）
+      const volCapsule = row.querySelector('.vp-vol-capsule');
+      volCapsule.title = '拖动或滚轮调音量，点喇叭静音';
+      volCapsule.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const cur = state.previewScene.layers.find((l) => l.id === layer.id) || layer;
+        const now = cur.muted ? 0 : layerVolumePct(cur);
+        setRowVolume(now + (e.deltaY < 0 ? 2 : -2));
+      }, { passive: false });
       box.appendChild(row);
     });
   }
@@ -7498,7 +7562,7 @@
     const outVideos = videoLayersOf(state.programSnapshot);
     if (outVideos.length) {
       outVideos.forEach((layer, i) => rows.push({
-        scope: 'program', layer: layer, tag: '输出',
+        scope: 'program', layer: layer, tag: '回看',
         id: i === 0 ? 'prog-output-bar' : '',
         fillId: i === 0 ? 'prog-output-fill' : '',
         nameId: i === 0 ? 'prog-output-name' : '',
@@ -7506,7 +7570,7 @@
         name: layer.name,
       }));
     } else {
-      rows.push({ scope: 'program', layer: null, tag: '输出',
+      rows.push({ scope: 'program', layer: null, tag: '回看',
         id: 'prog-output-bar', fillId: 'prog-output-fill',
         nameId: 'prog-output-name', timeId: 'prog-output-time',
         name: state.blackout ? '输出已关闭'
@@ -8210,11 +8274,7 @@
     pushProgram(false);
   });
   if ($('volume-slider')) $('volume-slider').addEventListener('change', () => touch({ realtime: false }));
-  // 清单71：输出标题栏播放按钮已删，只留画面+下方进度（放大保留）
-  if ($('mon-full')) $('mon-full').addEventListener('click', () => {
-    $('program-monitor').classList.toggle('enlarged');
-    requestAnimationFrame(fitMonitors);
-  });
+  // 回看标题行只留「回看 ● 播出中」，放大按钮已删（Zhang 2026-12-27）
 
   /* ============================================================
      操作日志弹窗 / 工程备份恢复
