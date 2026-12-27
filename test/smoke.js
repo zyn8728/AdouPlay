@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.10');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.11');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2855,12 +2855,14 @@ async function main() {
     const mr = meter && meter.getBoundingClientRect();
     const pr = mon && mon.getBoundingClientRect();
     return { meter: !!meter, fill: !!document.getElementById('audio-meter-fill') && !!document.getElementById('audio-meter-fill-r'),
-      meterRight: !!(mr && pr && mr.left >= pr.right - 2),
+      meterRight: !!(mr && pr && mr.right <= pr.right + 1 &&
+        mr.left > pr.right - 40 && Math.abs(mr.top - pr.top) <= 10 &&
+        Math.abs(mr.bottom - pr.bottom) <= 10),
       closeModal: !!document.getElementById('close-modal'),
       closeBtns: ['btn-close-save','btn-close-discard','btn-close-cancel']
         .every((id) => !!document.getElementById(id)) };
   })()`);
-  check('输出最右边左右声道音柱+关软件保存弹窗（v0.20.6）',
+  check('音柱贴回看画面右侧上下平齐+关软件保存弹窗（v0.20.11）',
     v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
     v203.closeBtns, JSON.stringify(v203));
   const v208 = await js(`(() => {
@@ -3231,6 +3233,89 @@ async function main() {
   await js(`document.getElementById('mode-realtime').click()`);
   await sleep(600);
   await shot('01-v0.20.10回看快捷键滚轮音量.png');
+  // v0.20.11 数字框滚轮调节（Zhang 2026-12-27）
+  const wheelNum211 = await js(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const x = document.getElementById('lp-x');
+    const bright = document.getElementById('out-brightness');
+    const out = { hasX: !!x, hasBright: !!bright };
+    if (x) {
+      out.x0 = Number(x.value);
+      x.dispatchEvent(new WheelEvent('wheel',
+        { deltaY: -120, bubbles: true, cancelable: true }));
+      await sleep(250);
+      out.x1 = Number(document.getElementById('lp-x').value);
+      document.getElementById('lp-x').dispatchEvent(new WheelEvent('wheel',
+        { deltaY: 120, shiftKey: true, bubbles: true, cancelable: true }));
+      await sleep(250);
+      out.x2 = Number(document.getElementById('lp-x').value);
+    }
+    if (bright) {
+      out.b0 = Number(bright.value);
+      bright.dispatchEvent(new WheelEvent('wheel',
+        { deltaY: -120, bubbles: true, cancelable: true }));
+      await sleep(250);
+      out.b1 = Number(document.getElementById('out-brightness').value);
+      document.getElementById('out-brightness').dispatchEvent(
+        new WheelEvent('wheel',
+          { deltaY: 120, bubbles: true, cancelable: true }));
+      await sleep(250);
+      out.b2 = Number(document.getElementById('out-brightness').value);
+    }
+    const trim = document.getElementById('lp-trim-in');
+    if (trim) {
+      out.trim0 = trim.value;
+      trim.dispatchEvent(new WheelEvent('wheel',
+        { deltaY: -120, bubbles: true, cancelable: true }));
+      await sleep(350);
+      const t2 = document.getElementById('lp-trim-in');
+      out.trim1 = t2 && t2.value;
+    }
+    return out;
+  })()`);
+  check('v0.20.11 数字框滚轮调节Shift十倍亮度按step裁切滚0.1秒',
+    wheelNum211.hasX && wheelNum211.x1 === wheelNum211.x0 + 1 &&
+    wheelNum211.x2 === wheelNum211.x1 - 10 &&
+    wheelNum211.hasBright && wheelNum211.b1 === wheelNum211.b0 + 5 &&
+    wheelNum211.b2 === wheelNum211.b0 &&
+    (!wheelNum211.trim0 || wheelNum211.trim1 !== wheelNum211.trim0),
+    JSON.stringify(wheelNum211));
+  // v0.20.11 暂停回看不黑、进度不归零、音柱落下（Zhang 真机）
+  const pause211 = await js(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const timeText = () => (document.getElementById('prog-output-time') || {}).textContent || '';
+    await sleep(2600); // 先播过 1 秒再暂停，00:00 显示才有区分度
+    const before = timeText();
+    document.getElementById('btn-output-progress-play').click();
+    await sleep(900);
+    const slaves = [...document.querySelectorAll('#program-echo .shared-slave-canvas')];
+    const slaveVisible = slaves.filter((c) =>
+      getComputedStyle(c).display !== 'none' && c.width > 2).length;
+    const echoVids = [...document.querySelectorAll('#program-echo video')];
+    const fill = document.getElementById('prog-output-fill');
+    const meterFill = document.getElementById('audio-meter-fill');
+    const paused = {
+      before, after: timeText(), slaveVisible,
+      echoSrcs: echoVids.map((v) => !!v.getAttribute('src')),
+      fillW: fill ? fill.style.width : '',
+      meterClip: meterFill ? meterFill.style.clipPath : '',
+      meterLevel: meterFill ? Number(meterFill.dataset.level || 0) : -1,
+      toggle: document.getElementById('btn-output-progress-play').textContent,
+    };
+    document.getElementById('btn-output-progress-play').click();
+    await sleep(700);
+    paused.resumedToggle =
+      document.getElementById('btn-output-progress-play').textContent;
+    return paused;
+  })()`);
+  check('v0.20.11 暂停回看定格不黑进度不归零音柱落下',
+    pause211.toggle === '▶' && pause211.resumedToggle === '⏸' &&
+    !pause211.after.startsWith('00:00') &&
+    parseFloat(pause211.fillW) > 0 &&
+    (pause211.slaveVisible > 0 || pause211.echoSrcs.every(Boolean)) &&
+    pause211.meterClip.includes('inset') && pause211.meterLevel < 0.2,
+    JSON.stringify(pause211));
+  await shot('01-v0.20.11暂停回看音柱.png');
 
   // v0.19.0 清单154 原生芯状态接线（Linux 无原生芯应明确回退不黑）
   const native154 = await js(`(async () => {

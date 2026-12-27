@@ -879,12 +879,14 @@
               ? (v.currentTime || 0)
               : trimRangeOf(layer, entry.slaveDuration).start;
             entry.slaveSince = nowSlave;
+            entry.slavePlaying = shouldPlayMedia(layer, entry);
           } else {
-            if (shouldPlayMedia(layer, entry)) {
+            if (entry.slavePlaying) {
               entry.slaveBaseTime = (entry.slaveBaseTime || 0) +
                 (nowSlave - (entry.slaveSince || nowSlave)) / 1000;
             }
             entry.slaveSince = nowSlave;
+            entry.slavePlaying = shouldPlayMedia(layer, entry);
             if (entry.slaveSrc !== (layer.src || '')) {
               // 从属期间换了源：回退时按新源从入点播
               entry.slaveSrc = layer.src || '';
@@ -909,9 +911,12 @@
             if (restoring) {
               const nowSlave = performance.now();
               let pos = entry.slaveBaseTime || 0;
-              if (shouldPlayMedia(layer, entry)) {
+              // 上次从属渲染时在播才累计到现在；暂停后离开从属
+              // （切预编等）不能把暂停时长也算进位置，更不能回 0。
+              if (entry.slavePlaying) {
                 pos += (nowSlave - (entry.slaveSince || nowSlave)) / 1000;
               }
+              entry.slavePlaying = false;
               const range = trimRangeOf(layer, entry.slaveDuration || 0);
               const end = range.end === Infinity
                 ? (entry.slaveDuration || 0) : range.end;

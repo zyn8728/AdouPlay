@@ -106,6 +106,56 @@
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   });
+  /* 数字框滚轮调节（Zhang 2026-12-27）：鼠标放数字框上滚轮
+     就改数值，不用先点进去；上滚加、下滚减，按框的 step 走，
+     Shift 十倍步进；不带动面板滚动。裁切从/到滚 0.1 秒
+     （Shift 1 秒），倒计时时:分:秒滚 1 秒（Shift 10 秒）。
+     改完派发 input+change，原有处理照常生效。 */
+  document.addEventListener('wheel', (e) => {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT' || el.disabled || el.readOnly) return;
+    const dir = e.deltaY < 0 ? 1 : (e.deltaY > 0 ? -1 : 0);
+    if (!dir) return;
+    const fire = () => {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    if (isNumberInput(el)) {
+      e.preventDefault(); e.stopPropagation();
+      const step = (el.step === '' || el.step === 'any'
+        ? 1 : Math.abs(Number(el.step)) || 1) * (e.shiftKey ? 10 : 1);
+      const min = el.min === '' ? -Infinity : Number(el.min);
+      const max = el.max === '' ? Infinity : Number(el.max);
+      const cur = Number(el.value);
+      const base = Number.isFinite(cur) ? cur
+        : (Number.isFinite(min) ? min : 0);
+      const decimals = (String(step).split('.')[1] || '').length;
+      const next = Math.max(min, Math.min(max,
+        Number((base + dir * step).toFixed(decimals))));
+      if (next === cur) return;
+      el.value = String(next);
+      el.dataset.numCommitted = el.value;
+      fire();
+      return;
+    }
+    if (el.id === 'lp-trim-in' || el.id === 'lp-trim-out') {
+      const sec = L.parseTrimTime(el.value);
+      if (sec == null) return;
+      e.preventDefault(); e.stopPropagation();
+      const next = Math.max(0, sec + dir * (e.shiftKey ? 1 : 0.1));
+      el.value = L.formatTrimTime(next);
+      fire();
+      return;
+    }
+    if (el.id === 'lp-countdown-hms' || el.id === 'ws-duration') {
+      const sec = L.parseHms(el.value);
+      if (sec == null) return;
+      e.preventDefault(); e.stopPropagation();
+      const next = Math.max(1, sec + dir * (e.shiftKey ? 10 : 1));
+      el.value = L.formatHms(next);
+      fire();
+    }
+  }, { passive: false, capture: true });
   // 合同常量（logic.js 提供同名常量；这里固定 UI 选项，避免旧版 logic 缺项）
   const PLAY_MODES = ['loop', 'once', 'times', 'duration'];
   const END_MODES = ['freeze', 'hide', 'black', 'nextCue'];
@@ -1753,7 +1803,10 @@
   function echoSlaveLayerIds() {
     const ids = mpvSharedEchoIds(); // 清单125 共享帧图层回显也从属
     nativeHealthyIds().forEach((id) => ids.add(id)); // 清单154 原生纹理
-    if (!state.settings.realtime || state.canvasPaused || state.programPaused) return ids;
+    // 暂停也保持从属：回看继续贴画布定格帧。旧逻辑暂停时退出
+    // 从属，回看视频重载 src 从 0 播，画面黑、进度归零
+    // （Zhang 2026-12-27 真机）。预编仍不从属（realtime 才同源）。
+    if (!state.settings.realtime) return ids;
     (state.programSnapshot.layers || []).forEach((layer) => {
       if (layer.type !== 'video' || !layer.visible || !layer.playing) return;
       const pv = (state.previewScene.layers || []).find((l) => l.id === layer.id);
@@ -1807,7 +1860,9 @@
       echoSlaveRaf = 0;
       if (!echoSlaveLayerIds().size) return;
       drawEchoSlaves();
-      echoSlaveRaf = setTimeout(step, interval);
+      // 暂停定格不用高频复制，250ms 足够跟上暂停时拖进度换帧
+      echoSlaveRaf = setTimeout(step,
+        state.programPaused ? 250 : interval);
     };
     echoSlaveRaf = setTimeout(step, interval);
   }
@@ -8103,6 +8158,9 @@
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx || !el.captureStream) return null;
       if (!meterCtx) meterCtx = new Ctx();
+      if (meterCtx.state === 'suspended') {
+        meterCtx.resume().catch(() => {});
+      }
       const stream = el.captureStream();
       if (!stream.getAudioTracks().length) return null;
       const src = meterCtx.createMediaStreamSource(stream);
@@ -8128,11 +8186,25 @@
       if (!layer.visible || !layer.playing || layer.muted) return;
       if (layer.type !== 'video' && layer.type !== 'audio' &&
           layer.type !== 'playlist') return;
-      const host = programMediaRenderer().elementFor
-        ? programMediaRenderer().elementFor(layer.id) : null;
-      const el = host && (host.tagName === 'VIDEO' || host.tagName === 'AUDIO'
-        ? host : host.querySelector && host.querySelector('video,audio'));
-      if (!el || el.paused || el.ended) return;
+      // 真正在出声的那份元素可能在画布/回看/节目任一渲染器里
+      // （从属的那份 src 已摘、静音的那份 captureStream 没声），
+      // 逐个找有 src 在播的，优先没静音的。旧逻辑只看一处，
+      // 找错就永远 0，音柱不动（Zhang 2026-12-27）。
+      const renderers = [previewRenderer, programRenderer];
+      echoViews.forEach((v) => renderers.push(v.renderer));
+      let el = null;
+      for (const r of renderers) {
+        if (!r || !r.elementFor) continue;
+        const host = r.elementFor(layer.id);
+        const cand = host && (host.tagName === 'VIDEO' ||
+          host.tagName === 'AUDIO' ? host
+          : host.querySelector && host.querySelector('video,audio'));
+        if (!cand || cand.paused || cand.ended ||
+            !cand.getAttribute('src')) continue;
+        if (!cand.muted) { el = cand; break; }
+        if (!el) el = cand;
+      }
+      if (!el) return;
       const tap = tapMeterElement(el);
       if (!tap) return;
       const vol = (layer.volume == null ? 1 : layer.volume) *
@@ -8156,15 +8228,19 @@
     const fillL = $('audio-meter-fill'); if (!fillL) return;
     const browser = browserMeterLevel();
     const mpv = Date.now() - mpvMeterAt < 600 ? mpvMeterLevel : { l: 0, r: 0 };
+    const stopped = state.blackout || state.programPaused;
     ['l', 'r'].forEach((ch) => {
-      const target = Math.max(browser[ch], mpv[ch]);
+      const target = stopped ? 0 : Math.max(browser[ch], mpv[ch]);
       meterLevel[ch] = target > meterLevel[ch] ? target
-        : Math.max(target, meterLevel[ch] - 0.06);
-      meterPeak[ch] = Math.max(meterLevel[ch], meterPeak[ch] - 0.008);
+        : Math.max(target, meterLevel[ch] - (stopped ? 0.3 : 0.06));
+      meterPeak[ch] = Math.max(meterLevel[ch],
+        meterPeak[ch] - (stopped ? 0.3 : 0.008));
       const fill = ch === 'l' ? fillL : $('audio-meter-fill-r');
       const peak = ch === 'l' ? $('audio-meter-peak') : $('audio-meter-peak-r');
       if (fill) {
-        fill.style.height = Math.round(meterLevel[ch] * 100) + '%';
+        // clip 裁固定渐变：低电平只露底部绿色，冲高才见黄红
+        fill.style.clipPath = 'inset(' +
+          Math.round((1 - meterLevel[ch]) * 100) + '% 0 0 0)';
         fill.dataset.level = meterLevel[ch].toFixed(3);
       }
       if (peak) {

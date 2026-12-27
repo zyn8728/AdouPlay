@@ -1900,3 +1900,23 @@ button.pt-shortcut-value.capturing{outline:2px solid #ff9f0a;outline-offset:-2px
 #preview-monitor{margin-bottom:0;border-radius:12px 12px 0 0}
 .module-canvas{padding-bottom:10px}
 .transport-panel{margin:0 12px;background:#000;border-top:1px solid #38383a;border-radius:0 0 12px 12px;padding:8px 10px}
+
+/* v0.20.11 音柱贴回看画面右侧、上下与画面平齐（ui-final19）；
+   填充用 clip 裁切固定渐变，低电平只露绿色，不再整条红黄绿
+   压缩成满格样子（Zhang：左右声道不动、跟左边窗口平齐）。 */
+#program-monitor{position:relative}
+#program-monitor .audio-meter{position:absolute;right:7px;top:7px;bottom:7px;
+  width:22px;display:flex;gap:4px;padding:0;z-index:6;pointer-events:none;
+  background:transparent;border:none;overflow:visible}
+#program-monitor .audio-meter-ch{position:relative;flex:1;border-radius:999px;
+  overflow:hidden;background:rgba(20,20,22,.55);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+#program-monitor .audio-meter-fill{position:absolute;left:0;right:0;top:0;bottom:0;
+  height:auto;border-radius:999px;
+  background:linear-gradient(to top,#30d158 0%,#a6e22e 55%,#ffd60a 78%,#ff9f0a 90%,#ff453a 100%);
+  clip-path:inset(100% 0 0 0);transition:clip-path 60ms linear}
+#program-monitor .audio-meter-peak{position:absolute;left:0;right:0;height:2px;
+  background:#fff;opacity:0}
+#program-monitor .audio-meter-tag{position:absolute;left:0;right:0;bottom:3px;
+  text-align:center;font-size:9px;color:#fff;font-weight:700;
+  text-shadow:0 1px 3px #000;z-index:2}

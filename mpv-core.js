@@ -707,19 +707,33 @@ class MpvInstance {
     if (this.dead || !this.placement || this.placement.muted ||
         !this.placement.playing) return zero;
     const meta = await this.getProp('af-metadata/adou-meter');
-    if (!meta || typeof meta !== 'object') return zero;
+    if (!meta || typeof meta !== 'object' || !Object.keys(meta).length) {
+      // 读不到电平只记一次诊断，真机音柱不动时能查是这里断的
+      if (!this.meterDiagDone) {
+        this.meterDiagDone = true;
+        this.diag('meter af-metadata empty: ' + JSON.stringify(meta));
+      }
+      return zero;
+    }
     const vol = Math.max(0, Math.min(1,
       (Number(this.placement.volume) || 0) / 100));
+    // -50dB..0dB 映射（旧 -60 起 + 只看 RMS + 再乘音量，柱子
+    // 长期趴在低位看着像不动）；峰值管跳动、RMS 管底，取大者。
     const conv = (db) => {
       const n = Number(db);
       if (!Number.isFinite(n)) return 0;
-      return Math.max(0, Math.min(1, (n + 60) / 60)) * Math.max(vol, 0.001);
+      return Math.max(0, Math.min(1, (n + 50) / 50));
     };
-    const overall = conv(meta['lavfi.astats.Overall.RMS_level'] != null
-      ? meta['lavfi.astats.Overall.RMS_level']
-      : meta['lavfi.astats.Overall.Peak_level']);
-    const l = conv(meta['lavfi.astats.1.RMS_level']);
-    const r = conv(meta['lavfi.astats.2.RMS_level']);
+    const chan = (idx) => Math.max(
+      conv(meta['lavfi.astats.' + idx + '.RMS_level']),
+      conv(meta['lavfi.astats.' + idx + '.Peak_level']) * 0.92) *
+      Math.max(vol, 0.35);
+    const overall = Math.max(
+      conv(meta['lavfi.astats.Overall.RMS_level']),
+      conv(meta['lavfi.astats.Overall.Peak_level']) * 0.92) *
+      Math.max(vol, 0.35);
+    const l = chan(1);
+    const r = chan(2);
     // 单声道/无分声道数据时两边同电平，不假装立体声
     if (!l && !r) return { l: overall, r: overall };
     return { l: l || overall, r: r || overall };
