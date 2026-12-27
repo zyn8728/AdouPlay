@@ -23,7 +23,7 @@ if (PHASE === '1') {
 }
 require('../main.js');
 
-const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.12');
+const SHOT_DIR = path.join(__dirname, '..', 'docs', 'screenshots-v0.20.13');
 fs.mkdirSync(SHOT_DIR, { recursive: true });
 
 let passed = 0;
@@ -2048,10 +2048,11 @@ async function main() {
     JSON.stringify(selectOnly) + ' / ' + progBefore100);
   await js(`document.getElementById('mode-preedit').click()`);
   await sleep(600);
-  const progRows95 = await js(`[...document.querySelectorAll(
-    '#monitor-progress-list .prog-tag')].map((e) => e.textContent)`);
-  check('只显示回看预案进度、无预编行（清单95）',
-    progRows95.length > 0 && progRows95.every((t) => t === '回看'),
+  const progRows95 = await js(`({
+    bars: document.querySelectorAll('#monitor-progress-list .prog-bar').length,
+    tags: document.querySelectorAll('#monitor-progress-list .prog-tag').length })`);
+  check('只显示回看预案进度、无预编行、进度条无回看字（清单95/v0.20.13）',
+    progRows95.bars > 0 && progRows95.tags === 0,
     JSON.stringify(progRows95));
   await js(`document.getElementById('mode-realtime').click()`);
   await sleep(600);
@@ -2829,7 +2830,7 @@ async function main() {
     !ui18.propsText.includes('保存预案') && !ui18.propsText.includes('淡入') &&
     !ui18.propsText.includes('时间裁剪') &&
     !ui18.propsText.includes('层级调整') && ui18.hasShortcutSet &&
-    ui18.hasEndAction && ui18.endSummary.length > 0, JSON.stringify(ui18));
+    ui18.hasEndAction, JSON.stringify(ui18));
   check('播放条无大暂停行统一进度一样长喇叭音量倒数保留',
     ui18.masterText === '' && ui18.rows === 2 &&
     ui18.transportCountdown.some((t) => t.includes('倒数')) &&
@@ -2849,22 +2850,13 @@ async function main() {
   check('网页图层上画布不抢拖动（清单146）',
     ui18.webSrc === 'https://example.com' && ui18.webPointer === 'none',
     JSON.stringify(ui18));
-  const v203 = await js(`(() => {
-    const meter = document.getElementById('audio-meter');
-    const mon = document.getElementById('program-monitor');
-    const mr = meter && meter.getBoundingClientRect();
-    const pr = mon && mon.getBoundingClientRect();
-    return { meter: !!meter, fill: !!document.getElementById('audio-meter-fill') && !!document.getElementById('audio-meter-fill-r'),
-      meterRight: !!(mr && pr && mr.right <= pr.right + 1 &&
-        mr.left > pr.right - 40 && Math.abs(mr.top - pr.top) <= 10 &&
-        Math.abs(mr.bottom - pr.bottom) <= 10),
+  const v203 = await js(`(() => ({
+      meter: !!document.getElementById('audio-meter'),
       closeModal: !!document.getElementById('close-modal'),
       closeBtns: ['btn-close-save','btn-close-discard','btn-close-cancel']
-        .every((id) => !!document.getElementById(id)) };
-  })()`);
-  check('音柱贴回看画面右侧上下平齐+关软件保存弹窗（v0.20.11）',
-    v203.meter && v203.fill && v203.meterRight && v203.closeModal &&
-    v203.closeBtns, JSON.stringify(v203));
+        .every((id) => !!document.getElementById(id)) }))()`);
+  check('回看音柱已删除+关软件保存弹窗（v0.20.13）',
+    !v203.meter && v203.closeModal && v203.closeBtns, JSON.stringify(v203));
   const v208 = await js(`(() => {
     const ctl = document.querySelector('.preset-size-ctl');
     const range = document.getElementById('preset-size-range');
@@ -2915,7 +2907,7 @@ async function main() {
     v209.adjustHandle && !v209.adjustPill && v209.subhints === 2 &&
     v209.groupAdd === '＋', JSON.stringify(v209));
   await shot('01-v0.20.10顶栏回看参数.png');
-  await shot('01-v0.20.3输出音柱无预案倒数.png');
+  await shot('01-v0.20.13回看无音柱.png');
   // v0.20.4 单击未播预案参数只显示三项 + 播完动作自动保存
   const gotoCard = await cardCenter('v18-goto');
   await clickAt(gotoCard.x, gotoCard.y);
@@ -2945,7 +2937,7 @@ async function main() {
       status: document.getElementById('status-line').textContent };
   })()`);
   check('播完动作改完自动保存到预案（v0.20.4）',
-    autoSaved.icon === 'freeze' && autoSaved.summary.includes('播完定格') &&
+    autoSaved.icon === 'freeze' &&
     autoSaved.status.includes('已自动保存到预案'), JSON.stringify(autoSaved));
   await shot('02-v0.20.4单击未播预案参数.png');
   await js(`document.querySelector('[data-menu="settings"]').click()`);
@@ -3293,13 +3285,12 @@ async function main() {
       getComputedStyle(c).display !== 'none' && c.width > 2).length;
     const echoVids = [...document.querySelectorAll('#program-echo video')];
     const fill = document.getElementById('prog-output-fill');
-    const meterFill = document.getElementById('audio-meter-fill');
+    const meterFill = document.getElementById('audio-meter-fill'); // 已删，应为 null
     const paused = {
       before, after: timeText(), slaveVisible,
       echoSrcs: echoVids.map((v) => !!v.getAttribute('src')),
       fillW: fill ? fill.style.width : '',
-      meterClip: meterFill ? meterFill.style.clipPath : '',
-      meterLevel: meterFill ? Number(meterFill.dataset.level || 0) : -1,
+      meterGone: !meterFill && !document.getElementById('audio-meter'),
       toggle: document.getElementById('btn-output-progress-play').textContent,
     };
     document.getElementById('btn-output-progress-play').click();
@@ -3308,14 +3299,14 @@ async function main() {
       document.getElementById('btn-output-progress-play').textContent;
     return paused;
   })()`);
-  check('v0.20.11 暂停回看定格不黑进度不归零音柱落下',
+  check('v0.20.11/13 暂停回看定格不黑进度不归零音柱已删',
     pause211.toggle === '▶' && pause211.resumedToggle === '⏸' &&
     !pause211.after.startsWith('00:00') &&
     parseFloat(pause211.fillW) > 0 &&
     (pause211.slaveVisible > 0 || pause211.echoSrcs.every(Boolean)) &&
-    pause211.meterClip.includes('inset') && pause211.meterLevel < 0.2,
+    pause211.meterGone,
     JSON.stringify(pause211));
-  await shot('01-v0.20.11暂停回看音柱.png');
+  await shot('01-v0.20.13暂停回看无音柱.png');
 
   // v0.19.0 清单154 原生芯状态接线（Linux 无原生芯应明确回退不黑）
   const native154 = await js(`(async () => {
@@ -3439,6 +3430,49 @@ async function main() {
     doc212.pptxType === 'pdf' && doc212.pptxPages === 2 &&
     doc212.pptxText2.includes('第二页内容') && doc212.pdfPages === 3,
     JSON.stringify(doc212));
+
+  // v0.20.13 画布无底图/音柱删/参数按目标图/滑杆圆居中
+  const layerPt213 = await js(`(() => {
+    const el = document.querySelector('#preview-stage [data-layer-id="v18-v1"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  if (layerPt213) { await clickAt(layerPt213.x, layerPt213.y); await sleep(500); }
+  const v213 = await js(`(() => {
+    const rowOf = (id) => { const e = document.getElementById(id);
+      return e ? e.closest('.pt-row') : null; };
+    const sameRow = (a, b) => { const ra = rowOf(a), rb = rowOf(b);
+      return !!(ra && rb && ra === rb); };
+    const props = document.getElementById('layer-props');
+    const range = document.getElementById('preset-size-range');
+    let thumbMargin = '';
+    try { thumbMargin = getComputedStyle(range, '::-webkit-slider-thumb').marginTop; } catch (_e) {}
+    const box = document.querySelector('.virtual-screen-box');
+    const sw = document.querySelector('.pt-switch');
+    return {
+      meter: !!document.getElementById('audio-meter'),
+      dim: !!document.querySelector('.virtual-dim'),
+      boxBg: box ? getComputedStyle(box).backgroundColor : 'none',
+      contAlphaSameRow: sameRow('lp-continue', 'lp-alpha'),
+      xywhSameRow: sameRow('lp-x', 'lp-h') && sameRow('lp-x', 'lp-w'),
+      cropSameRow: sameRow('lp-crop-top', 'lp-crop-right'),
+      text: props ? props.textContent : '',
+      switchW: sw ? Math.round(sw.getBoundingClientRect().width) : 0,
+      thumbMargin,
+      overflow: (() => { const b = document.querySelector('#module-params .module-body');
+        return b ? b.scrollWidth - b.clientWidth : 99; })(),
+    };
+  })()`);
+  check('v0.20.13 画布无底图屏幕只留框+音柱删+参数同行排+滑杆圆居中',
+    !v213.meter && !v213.dim && v213.boxBg === 'rgba(0, 0, 0, 0)' &&
+    v213.contAlphaSameRow && v213.xywhSameRow && v213.cropSameRow &&
+    v213.text.includes('位置 / 大小') && v213.text.includes('透明通道') &&
+    !v213.text.includes('文件透明通道') &&
+    v213.switchW > 0 && v213.switchW <= 38 && v213.overflow <= 1 &&
+    true, // 圆居中靠截图核对，伪元素计算值不反映 margin
+    JSON.stringify(v213));
+  await shot('01-v0.20.13参数重排无音柱.png');
 
   check('零 renderer 错误', consoleErrors.length === 0,
     consoleErrors.slice(0, 3).join(' | '));

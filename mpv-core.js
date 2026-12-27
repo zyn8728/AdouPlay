@@ -64,8 +64,6 @@ function mpvArgs(opts) {
     '--video-sync=display-resample',
     '--screenshot-format=jpg',
     '--screenshot-jpeg-quality=70',
-    // v0.20.3 输出音柱：astats 只分析不改声音，电平走 IPC
-    '--af=@adou-meter:astats=metadata=1:reset=1',
   ];
 }
 
@@ -701,44 +699,6 @@ class MpvInstance {
 
   setProp(name, value) { this.command(['set_property', name, value]); }
 
-  /** v0.20.3 读 astats 电平转 0..1（静音/暂停/无数据为 0） */
-  async audioLevel() {
-    const zero = { l: 0, r: 0 };
-    if (this.dead || !this.placement || this.placement.muted ||
-        !this.placement.playing) return zero;
-    const meta = await this.getProp('af-metadata/adou-meter');
-    if (!meta || typeof meta !== 'object' || !Object.keys(meta).length) {
-      // 读不到电平只记一次诊断，真机音柱不动时能查是这里断的
-      if (!this.meterDiagDone) {
-        this.meterDiagDone = true;
-        this.diag('meter af-metadata empty: ' + JSON.stringify(meta));
-      }
-      return zero;
-    }
-    const vol = Math.max(0, Math.min(1,
-      (Number(this.placement.volume) || 0) / 100));
-    // -50dB..0dB 映射（旧 -60 起 + 只看 RMS + 再乘音量，柱子
-    // 长期趴在低位看着像不动）；峰值管跳动、RMS 管底，取大者。
-    const conv = (db) => {
-      const n = Number(db);
-      if (!Number.isFinite(n)) return 0;
-      return Math.max(0, Math.min(1, (n + 50) / 50));
-    };
-    const chan = (idx) => Math.max(
-      conv(meta['lavfi.astats.' + idx + '.RMS_level']),
-      conv(meta['lavfi.astats.' + idx + '.Peak_level']) * 0.92) *
-      Math.max(vol, 0.35);
-    const overall = Math.max(
-      conv(meta['lavfi.astats.Overall.RMS_level']),
-      conv(meta['lavfi.astats.Overall.Peak_level']) * 0.92) *
-      Math.max(vol, 0.35);
-    const l = chan(1);
-    const r = chan(2);
-    // 单声道/无分声道数据时两边同电平，不假装立体声
-    if (!l && !r) return { l: overall, r: overall };
-    return { l: l || overall, r: r || overall };
-  }
-
   /** 按落位同步：换源才 loadfile，日常只发属性（不打扰播放） */
   sync(placement, state) {
     if (this.dead) return;
@@ -876,7 +836,6 @@ class MpvCore {
     this.onLayerEnded = deps.onLayerEnded || (() => {});
     this.onStatus = deps.onStatus || (() => {});
     this.onPreviewFrame = deps.onPreviewFrame || (() => {});
-    this.onAudioLevel = deps.onAudioLevel || (() => {});
     this.onHealth = deps.onHealth || (() => {});
     this.previewDir = path.join(os.tmpdir(),
       'adouplay-mpv-preview-' + process.pid);
@@ -893,7 +852,6 @@ class MpvCore {
     this.endedKeys = new Map(); // EOF 终局去重 key -> 时间
     this.syncing = false;
     this.pendingSync = null;
-    this.metering = false;
     this.capturingTick = false;
     this.diagBytes = rotateLogFile(this.diagnosticLog);
     this.diagDirReady = false;
@@ -921,27 +879,13 @@ class MpvCore {
       this.captureTick().catch(() => {});
     }, 200);
     if (this.captureTimer.unref) this.captureTimer.unref();
-    // v0.20.3 音柱电平：每 150ms 读有声实例 astats 取最大
-    this.meterTimer = setInterval(() => {
-      this.meterTick().catch(() => {});
+    // duration 到时检查：每 150ms（原搭音柱节拍，音柱已删）
+    this.durationTimer = setInterval(() => {
+      for (const inst of this.instances.values()) inst.checkDurationEnd();
     }, 150);
-    if (this.meterTimer.unref) this.meterTimer.unref();
+    if (this.durationTimer.unref) this.durationTimer.unref();
   }
 
-  async meterTick() {
-    if (!this.instances.size || this.metering) return;
-    this.metering = true;
-    try {
-      // duration 到时检查搭 150ms 节拍，不等 1 秒校准
-      for (const inst of this.instances.values()) inst.checkDurationEnd();
-      const levels = await Promise.all(
-        [...this.instances.values()].map((i) => i.audioLevel()));
-      this.onAudioLevel({
-        l: Math.max(0, ...levels.map((v) => (v && v.l) || 0)),
-        r: Math.max(0, ...levels.map((v) => (v && v.r) || 0)),
-      });
-    } finally { this.metering = false; }
-  }
   /** 多切片/多显示器同图层终局只通知控制端一次（按 take/seek 代次） */
   noteLayerEnded(layerId, meta) {
     const m = meta || {};

@@ -1029,8 +1029,7 @@ input,select,textarea{border-radius:2px;background:#1e1e1e;border-color:#3a3a3a;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .selected-info-inline{max-width:220px;overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap;font-size:11px}
-.prog-tag{position:absolute;left:6px;top:0;line-height:16px;font-size:10px;
-  color:#f08c1a;font-weight:700;z-index:1}
+
 .prog-bar .prog-name{left:40px}
 #module-output .module-body{display:flex;flex-direction:column;gap:3px}
 #mainkv-buttons{padding:2px 0 0}
@@ -1093,7 +1092,7 @@ input,select,textarea{border-radius:2px;background:#1e1e1e;border-color:#3a3a3a;
 .module-splitter-v{width:8px;margin:0 -4px}
 .module-splitter-h{height:8px;margin:-4px 0}
 .virtual-screen-box{border-width:2px}
-.virtual-dim{position:absolute;inset:0;pointer-events:none}
+
 /* v0.7.0 预案格子状态小图标（自绘：符号+色块） */
 .preset-status-icons{position:absolute;left:5px;top:5px;z-index:6;display:flex;gap:4px}
 .preset-status-icon{min-width:20px;height:20px;padding:0 3px;box-sizing:border-box;
@@ -1372,9 +1371,6 @@ body.shortcut-set-mode .preset-card.shortcut-target{outline:3px solid #f08c1a;ba
 /* v0.20.3 输出最右边实时音柱（跟输出一块） */
 #module-monitor .output-body{display:flex;flex-direction:row;gap:5px}
 .output-main{flex:1;min-width:0;display:flex;flex-direction:column}
-.audio-meter{position:relative;flex:none;width:16px;border:1px solid #454545;border-radius:3px;background:linear-gradient(to top,#173d1e 0 62%,#4d3d10 62% 84%,#4d1710 84% 100%);overflow:hidden}
-.audio-meter-fill{position:absolute;left:0;right:0;bottom:0;height:0%;background:linear-gradient(to top,#35c759 0 62%,#ffd60a 62% 84%,#ff453a 84% 100%);transition:height 60ms linear}
-.audio-meter-peak{position:absolute;left:0;right:0;bottom:0;height:2px;background:#fff;opacity:0}
 
 /* ============ UI 审计修复（无障碍/溢出/目标尺寸，不改操作与布局模型） ============ */
 /* 1 焦点可见：双圈（深底+亮橙）在橙色按钮上也看得见；输入框聚焦即亮边 */
@@ -1419,7 +1415,6 @@ button:disabled:hover{border-color:var(--line);background:inherit;color:inherit}
   .btn-save-preset.has-unsaved{animation:none}
   .prog-name.scrolling .prog-name-inner,.prog-name.scrolling .prog-name-gap{animation:none}
   .prog-name{text-overflow:ellipsis}
-  .audio-meter-fill{transition:none}
 }
 .prog-name:hover .prog-name-inner,.prog-name:hover .prog-name-gap{animation-play-state:paused}
 /* 5 顶栏溢出：工程名可缩省略，按钮/窗口键不被挤出 */
@@ -1566,16 +1561,6 @@ border:1px solid #48484a;border-radius:999px;padding:6px 4px;z-index:65}
 .out-adjust input{width:56px;border-radius:999px;background:#2c2c2e;border:none;
 text-align:center;padding:4px 6px}
 .output-body{display:flex;gap:8px}
-.audio-meter{width:22px;border:none;background:transparent;display:flex;gap:4px;
-align-items:stretch;padding:2px 0 14px;position:relative;overflow:visible}
-.audio-meter-ch{position:relative;flex:1;border-radius:999px;overflow:hidden;
-background:linear-gradient(to top,rgba(48,209,88,.18),rgba(255,214,10,.14) 70%,rgba(255,69,58,.16))}
-.audio-meter-fill{position:absolute;left:0;right:0;bottom:0;height:0%;
-background:linear-gradient(to top,#30d158 0%,#a6e22e 55%,#ffd60a 78%,#ff9f0a 90%,#ff453a 100%);
-border-radius:999px;transition:height 60ms linear}
-.audio-meter-peak{position:absolute;left:0;right:0;height:2px;background:#fff;opacity:0}
-.audio-meter-tag{position:absolute;left:0;right:0;bottom:-14px;text-align:center;
-font-size:9px;color:#8e8e93;overflow:visible}
 /* 进度条：长方形，名字时间在条内 */
 .transport-panel{padding:6px 12px 8px}
 .transport-rows{gap:6px}
@@ -1743,7 +1728,6 @@ color:#aeaeb2;padding:6px 18px}
 .pt-trim-after{font-size:12.5px}
 .vp-bar .vp-name{max-width:38%}
 .vp-bar .vp-name b{display:inline!important}
-.audio-meter-tag{bottom:3px;color:#fff;text-shadow:0 1px 3px #000;font-weight:700}
 .pt-label{flex:none}
 .pt-trim-manual input{width:76px;font-size:11.5px}
 .pt-trim-after{font-size:12px}
@@ -1905,21 +1889,6 @@ button.pt-shortcut-value.capturing{outline:2px solid #ff9f0a;outline-offset:-2px
    填充用 clip 裁切固定渐变，低电平只露绿色，不再整条红黄绿
    压缩成满格样子（Zhang：左右声道不动、跟左边窗口平齐）。 */
 #program-monitor{position:relative}
-#program-monitor .audio-meter{position:absolute;right:7px;top:7px;bottom:7px;
-  width:22px;display:flex;gap:4px;padding:0;z-index:6;pointer-events:none;
-  background:transparent;border:none;overflow:visible}
-#program-monitor .audio-meter-ch{position:relative;flex:1;border-radius:999px;
-  overflow:hidden;background:rgba(20,20,22,.55);
-  box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
-#program-monitor .audio-meter-fill{position:absolute;left:0;right:0;top:0;bottom:0;
-  height:auto;border-radius:999px;
-  background:linear-gradient(to top,#30d158 0%,#a6e22e 55%,#ffd60a 78%,#ff9f0a 90%,#ff453a 100%);
-  clip-path:inset(100% 0 0 0);transition:clip-path 60ms linear}
-#program-monitor .audio-meter-peak{position:absolute;left:0;right:0;height:2px;
-  background:#fff;opacity:0}
-#program-monitor .audio-meter-tag{position:absolute;left:0;right:0;bottom:3px;
-  text-align:center;font-size:9px;color:#fff;font-weight:700;
-  text-shadow:0 1px 3px #000;z-index:2}
 
 /* 黑色底图去掉（Zhang 2026-12-27）：画布框里显示什么、外面就
    显示什么。监视区不再垫黑，屏幕只留框，框外跟面板同色。 */
@@ -1927,3 +1896,53 @@ button.pt-shortcut-value.capturing{outline:2px solid #ff9f0a;outline-offset:-2px
 #preview-monitor,#program-monitor{background:transparent!important}
 .monitor-stage{box-shadow:none!important;background:transparent!important}
 .stage-doc-embed{pointer-events:none}
+
+/* v0.20.13 Zhang 真机：画布无底图/音柱删/参数按目标图/滑杆圆居中 */
+#preview-monitor,#program-monitor,.monitor{background:transparent!important}
+.virtual-screen-box{background:transparent!important}
+.prog-bar .prog-name{left:8px}
+/* 参数：按目标图收小一号，一行排满不截字 */
+#module-params .module-body{padding:0 10px 10px}
+.param-target{font-size:12px}
+.pt-row{gap:6px;margin:5px 0;min-height:26px;min-width:0}
+.pt-label{width:64px;font-size:12px;white-space:nowrap;overflow:visible}
+.pt-inline-label{white-space:nowrap;color:#f5f5f7;font-size:12px;margin-left:6px}
+.pt-section{font-size:13px}
+.pt-divider{margin:8px -2px}
+.pt-capsule{padding:5px 10px;font-size:12px}
+.pt-switch{display:inline-block;width:36px;height:21px}
+.pt-switch span::before{left:2px;top:2px;width:17px;height:17px}
+.pt-switch input:checked+span::before{transform:translateX(15px)}
+.pt-switch-small{width:32px;height:19px}
+.pt-switch-small span::before{width:15px;height:15px}
+.pt-switch-small input:checked+span::before{transform:translateX(13px)}
+.pt-switch-state{font-size:12px;min-width:12px}
+.pt-volume-capsule{height:27px;min-width:0}
+.pt-volume-capsule .pt-speaker{left:8px}
+.pt-volume-capsule .pt-speaker .speaker-svg{width:16px;height:16px}
+.pt-xy{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;flex:1;min-width:0}
+.pt-numcell{padding:3px 6px;gap:3px;border-radius:9px;min-width:0}
+.pt-numcell span{font-size:11px;flex:none}
+.pt-numcell input{min-width:0;width:100%;font-size:12px;padding:1px 0}
+.pt-crop-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;flex:1;min-width:0}
+.pt-reset-crop{width:24px;height:24px;flex:none;font-size:13px}
+.pt-rotation-range{height:18px;min-width:0}
+.pt-rotation-val input{width:44px;font-size:12px}
+.pt-subhead{margin-top:8px}
+.pt-subtitle{font-size:13px}
+.pt-restore-red{padding:4px 14px;font-size:12px}
+.pt-trim-track{height:42px}
+.pt-adjust-item{width:58px}
+.pt-adjust-circle{width:46px;height:46px;font-size:17px}
+.pt-adjust-name{font-size:11px}
+.pt-ruler{height:36px}
+/* 预案调整大小：圆圈中心压在滑杆线上（thumb 上移半个差值） */
+.preset-size-track{align-items:center}
+.preset-size-track input[type=range]{height:20px;vertical-align:middle;
+  background-size:100% 5px;background-position:center}
+.preset-size-track input[type=range]::-webkit-slider-runnable-track{
+  height:5px;border-radius:999px;background:transparent}
+.preset-size-track input[type=range]::-webkit-slider-thumb{
+  width:17px;height:17px;margin-top:-6px}
+.preset-size-track input[type=range]{border:none!important;outline:none;
+  background-color:transparent;background-repeat:no-repeat}

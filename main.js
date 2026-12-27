@@ -292,11 +292,6 @@ function ensureMpvCore() {
           }
         }
       },
-      onAudioLevel: (level) => {
-        if (controlWindow && !controlWindow.isDestroyed()) {
-          safeSend(controlWindow, 'audio-level', level);
-        }
-      },
       // 清单128 mpv 健康变化立刻重发输出状态：确认出画面才停
       // 原芯，起不来/挂了立刻回原芯，显示器不黑。
       onHealth: () => {

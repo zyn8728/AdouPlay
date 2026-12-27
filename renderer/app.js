@@ -3701,33 +3701,8 @@
     if (!overlay || !monitor) return;
     overlay.innerHTML = '';
     const ox = state.canvasPanX; const oy = state.canvasPanY; // 清单101/116 左上角锚点+平移
-    if (state.screens.length) {
-      // 屏幕形状外压暗：画布按实际形状显示（菱形屏就是菱形），
-      // 形状内画面正常，编辑仍可点选全部图层。
-      const holes = state.screens.map((screen) => {
-        const r = screen.layoutRect;
-        const cx = ox + (r.x - (state.canvas.x || 0) + r.width / 2) * previewScale;
-        const cy = oy + (r.y - (state.canvas.y || 0) + r.height / 2) * previewScale;
-        return '<rect x="' + (ox + (r.x - (state.canvas.x || 0)) * previewScale) + '" y="' +
-          (oy + (r.y - (state.canvas.y || 0)) * previewScale) + '" width="' +
-          (r.width * previewScale) + '" height="' +
-          (r.height * previewScale) + '" fill="black" transform="rotate(' +
-          (screen.rotation || 0) + ' ' + cx + ' ' + cy + ')"/>';
-      }).join('');
-      const dim = document.createElement('div');
-      dim.className = 'virtual-dim';
-      dim.innerHTML = '<svg width="100%" height="100%">' +
-        '<defs><mask id="screen-shape-mask">' +
-        '<rect x="' + ox + '" y="' + oy + '" width="' +
-        (state.canvas.width * previewScale) + '" height="' +
-        (state.canvas.height * previewScale) + '" fill="white"/>' +
-        holes + '</mask></defs>' +
-        '<rect x="' + ox + '" y="' + oy + '" width="' +
-        (state.canvas.width * previewScale) + '" height="' +
-        (state.canvas.height * previewScale) +
-        '" fill="rgba(0,0,0,0.62)" mask="url(#screen-shape-mask)"/></svg>';
-      overlay.appendChild(dim);
-    }
+    // v0.20.13 画布不垫底图：屏幕就一个框，框外不压黑、
+    // 不垫任何底，框里显示什么外面就显示什么（Zhang）。
     state.screens.forEach((screen) => {
       const r = screen.layoutRect;
       const mapped = screenMapped(screen);
@@ -5614,7 +5589,7 @@
         '<div class="pt-row"><span class="pt-label">媒体名称</span>' +
           '<span class="pt-name" title="' + escapeHtml(layer ? layer.name : selScene.name) + '">' +
           escapeHtml(layer ? layer.name : selScene.name) + '</span></div>' +
-        '<div class="pt-row"><span class="pt-label">快捷键设置</span>' +
+        '<div class="pt-row"><span class="pt-label">快捷键</span>' +
           '<button type="button" class="pt-capsule pt-shortcut-value" id="lp-shortcut-value" title="点这里直接按键盘按键，Delete 清除，Esc 完成">' +
           escapeHtml(selScene.shortcut ? L.shortcutBadgeText(selScene) : '未设置') + '</button>' +
         '</div>' +
@@ -5632,10 +5607,7 @@
               (ea.targetId === sc.id ? ' selected' : '') + '>' +
               (i + 1) + ' · ' + escapeHtml(sc.name) + '</option>').join('') +
             '</select></div>' : '') +
-        '<div class="pt-row"><span class="pt-label"></span>' +
-          '<span class="pt-end-summary" id="lp-end-summary">' +
-          escapeHtml((idx + 1) + ' · ' + selScene.name + '：' + summary) +
-          '</span></div></div>';
+        '</div>';
       const on = (id, event, fn) => { const el = $(id); if (el) el.addEventListener(event, fn); };
       bindShortcutValue($('lp-shortcut-value'), selScene);
       on('lp-end-action', 'change', (e) => {
@@ -5736,7 +5708,7 @@
       : ('跳到 ' + (endTarget
           ? (endTargetIndex + 1) + ' · ' + endTarget.name : '未选预案'));
     const shortcutEndHtml =
-      '<div class="pt-row"><span class="pt-label">快捷键设置</span>' +
+      '<div class="pt-row"><span class="pt-label">快捷键</span>' +
         '<button type="button" class="pt-capsule pt-shortcut-value" id="lp-shortcut-value" title="点这里直接按键盘按键，Delete 清除，Esc 完成">' +
           escapeHtml(propScene.shortcut ? L.shortcutBadgeText(propScene) : '未设置') + '</button>' +
       '</div>' +
@@ -5754,10 +5726,7 @@
             (endEa.targetId === sc.id ? ' selected' : '') + '>' +
             (i + 1) + ' · ' + escapeHtml(sc.name) + '</option>').join('') +
           '</select></div>' : '') +
-      '<div class="pt-row"><span class="pt-label"></span>' +
-        '<span class="pt-end-summary" id="lp-end-summary">' +
-          escapeHtml((propIndex >= 0 ? (propIndex + 1) + ' · ' + propScene.name + '：' : '') + endSummary) +
-        '</span></div>';
+      '';
     const cropCell = (side, label) =>
       '<label class="pt-numcell"><span>' + label + '</span>' +
       '<input type="number" id="lp-crop-' + side + '" min="0" step="1" value="' +
@@ -5804,15 +5773,24 @@
           (layer.locked ? '已锁定：图层不能在画布上移动，点此解锁' : '锁定图层：锁住后不能在画布上移动') + '">' +
           (layer.locked ? '🔒' : '🔓') + '</button></div>' +
       essential +
+      // v0.20.13 按 Zhang 目标图排：延续进度/透明通道同一行
+      // 小开关，位置/大小一行，裁剪/拉伸上下左右一行。
       (timed
         ? '<div class="pt-row"><span class="pt-label">延续进度</span>' +
             '<label class="pt-switch"><input type="checkbox" id="lp-continue" ' +
             (layer.restartOnTake === false ? 'checked' : '') + '><span></span></label>' +
-            '<span class="pt-switch-state">' + (layer.restartOnTake === false ? '开' : '关') + '</span></div>' +
+            '<span class="pt-switch-state" id="lp-continue-state">' + (layer.restartOnTake === false ? '开' : '关') + '</span>' +
+            '<span class="pt-inline-label">透明通道</span>' +
+            '<label class="pt-switch"><input type="checkbox" id="lp-alpha" ' +
+            (layer.alphaEnabled !== false ? 'checked' : '') + '><span></span></label>' +
+            '<span class="pt-switch-state" id="lp-alpha-state">' + (layer.alphaEnabled !== false ? '开' : '关') + '</span></div>' +
           '<div class="pt-row"><span class="pt-label">播放模式</span>' +
             '<select class="pt-capsule" id="lp-play-mode">' +
             optionsHtml(PLAY_MODES, PLAY_MODE_LABEL, layer.playMode) + '</select></div>'
-        : '') +
+        : '<div class="pt-row"><span class="pt-label">透明通道</span>' +
+            '<label class="pt-switch"><input type="checkbox" id="lp-alpha" ' +
+            (layer.alphaEnabled !== false ? 'checked' : '') + '><span></span></label>' +
+            '<span class="pt-switch-state" id="lp-alpha-state">' + (layer.alphaEnabled !== false ? '开' : '关') + '</span></div>') +
       (audible
         ? '<div class="pt-row"><span class="pt-label">音量</span>' +
             '<div class="pt-volume-capsule" id="lp-volume-capsule" title="拖动调音量，点喇叭静音">' +
@@ -5826,16 +5804,11 @@
             '<input type="range" class="hidden" id="lp-volume" min="0" max="100" step="1" value="' +
               (layer.muted ? 0 : volPct) + '"></div>'
         : '') +
-      '<div class="pt-row"><span class="pt-label">位置</span><span class="pt-xy">' +
+      '<div class="pt-row"><span class="pt-label">位置 / 大小</span><span class="pt-xy">' +
         '<label class="pt-numcell"><span>X</span><input type="number" id="lp-x" value="' + Math.round(layer.x) + '"></label>' +
-        '<label class="pt-numcell"><span>Y</span><input type="number" id="lp-y" value="' + Math.round(layer.y) + '"></label></span></div>' +
-      '<div class="pt-row"><span class="pt-label">大小</span><span class="pt-xy">' +
+        '<label class="pt-numcell"><span>Y</span><input type="number" id="lp-y" value="' + Math.round(layer.y) + '"></label>' +
         '<label class="pt-numcell"><span>W</span><input type="number" id="lp-w" value="' + Math.round(layer.width) + '"></label>' +
         '<label class="pt-numcell"><span>H</span><input type="number" id="lp-h" value="' + Math.round(layer.height) + '"></label></span></div>' +
-      '<div class="pt-row"><span class="pt-label">文件透明通道</span>' +
-        '<label class="pt-switch"><input type="checkbox" id="lp-alpha" ' +
-        (layer.alphaEnabled !== false ? 'checked' : '') + '><span></span></label>' +
-        '<span class="pt-switch-state">' + (layer.alphaEnabled !== false ? '开' : '关') + '</span></div>' +
       '<div class="pt-row"><span class="pt-label">旋转</span>' +
         '<input type="range" class="pt-rotation-range" id="lp-rotation-range" min="-180" max="180" step="1" value="' +
           layer.rotation + '" title="拖动旋转，中间是 0 度">' +
@@ -5843,13 +5816,12 @@
           layer.rotation + '">°</span></div>' +
       (cropable
         ? '<div class="pt-row"><span class="pt-label">裁剪 / 拉伸</span>' +
-            '<label class="pt-switch pt-switch-small"><input type="checkbox" id="lp-stretch" ' +
-            (layer.fit === 'fill' ? 'checked' : '') + '><span></span></label><span>拉伸</span>' +
-            '<span class="menu-spacer"></span>' +
-            '<button type="button" class="pt-reset-crop" id="lp-crop-reset" title="裁剪清零">↺</button></div>' +
-          '<div class="pt-row"><span class="pt-label"></span><span class="pt-crop-grid">' +
-          cropCell('top', '上') + cropCell('bottom', '下') +
-          cropCell('left', '左') + cropCell('right', '右') + '</span></div>'
+            '<label class="pt-switch pt-switch-small" title="开：拉伸铺满；关：保持比例"><input type="checkbox" id="lp-stretch" ' +
+            (layer.fit === 'fill' ? 'checked' : '') + '><span></span></label>' +
+            '<span class="pt-crop-grid">' +
+            cropCell('top', '上') + cropCell('bottom', '下') +
+            cropCell('left', '左') + cropCell('right', '右') + '</span>' +
+            '<button type="button" class="pt-reset-crop" id="lp-crop-reset" title="裁剪清零">↺</button></div>'
         : '') +
       trimHtml +
       '<div class="pt-divider"></div>' +
@@ -5956,7 +5928,7 @@
       setCanvasLayerEndAction(layer, 'goto', e.target.value);
     });
     on('lp-continue', 'change', (e) => { layer.restartOnTake = !e.target.checked;
-      const st = e.target.closest('.pt-row').querySelector('.pt-switch-state');
+      const st = $('lp-continue-state');
       if (st) st.textContent = e.target.checked ? '开' : '关'; touch(); });
     on('lp-play-mode', 'change', (e) => {
       layer.playMode = e.target.value;
@@ -6035,7 +6007,7 @@
       });
     })();
     on('lp-alpha', 'change', (e) => { layer.alphaEnabled = e.target.checked;
-      const st = e.target.closest('.pt-row').querySelector('.pt-switch-state');
+      const st = $('lp-alpha-state');
       if (st) st.textContent = e.target.checked ? '开' : '关'; update(); });
     on('lp-stretch', 'change', (e) => {
       layer.fit = e.target.checked ? 'fill' : 'contain';
@@ -7671,7 +7643,7 @@
     const outVideos = videoLayersOf(state.programSnapshot);
     if (outVideos.length) {
       outVideos.forEach((layer, i) => rows.push({
-        scope: 'program', layer: layer, tag: '回看',
+        scope: 'program', layer: layer, tag: '',
         id: i === 0 ? 'prog-output-bar' : '',
         fillId: i === 0 ? 'prog-output-fill' : '',
         nameId: i === 0 ? 'prog-output-name' : '',
@@ -7679,7 +7651,7 @@
         name: layer.name,
       }));
     } else {
-      rows.push({ scope: 'program', layer: null, tag: '回看',
+      rows.push({ scope: 'program', layer: null, tag: '',
         id: 'prog-output-bar', fillId: 'prog-output-fill',
         nameId: 'prog-output-name', timeId: 'prog-output-time',
         name: state.blackout ? '输出已关闭'
@@ -7722,7 +7694,7 @@
       bar.dataset.scope = r.scope;
       if (r.layer) bar.dataset.layerId = r.layer.id;
       bar.title = '拖动或点击跳转进度';
-      bar.innerHTML = '<span class="prog-tag">' + r.tag + '</span>' +
+      bar.innerHTML = '' +
         '<div class="prog-fill' + (r.pre ? ' pre' : '') + '"' +
         (r.fillId ? ' id="' + r.fillId + '"' : '') + '></div>' +
         '<span class="prog-name"' + (r.nameId ? ' id="' + r.nameId + '"' : '') +
@@ -8191,121 +8163,8 @@
     }
     // 保存框取消/失败：留在软件里，弹窗保留可再选
   });
-  /* v0.20.3 输出音柱：浏览器核心/音乐用 WebAudio 分析节目
-     媒体元素（captureStream 不改出声路线）；MPV 电平由主进程
-     astats 推送。取两者最大值，峰值白线慢落。 */
-  let meterLevel = { l: 0, r: 0 }; let meterPeak = { l: 0, r: 0 };
-  let mpvMeterLevel = { l: 0, r: 0 };
-  let mpvMeterAt = 0;
-  if (api && api.onAudioLevel) api.onAudioLevel((level) => {
-    const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
-    mpvMeterLevel = (level && typeof level === 'object')
-      ? { l: clamp01(level.l), r: clamp01(level.r) }
-      : { l: clamp01(level), r: clamp01(level) };
-    mpvMeterAt = Date.now();
-  });
-  const meterTaps = new WeakMap();
-  let meterCtx = null;
-  function tapMeterElement(el) {
-    if (!el || meterTaps.has(el)) return meterTaps.get(el);
-    try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx || !el.captureStream) return null;
-      if (!meterCtx) meterCtx = new Ctx();
-      if (meterCtx.state === 'suspended') {
-        meterCtx.resume().catch(() => {});
-      }
-      const stream = el.captureStream();
-      if (!stream.getAudioTracks().length) return null;
-      const src = meterCtx.createMediaStreamSource(stream);
-      // 分左右声道分析，只分析不接扬声器，不重复出声
-      const splitter = meterCtx.createChannelSplitter(2);
-      src.connect(splitter);
-      const mk = () => { const a = meterCtx.createAnalyser(); a.fftSize = 512; return a; };
-      const analyserL = mk(); const analyserR = mk();
-      splitter.connect(analyserL, 0);
-      try { splitter.connect(analyserR, 1); } catch (_e) { splitter.connect(analyserR, 0); }
-      const tap = { analyserL, analyserR,
-        dataL: new Uint8Array(analyserL.fftSize),
-        dataR: new Uint8Array(analyserR.fftSize) };
-      meterTaps.set(el, tap);
-      return tap;
-    } catch (_e) { return null; }
-  }
-  function browserMeterLevel() {
-    if (state.blackout || state.programPaused) return { l: 0, r: 0 };
-    const level = { l: 0, r: 0 };
-    const layers = (state.programSnapshot && state.programSnapshot.layers) || [];
-    layers.forEach((layer) => {
-      if (!layer.visible || !layer.playing || layer.muted) return;
-      if (layer.type !== 'video' && layer.type !== 'audio' &&
-          layer.type !== 'playlist') return;
-      // 真正在出声的那份元素可能在画布/回看/节目任一渲染器里
-      // （从属的那份 src 已摘、静音的那份 captureStream 没声），
-      // 逐个找有 src 在播的，优先没静音的。旧逻辑只看一处，
-      // 找错就永远 0，音柱不动（Zhang 2026-12-27）。
-      const renderers = [previewRenderer, programRenderer];
-      echoViews.forEach((v) => renderers.push(v.renderer));
-      let el = null;
-      for (const r of renderers) {
-        if (!r || !r.elementFor) continue;
-        const host = r.elementFor(layer.id);
-        const cand = host && (host.tagName === 'VIDEO' ||
-          host.tagName === 'AUDIO' ? host
-          : host.querySelector && host.querySelector('video,audio'));
-        if (!cand || cand.paused || cand.ended ||
-            !cand.getAttribute('src')) continue;
-        if (!cand.muted) { el = cand; break; }
-        if (!el) el = cand;
-      }
-      if (!el) return;
-      const tap = tapMeterElement(el);
-      if (!tap) return;
-      const vol = (layer.volume == null ? 1 : layer.volume) *
-        ((state.settings.outputVolume == null ? 80
-          : state.settings.outputVolume) / 100);
-      const chan = (analyser, data) => {
-        analyser.getByteTimeDomainData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i += 1) {
-          const v = (data[i] - 128) / 128; sum += v * v;
-        }
-        const rms = Math.sqrt(sum / data.length);
-        return Math.min(1, rms * 2.2 * Math.max(vol, 0.35));
-      };
-      level.l = Math.max(level.l, chan(tap.analyserL, tap.dataL));
-      level.r = Math.max(level.r, chan(tap.analyserR, tap.dataR));
-    });
-    return level;
-  }
-  setInterval(() => {
-    const fillL = $('audio-meter-fill'); if (!fillL) return;
-    const browser = browserMeterLevel();
-    const mpv = Date.now() - mpvMeterAt < 600 ? mpvMeterLevel : { l: 0, r: 0 };
-    const stopped = state.blackout || state.programPaused;
-    ['l', 'r'].forEach((ch) => {
-      const target = stopped ? 0 : Math.max(browser[ch], mpv[ch]);
-      meterLevel[ch] = target > meterLevel[ch] ? target
-        : Math.max(target, meterLevel[ch] - (stopped ? 0.3 : 0.06));
-      meterPeak[ch] = Math.max(meterLevel[ch],
-        meterPeak[ch] - (stopped ? 0.3 : 0.008));
-      const fill = ch === 'l' ? fillL : $('audio-meter-fill-r');
-      const peak = ch === 'l' ? $('audio-meter-peak') : $('audio-meter-peak-r');
-      if (fill) {
-        // clip 裁固定渐变：低电平只露底部绿色，冲高才见黄红
-        fill.style.clipPath = 'inset(' +
-          Math.round((1 - meterLevel[ch]) * 100) + '% 0 0 0)';
-        fill.dataset.level = meterLevel[ch].toFixed(3);
-      }
-      if (peak) {
-        peak.style.bottom = Math.round(meterPeak[ch] * 100) + '%';
-        peak.style.opacity = meterPeak[ch] > 0.02 ? '0.9' : '0';
-      }
-    });
-    const meter = $('audio-meter');
-    if (meter) meter.setAttribute('aria-valuenow',
-      String(Math.round(Math.max(meterLevel.l, meterLevel.r) * 100)));
-  }, 80);
+  /* v0.20.13 回看左右声道音柱删除（Zhang：还是不动，
+     直接不要了）——界面、分析、MPV 电平整套去掉。 */
   if ($('btn-layout-menu')) $('btn-layout-menu').addEventListener('click', (e) => {
     e.stopPropagation();
     const dropdown = $('menu-dropdown');
