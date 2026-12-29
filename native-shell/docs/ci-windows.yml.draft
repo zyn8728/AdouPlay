@@ -1,0 +1,37 @@
+# Activated 2026-12-29 (Zhang approved): live copy is
+# .github/workflows/native-shell.yml; this draft is kept for reference
+# and may lag the live workflow.
+name: native-shell
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch WebView2 SDK (NuGet)
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Web.WebView2 -Version 1.0.2903.40 `
+            -OutputDirectory $env:RUNNER_TEMP\nuget -ExcludeVersion
+          echo "WEBVIEW2_SDK=$env:RUNNER_TEMP\nuget\Microsoft.Web.WebView2" >> $env:GITHUB_ENV
+      - name: Configure
+        run: >
+          cmake -S native-shell -B build-native
+          -DWEBVIEW2_SDK=${{ env.WEBVIEW2_SDK }}
+      - name: Build
+        run: cmake --build build-native --config Release
+      - name: Core tests
+        run: ctest --test-dir build-native -C Release --output-on-failure
+      - name: Report size
+        shell: pwsh
+        run: |
+          Get-ChildItem build-native/Release -Recurse -File |
+            ForEach-Object { "{0,10:N0}  {1}" -f $_.Length, $_.Name }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdouPlay-native-shell
+          path: build-native/Release/AdouPlay.exe
+          if-no-files-found: error
