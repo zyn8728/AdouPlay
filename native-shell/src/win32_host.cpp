@@ -478,12 +478,12 @@ bool showOpenDialog(bool multi, bool folder, const std::wstring& title,
                               IID_PPV_ARGS(&dlg))))
     return false;
   DWORD opts = 0;
-  dlg->GetOptions(&opts);
+  dlg->GetOptions(reinterpret_cast<FILEOPENDIALOGOPTIONS*>(&opts));
   opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
   if (folder) opts |= FOS_PICKFOLDERS;
   else opts |= FOS_FILEMUSTEXIST;
   if (multi) opts |= FOS_ALLOWMULTISELECT;
-  dlg->SetOptions(opts);
+  dlg->SetOptions(static_cast<FILEOPENDIALOGOPTIONS>(opts));
   if (!title.empty()) dlg->SetTitle(title.c_str());
   std::vector<COMDLG_FILTERSPEC> specs;
   for (auto& f : filters)
@@ -517,9 +517,10 @@ bool showSaveDialog(const std::wstring& title,
                               IID_PPV_ARGS(&dlg))))
     return false;
   DWORD opts = 0;
-  dlg->GetOptions(&opts);
-  dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
-                  FOS_OVERWRITEPROMPT);
+  dlg->GetOptions(reinterpret_cast<FILEOPENDIALOGOPTIONS*>(&opts));
+  dlg->SetOptions(static_cast<FILEOPENDIALOGOPTIONS>(
+      opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+      FOS_OVERWRITEPROMPT));
   if (!title.empty()) dlg->SetTitle(title.c_str());
   if (!defaultName.empty()) dlg->SetFileName(defaultName.c_str());
   if (!defaultExt.empty()) dlg->SetDefaultExtension(defaultExt.c_str());
