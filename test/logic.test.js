@@ -1503,6 +1503,32 @@ assert.strictEqual(L.reorderItem(order, 1, 1), false);
   assert.ok(mpvArgs({ wid: '1', pipeName: 'p', profile: 2 })
     .includes('--hwdec=no'), '130 兜底档软解');
   assert.strictEqual(MPV_PROFILES.length, 3, '130 三档重试');
+  // v0.20.14 瘦身/省内存：demuxer 缓存封顶、软解省 CPU
+  assert.ok(a0.includes('--demuxer-max-bytes=32MiB') &&
+    a0.includes('--demuxer-max-back-bytes=8MiB'),
+    '0.20.14 mpv 缓存封顶省内存');
+  assert.ok(a0.includes('--vd-lavc-skiploopfilter=nonkey'),
+    '0.20.14 软解兜底省 CPU');
+  // v0.20.14 包内不再带隐藏原生芯，商用许可证文件齐全
+  const pkg = require('../package.json');
+  const extra = JSON.stringify(pkg.build.extraResources);
+  assert.ok(!extra.includes('libmpv') && !extra.includes('adouplay_libmpv'),
+    '0.20.14 隐藏原生芯不打包');
+  assert.ok(extra.includes('GPL-3.0.txt') &&
+    extra.includes('THIRD-PARTY-NOTICES.md'),
+    '0.20.14 商用许可证随包');
+  const fsT = require('fs'); const osT = require('os');
+  const pathT = require('path');
+  const tmpT = fsT.mkdtempSync(pathT.join(osT.tmpdir(), 'adou-slim-'));
+  fsT.writeFileSync(pathT.join(tmpT, 'dxcompiler.dll'), 'x');
+  fsT.writeFileSync(pathT.join(tmpT, 'dxil.dll'), 'x');
+  fsT.writeFileSync(pathT.join(tmpT, 'AdouPlay.exe'), 'x');
+  const slim = require('../scripts/after-pack.js');
+  const removed = slim.slimAppOutDir(tmpT).map((r) => r.name).sort();
+  assert.deepStrictEqual(removed, ['dxcompiler.dll', 'dxil.dll'],
+    '0.20.14 afterPack 只删 WebGPU 编译器');
+  assert.ok(fsT.existsSync(pathT.join(tmpT, 'AdouPlay.exe')),
+    '0.20.14 afterPack 不动主程序');
 }
 
 

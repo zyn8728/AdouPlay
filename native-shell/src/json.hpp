@@ -236,6 +236,17 @@ struct Parser {
     }
     std::string_view tok = s.substr(start, pos - start);
     double v = 0;
+#ifdef __MINGW32__
+    // mingw-w64/libc++ has no floating-point std::from_chars yet.
+    // The token is already syntax-validated above, and strtod
+    // agrees on overflow/underflow, so parse with strtod directly.
+    {
+      std::string tmp(tok);
+      char* end = nullptr;
+      v = std::strtod(tmp.c_str(), &end);
+      if (end != tmp.c_str() + tmp.size()) return fail("invalid number");
+    }
+#else
     auto res = std::from_chars(tok.data(), tok.data() + tok.size(), v);
     if (res.ec == std::errc::result_out_of_range) {
       // Overflow -> +/-Infinity (like JS), underflow -> 0. strtod agrees.
@@ -247,6 +258,7 @@ struct Parser {
       v = std::strtod(tmp.c_str(), &end);
       if (end != tmp.c_str() + tmp.size()) return fail("invalid number");
     }
+#endif
     out = Value(v);
     return true;
   }

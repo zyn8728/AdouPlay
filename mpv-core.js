@@ -62,6 +62,13 @@ function mpvArgs(opts) {
     '--input-vo-keyboard=no',
     '--cursor-autohide=no',
     '--video-sync=display-resample',
+    // v0.20.14 省内存：mpv 默认每实例 demuxer 缓存上限 150MiB，
+    // 多路 4K 同时播就是几百 MB 内存。本地文件封顶 32MiB 前读
+    // + 8MiB 回退足够流畅，六路也只占约 240MiB 上限。
+    '--demuxer-max-bytes=32MiB',
+    '--demuxer-max-back-bytes=8MiB',
+    // 软解兜底档省 CPU：非关键帧跳过环路滤波（硬解档不受影响）
+    '--vd-lavc-skiploopfilter=nonkey',
     '--screenshot-format=jpg',
     '--screenshot-jpeg-quality=70',
   ];

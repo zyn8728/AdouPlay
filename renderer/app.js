@@ -1796,7 +1796,8 @@
     textureRectSig = sig;
     api.sendTextureRects(items);
   }
-  setInterval(reportTextureRects, 100);
+  // v0.20.14 纹理芯已隐藏（reportTextureRects 内 on 恒 false），
+  // 不再每 100ms 空转轮询 DOM；函数保留，芯恢复时再启定时器。
 
   /** 清单120：回显与画布同源同图层时不再单独解码，暂停隐藏回显
       视频，低分辨率 canvas 复制画布同一帧（回显降分辨率）。 */
@@ -4447,6 +4448,30 @@
     } else addMediaListToCanvas(added);
     setStatus('已把 ' + added.length + ' 个素材放到画布上。');
   }
+  /* 原生小外壳（WebView2）拖放：宿主拦截原生拖放后直接推真实路径
+     进来（没有 File 对象、pathForFile 也拿不到路径）。导入路径与
+     handleDroppedFiles 的有路径分支一致：重复素材用已有素材上画布、
+     落点在画布上就落到落点、状态文案相同。Electron 版没有
+     onDropFiles，不受影响。 */
+  function handleDroppedPaths(paths, point) {
+    if (!paths || !paths.length) return;
+    const added = addMediaPaths(paths);
+    if (!added.length && added.duplicates && added.duplicates.length) {
+      // 拖的是已有文件：直接用已有素材上画布，不再重复建一条
+      if (point) dropMediaAtPoint(added.duplicates[0], point);
+      else addMediaListToCanvas(added.duplicates);
+      return;
+    }
+    if (!added.length) {
+      setStatus('拖入的文件里没有可导入的视频/音乐/图片/PDF/PPT。');
+      return;
+    }
+    if (point) {
+      dropMediaAtPoint(added[0], point);
+      addMediaListToCanvas(added.slice(1));
+    } else addMediaListToCanvas(added);
+    setStatus('已把 ' + added.length + ' 个素材放到画布上。');
+  }
   function draggedMediaId(dataTransfer) {
     if (!dataTransfer) return '';
     try {
@@ -4482,6 +4507,19 @@
     if (media) { dropMediaAtPoint(media, point); return; }
     collectDroppedFiles(e.dataTransfer).then((files) => handleDroppedFiles(files, point));
   });
+  // 原生小外壳拖放分支：x/y 为客户区 CSS 像素坐标，落在画布矩形内
+  // 按落点放，否则和拖到窗口其他位置一样整批上画布。
+  if (api && api.onDropFiles) {
+    api.onDropFiles((paths, x, y) => {
+      if (!paths || !paths.length) return;
+      const rect = previewMonitor.getBoundingClientRect();
+      const inside = typeof x === 'number' && typeof y === 'number' &&
+        x >= rect.left && x <= rect.right &&
+        y >= rect.top && y <= rect.bottom;
+      handleDroppedPaths(paths,
+        inside ? canvasPointFromEvent({ clientX: x, clientY: y }) : null);
+    });
+  }
 
   /* ============================================================
      预案（缩略图网格 + 分组 + 主 KV）

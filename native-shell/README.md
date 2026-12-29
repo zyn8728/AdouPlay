@@ -124,6 +124,18 @@ MPV 本体都没有。只改 MPV 源码等于在 C 里重写整个软件，
 - WebView2 运行时：Win11 自带，Win10 多数有；没有的机器
   安装时要联网装引导程序（约几 MB，装完约 100MB 级运行时，
   系统级共享、只装一次）；安装包阶段再做检测/引导。
-- 宿主代码已写完但还没在 Windows 编译/真机跑过（等 CI
-  编译 + Zhang 真机清单逐项验），现在不能承诺已达成
-  「一模一样」。
+- 宿主已通过 Windows CI 编译+核心单测（native-shell #7
+  Build/Test 通过），还没在真 Windows 上跑过（等 Zhang 真机
+  清单逐项验），现在不能承诺已达成「一模一样」。
+
+## 本地交叉编译（不用等 GitHub 排队）
+
+2026-12-29 实测：`native-shell/build-cross.sh` 一条命令在
+Linux 上用 llvm-mingw + WebView2 SDK 交叉编译出 Windows 版
+并组装 zip，全程约 1 分钟。产物
+`dist/AdouPlay-0.20.14-native-win.zip` **48.3MB**，解压装完
+**121.5MB**（AdouPlay.exe 1.55MB + WebView2Loader.dll +
+界面代码原样 + mpv/mpv.exe 119MB + 许可证）。mingw-w64 缺
+WRL，`cross-include/` 是只供交叉编译的垫片头，MSVC/CI
+构建不走这条路。未签名，SmartScreen 仍要点「更多信息→
+仍要运行」。

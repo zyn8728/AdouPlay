@@ -469,10 +469,14 @@ class NativeCore {
       ' addon=' + this.addonFile + ' libmpv=' + this.libFile +
       (this.probeResult ? ' clientApi=' + this.probeResult.clientApi : '') +
       (this.lastError ? ' error=' + this.lastError : '') + ' ---');
-    this.watchTimer = setInterval(() => this.watchdog(), 500);
-    if (this.watchTimer.unref) this.watchTimer.unref();
-    this.calibrateTimer = setInterval(() => this.calibrateAll(), 250);
-    if (this.calibrateTimer.unref) this.calibrateTimer.unref();
+    // v0.20.14：原生芯未打包/不可用时不启看门狗与校准定时器，
+    // 不让隐藏芯在后台每 250ms 空转唤醒主进程。
+    if (this.available) {
+      this.watchTimer = setInterval(() => this.watchdog(), 500);
+      if (this.watchTimer.unref) this.watchTimer.unref();
+      this.calibrateTimer = setInterval(() => this.calibrateAll(), 250);
+      if (this.calibrateTimer.unref) this.calibrateTimer.unref();
+    }
   }
 
   diag(line) {
