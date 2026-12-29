@@ -19,6 +19,8 @@
 // headers that define MIDL_INTERFACE etc., and WebView2.h then
 // fails with C2146 on every ICoreWebView2* interface (CI #1).
 #include <windows.h>
+#include <rpc.h>
+#include <rpcndr.h>
 #include <objbase.h>
 #include <unknwn.h>
 #ifdef ADOU_HAVE_WEBVIEW2

@@ -15,6 +15,8 @@ if(WIN32)
   # path (CI fetches the Microsoft.Web.WebView2 NuGet package and
   # passes -DWEBVIEW2_SDK=<extracted dir>).
   add_executable(AdouPlay WIN32 src/win32_host.cpp)
+  # wWinMain entry point requires UNICODE, else link fails on WinMain
+  target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE)
   target_include_directories(AdouPlay PRIVATE src)
   if(DEFINED WEBVIEW2_SDK)
     target_include_directories(AdouPlay PRIVATE
