@@ -1,0 +1,98 @@
+# AdouPlay 原生套壳原型云端编译+自检（Zhang 2026-12-29 批准）。
+# windows runner: CMake/MSVC -> 核心单测 -> 官方 mpv -> 组装包
+# -> --selftest (必须通过) -> 依赖 DLL 检查 -> 截图 -> artifact。
+# 不发 Release、不动 v0.20.13。
+name: native-ui
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'native-ui/**'
+      - '.github/workflows/native-ui.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S native-ui -B build-native-ui -A x64
+      - name: Build
+        run: cmake --build build-native-ui --config Release
+      - name: Core tests
+        run: ctest --test-dir build-native-ui -C Release --output-on-failure
+      - name: Fetch official mpv
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./native-ui/scripts/fetch-mpv-official.ps1
+      - name: Stage package
+        shell: pwsh
+        run: |
+          $stage = 'stage/AdouPlay'
+          New-Item -ItemType Directory -Force "$stage/mpv" | Out-Null
+          Copy-Item 'build-native-ui/Release/AdouPlay.exe' "$stage/AdouPlay.exe"
+          Copy-Item 'stage-mpv/*' "$stage/mpv/" -Recurse
+          if (Test-Path 'LICENSE') { Copy-Item 'LICENSE' "$stage/LICENSE-AdouPlay.txt" }
+          if (Test-Path 'THIRD-PARTY-NOTICES.md') { Copy-Item 'THIRD-PARTY-NOTICES.md' "$stage/" }
+          foreach ($need in @('AdouPlay.exe','mpv/mpv.exe')) {
+            if (-not (Test-Path "$stage/$need")) { throw "missing in package: $need" }
+            Write-Host "ok $need"
+          }
+          Get-ChildItem $stage -Recurse -File | Sort-Object Length -Descending |
+            ForEach-Object { Write-Host ("file {0} {1}" -f $_.Length, $_.FullName) }
+          $raw = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host "installed bytes=$raw"
+          if ($raw -ge 200MB) { throw "package over 200MB: $raw" }
+          Compress-Archive -Path "$stage/*" -DestinationPath 'stage/AdouPlay-native-ui-win.zip'
+          Write-Host "zip bytes=$((Get-Item 'stage/AdouPlay-native-ui-win.zip').Length)"
+          Write-Host "exe bytes=$((Get-Item "$stage/AdouPlay.exe").Length)"
+          Write-Host "mpv bytes=$((Get-Item "$stage/mpv/mpv.exe").Length)"
+      - name: Selftest (must pass)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'stage/AdouPlay/AdouPlay.exe' `
+            -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput 'selftest.log' -RedirectStandardError 'selftest.err'
+          Get-Content 'selftest.log'
+          if (Test-Path 'selftest.err') { Get-Content 'selftest.err' }
+          Write-Host "selftest exit=$($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+      - name: Dependency DLL check
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' `
+            -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          $out = & $dumpbin.FullName /dependents 'stage/AdouPlay/AdouPlay.exe'
+          $out | ForEach-Object { Write-Host $_ }
+          $text = $out -join "`n"
+          foreach ($bad in @('WebView2','ELECTRON','libcef','node.dll')) {
+            if ($text -match $bad) { throw "forbidden dependency: $bad" }
+          }
+          Write-Host 'dependency check ok: system DLLs only'
+      - name: Screenshot
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath 'stage/AdouPlay/AdouPlay.exe' `
+            -ArgumentList '--screenshot' -Wait -PassThru
+          Write-Host "screenshot exit=$($p.ExitCode)"
+          if (-not (Test-Path 'stage/AdouPlay/screenshot.bmp')) {
+            throw 'screenshot.bmp missing'
+          }
+          Copy-Item 'stage/AdouPlay/screenshot.bmp' 'stage/screenshot.bmp'
+          Remove-Item 'stage/AdouPlay/screenshot.bmp'
+          Remove-Item 'stage/AdouPlay-native-ui-win.zip'
+          Compress-Archive -Path 'stage/AdouPlay/*' -DestinationPath 'stage/AdouPlay-native-ui-win.zip'
+          Write-Host "final zip bytes=$((Get-Item 'stage/AdouPlay-native-ui-win.zip').Length)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdouPlay-native-ui
+          path: |
+            stage/AdouPlay-native-ui-win.zip
+            stage/screenshot.bmp
+            selftest.log
+          if-no-files-found: error
