@@ -14,9 +14,13 @@
 // on Windows 11 and most Windows 10; installer runs the small
 // Evergreen bootstrapper only if the runtime is missing.
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+// Do NOT define WIN32_LEAN_AND_MEAN here: it strips the RPC/COM
+// headers that define MIDL_INTERFACE etc., and WebView2.h then
+// fails with C2146 on every ICoreWebView2* interface (CI #1).
 #include <windows.h>
+#include <objbase.h>
+#include <unknwn.h>
 #ifdef ADOU_HAVE_WEBVIEW2
 #include <WebView2.h>  // SDK headers validated by CI compile
 #endif
