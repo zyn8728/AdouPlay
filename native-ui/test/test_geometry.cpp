@@ -1,0 +1,73 @@
+// Core tests: interaction geometry must match v0.20.13 rules.
+#include <cstdio>
+#include "../src/geometry.hpp"
+
+using namespace adou::geo;
+static int failures = 0;
+static void check(bool ok, const char* name) {
+  std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+  if (!ok) ++failures;
+}
+static bool eq(const Rect& r, double x, double y, double w, double h) {
+  return r.x == x && r.y == y && r.width == w && r.height == h;
+}
+
+int main() {
+  // move
+  check(eq(dragLayerRect({100, 100, 400, 225}, "move", 30, -20), 130, 80, 400, 225),
+        "move");
+  // resize east: west edge fixed
+  check(eq(dragLayerRect({100, 100, 400, 225}, "resize-e", 50, 0), 100, 100, 450, 225),
+        "resize-e opposite fixed");
+  // resize west: east edge fixed
+  check(eq(dragLayerRect({100, 100, 400, 225}, "resize-w", 50, 0), 150, 100, 350, 225),
+        "resize-w opposite fixed");
+  // resize north-west corner, min size 20
+  check(eq(dragLayerRect({100, 100, 400, 225}, "resize-nw", 1000, 1000), 480, 305, 20, 20),
+        "resize-nw min size");
+  // snap move edge-to-edge within 12
+  {
+    auto s = snapLayerRect({505, 100, 400, 225}, "move", {{0, 0, 500, 500}}, {});
+    check(s.rect.x == 500 && s.hasGuideX && s.guideX == 500, "snap edge-to-edge");
+  }
+  // snap move centre-to-centre
+  {
+    auto s = snapLayerRect({310, 100, 400, 225}, "move", {{0, 0, 1020, 500}}, {});
+    check(s.rect.x == 310 && s.hasGuideX, "snap centre line present");
+  }
+  // no snap beyond threshold
+  {
+    auto s = snapLayerRect({530, 100, 400, 225}, "move", {{0, 0, 500, 500}}, {});
+    check(s.rect.x == 530 && !s.hasGuideX, "no snap beyond 12");
+  }
+  // snap resize east edge to other layer edge
+  {
+    auto s = snapLayerRect({0, 0, 495, 225}, "resize-e", {{500, 0, 400, 225}}, {});
+    check(s.rect.width == 500 && s.hasGuideX && s.guideX == 500,
+          "snap resize edge");
+  }
+  // drop inside screen frame fills screen
+  {
+    auto d = rectForNewMedia({0, 0, 1920, 1080}, {{0, 0, 1920, 1080}}, {},
+                             true, 900, 500);
+    check(eq(d.rect, 0, 0, 1920, 1080) && d.snapped == "screen",
+          "drop in frame fills screen");
+  }
+  // drop outside frame lands centred on mouse, 960x540
+  {
+    auto d = rectForNewMedia({0, 0, 1920, 1080}, {{0, 0, 960, 540}},
+                             {{0, 0, 960, 540}}, true, 1500, 800);
+    check(eq(d.rect, 1020, 530, 960, 540) && d.snapped == "point",
+          "drop outside lands on mouse");
+  }
+  // menu add (no point) fills largest frame
+  {
+    auto d = rectForNewMedia({0, 0, 1920, 1080}, {},
+                             {{10, 10, 320, 180}, {0, 0, 1280, 720}},
+                             false, 0, 0);
+    check(eq(d.rect, 0, 0, 1280, 720) && d.snapped == "frame",
+          "menu add fills main frame");
+  }
+  std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
+  return failures ? 1 : 0;
+}
