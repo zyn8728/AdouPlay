@@ -3,15 +3,11 @@ name: native-shell
 on:
   push:
     branches: [main]
-    paths:
-      - 'native-shell/**'
-      - 'renderer/**'
-      - 'scripts/fetch-libmpv.ps1'
-      - '.github/workflows/native-shell.yml'
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -50,14 +46,44 @@ jobs:
           Copy-Item 'vendor/mpv/mpv.exe' "$pkg/mpv"
           Copy-Item 'vendor/mpv/LICENSES.md' "$pkg/mpv"
           Copy-Item 'LICENSE' $pkg
+          Copy-Item 'THIRD-PARTY-NOTICES.md' $pkg
           foreach ($f in 'AdouPlay.exe', 'renderer/index.html', 'bridge/playout-bridge.js', 'mpv/mpv.exe', 'mpv/LICENSES.md') {
             if (-not (Test-Path "$pkg/$f")) { throw "missing package file: $f" }
           }
           Get-ChildItem $pkg -Recurse -File | ForEach-Object { $_.FullName.Substring((Resolve-Path $pkg).Path.Length + 1) }
 
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $zip = "dist/AdouPlay-$version-native-win-x64.zip"
+          Compress-Archive -Path 'dist/AdouPlay' -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, Length
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: AdouPlay-native-shell
-          path: dist/AdouPlay/**
+          path: dist/*.zip
           if-no-files-found: error
+
+      - name: Publish release zip
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zip = "dist/AdouPlay-$tag-native-win-x64.zip"
+          $notes = @"
+          AdouPlay $tag native-shell (Windows x64)
+
+          Native Win32 host with WebView2 UI and mpv sidecar. Download the zip, extract it, and run AdouPlay.exe. Requires the Microsoft Edge WebView2 Runtime.
+          "@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title "AdouPlay $tag" --notes $notes --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed with exit code $LASTEXITCODE" }
