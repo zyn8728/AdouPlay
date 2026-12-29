@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'native-shell/**'
+      - 'renderer/**'
+      - 'scripts/fetch-libmpv.ps1'
       - '.github/workflows/native-shell.yml'
   workflow_dispatch:
 
@@ -15,7 +17,7 @@ jobs:
   build:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Fetch WebView2 SDK
         shell: pwsh
@@ -33,9 +35,30 @@ jobs:
       - name: Test core
         run: ctest --test-dir build/native-shell -C Release --output-on-failure
 
+      - name: Fetch mpv sidecar
+        shell: pwsh
+        run: pwsh -File scripts/fetch-libmpv.ps1
+
+      - name: Assemble runnable package
+        shell: pwsh
+        run: |
+          $pkg = 'dist/AdouPlay'
+          New-Item -ItemType Directory -Force "$pkg/renderer", "$pkg/bridge", "$pkg/mpv", "$pkg/licenses" | Out-Null
+          Copy-Item 'build/native-shell/Release/AdouPlay.exe' $pkg
+          Copy-Item 'renderer/*' "$pkg/renderer" -Recurse
+          Copy-Item 'native-shell/bridge/playout-bridge.js' "$pkg/bridge"
+          Copy-Item 'vendor/mpv/mpv.exe' "$pkg/mpv"
+          Copy-Item 'vendor/mpv/LICENSES.md' "$pkg/mpv"
+          Copy-Item 'vendor/licenses/*' "$pkg/licenses" -Recurse
+          Copy-Item 'LICENSE' $pkg
+          foreach ($f in 'AdouPlay.exe', 'renderer/index.html', 'bridge/playout-bridge.js', 'mpv/mpv.exe') {
+            if (-not (Test-Path "$pkg/$f")) { throw "missing package file: $f" }
+          }
+          Get-ChildItem $pkg -Recurse -File | ForEach-Object { $_.FullName.Substring((Resolve-Path $pkg).Path.Length + 1) }
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: AdouPlay-native-shell
-          path: build/native-shell/Release/AdouPlay.exe
+          path: dist/AdouPlay/**
           if-no-files-found: error
