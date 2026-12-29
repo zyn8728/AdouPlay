@@ -43,15 +43,14 @@ jobs:
         shell: pwsh
         run: |
           $pkg = 'dist/AdouPlay'
-          New-Item -ItemType Directory -Force "$pkg/renderer", "$pkg/bridge", "$pkg/mpv", "$pkg/licenses" | Out-Null
+          New-Item -ItemType Directory -Force "$pkg/renderer", "$pkg/bridge", "$pkg/mpv" | Out-Null
           Copy-Item 'build/native-shell/Release/AdouPlay.exe' $pkg
           Copy-Item 'renderer/*' "$pkg/renderer" -Recurse
           Copy-Item 'native-shell/bridge/playout-bridge.js' "$pkg/bridge"
           Copy-Item 'vendor/mpv/mpv.exe' "$pkg/mpv"
           Copy-Item 'vendor/mpv/LICENSES.md' "$pkg/mpv"
-          Copy-Item 'vendor/licenses/*' "$pkg/licenses" -Recurse
           Copy-Item 'LICENSE' $pkg
-          foreach ($f in 'AdouPlay.exe', 'renderer/index.html', 'bridge/playout-bridge.js', 'mpv/mpv.exe') {
+          foreach ($f in 'AdouPlay.exe', 'renderer/index.html', 'bridge/playout-bridge.js', 'mpv/mpv.exe', 'mpv/LICENSES.md') {
             if (-not (Test-Path "$pkg/$f")) { throw "missing package file: $f" }
           }
           Get-ChildItem $pkg -Recurse -File | ForEach-Object { $_.FullName.Substring((Resolve-Path $pkg).Path.Length + 1) }
