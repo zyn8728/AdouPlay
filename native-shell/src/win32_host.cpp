@@ -271,7 +271,8 @@ bool atomicWriteText(const std::wstring& path, const std::string& body,
 HINSTANCE g_inst = nullptr;
 HWND g_control = nullptr;
 ComPtr<ICoreWebView2Environment> g_env;
-std::wstring g_exeDir, g_appRoot, g_userData, g_bridgeScript;
+std::wstring g_exeDir, g_appRoot, g_userData;
+std::string g_bridgeScript;    // utf8 file bytes, widened at injection
 std::string g_pendingProject;  // utf8 path
 bool g_allowClose = false, g_controlReady = false;
 bool g_closePending = false, g_controlFailed = false;
