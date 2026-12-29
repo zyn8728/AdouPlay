@@ -48,7 +48,9 @@
 #include <objbase.h>
 #include <unknwn.h>
 #include <WebView2.h>
-#include <WebView2EnvironmentOptions.h>
+// WebView2EnvironmentOptions.h intentionally not included:
+// nullptr options + env-var browser arguments (see
+// createEnvironment), no COM options object to fail QI.
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -180,6 +182,81 @@ bool fileExists(const std::wstring& p) {
   std::error_code ec;
   return fs::is_regular_file(fs::path(p), ec);
 }
+
+/* ---------------- startup log ----------------
+   Every startup step and failure goes to startup.log next to the
+   exe (fallback %APPDATA%\AdouPlay\logs\startup.log when the exe
+   folder is not writable), so a failed launch on a real machine
+   leaves evidence instead of just a popup. */
+std::wstring g_startupLogPath;
+std::string hrStr(HRESULT hr) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "0x%08lX",
+           static_cast<unsigned long>(hr));
+  return buf;
+}
+void startupLog(const std::string& line) {
+  if (g_startupLogPath.empty()) return;
+  HANDLE f = CreateFileW(g_startupLogPath.c_str(), FILE_APPEND_DATA,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+  char ts[32];
+  snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear,
+           st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  std::string body = ts + line + "\n";
+  DWORD written = 0;
+  WriteFile(f, body.data(), static_cast<DWORD>(body.size()), &written,
+            nullptr);
+  CloseHandle(f);
+}
+bool startupLogWritable(const std::wstring& path) {
+  HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(f);
+  return true;
+}
+void startupLogInit(const std::wstring& exeDirPath) {
+  std::wstring beside = joinPath(exeDirPath, L"startup.log");
+  std::error_code ec;
+  auto size = fs::file_size(fs::path(beside), ec);
+  if (!ec && size > 1024ull * 1024) {
+    fs::remove(fs::path(beside + L".1"), ec);
+    fs::rename(fs::path(beside), fs::path(beside + L".1"), ec);
+  }
+  if (startupLogWritable(beside)) {
+    g_startupLogPath = beside;
+    return;
+  }
+  PWSTR roaming = nullptr;
+  std::wstring dir;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0,
+                                     nullptr, &roaming)) &&
+      roaming) {
+    dir = joinPath(joinPath(roaming, L"AdouPlay"), L"logs");
+    CoTaskMemFree(roaming);
+  }
+  if (!dir.empty()) {
+    fs::create_directories(fs::path(dir), ec);
+    std::wstring fallback = joinPath(dir, L"startup.log");
+    if (startupLogWritable(fallback)) g_startupLogPath = fallback;
+  }
+}
+// Log + Chinese popup naming the exact failure and the log path.
+// Never exit silently on a startup failure.
+void startupFail(const std::wstring& message) {
+  startupLog("FAIL " + narrow(message));
+  std::wstring full = message;
+  if (!g_startupLogPath.empty())
+    full += L"\n\n启动日志：" + g_startupLogPath +
+            L"\n把这个文件发给开发者就能定位。";
+  MessageBoxW(nullptr, full.c_str(), L"AdouPlay 打开失败",
+              MB_OK | MB_ICONERROR);
+}
 double fileMtimeMs(const std::wstring& p) {
   WIN32_FILE_ATTRIBUTE_DATA d{};
   if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &d))
@@ -286,6 +363,10 @@ struct Win {
   bool ready = false;
   bool intentionalClose = false;
   EventRegistrationToken msgToken{}, navToken{}, failToken{};
+  // Keep every WebView2 callback object alive for the window's
+  // lifetime; do not rely on the callee AddRef-ing a temporary.
+  ComPtr<IUnknown> controllerHandler, msgHandler, navHandler,
+      failHandler, scriptHandler;
 };
 std::map<HWND, std::unique_ptr<Win>> g_wins;
 std::map<std::string, HWND> g_outputs;  // displayId -> hwnd
@@ -309,6 +390,11 @@ double g_identifyUntil = 0;
 int g_lastBlackout = -1;
 bool g_hasEpoch = false;
 double g_lastEpoch = 0;
+
+ComPtr<IUnknown> g_envHandler;
+std::wstring g_webViewData;
+bool g_envRetriedAltData = false;
+bool createEnvironment();
 
 Win* winOf(HWND hwnd) {
   auto it = g_wins.find(hwnd);
@@ -2723,13 +2809,25 @@ std::wstring fileUrlFor(const std::wstring& path) {
 void createWebView(Win* w) {
   if (!g_env || w->controller) return;
   HWND hwnd = w->hwnd;
-  g_env->CreateCoreWebView2Controller(
-      hwnd,
+  startupLog(std::string("createWebView ") +
+             (w->control ? "control" : "output"));
+  auto handler =
       Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
           [hwnd](HRESULT hr, ICoreWebView2Controller* controller)
               -> HRESULT {
             Win* w = winOf(hwnd);
-            if (!w || FAILED(hr) || !controller) return S_OK;
+            startupLog("controller completed hr=" + hrStr(hr) +
+                       (controller ? " controller=ok" : " controller=null"));
+            if (!w) return S_OK;
+            if (FAILED(hr) || !controller) {
+              if (w->control)
+                startupFail(
+                    L"界面窗口创建失败（WebView2 控制器错误 " +
+                    widen(hrStr(hr)) +
+                    L"）。\n请确认 Microsoft Edge WebView2 Runtime "
+                    L"已安装且没有被禁用，然后重新打开。");
+              return S_OK;
+            }
             w->controller = controller;
             controller->get_CoreWebView2(&w->webview);
             if (!w->webview) return S_OK;
@@ -2748,7 +2846,7 @@ void createWebView(Win* w) {
             GetClientRect(hwnd, &client);
             controller->put_Bounds(client);
             controller->put_IsVisible(TRUE);
-            w->webview->add_WebMessageReceived(
+            auto msgHandler =
                 Callback<ICoreWebView2WebMessageReceivedEventHandler>(
                     [hwnd](ICoreWebView2*,
                            ICoreWebView2WebMessageReceivedEventArgs*
@@ -2773,16 +2871,37 @@ void createWebView(Win* w) {
                       }
                       dispatch(w, msg);
                       return S_OK;
-                    })
-                    .Get(),
-                &w->msgToken);
-            w->webview->add_NavigationCompleted(
+                    });
+            w->msgHandler = msgHandler;
+            w->webview->add_WebMessageReceived(msgHandler.Get(),
+                                               &w->msgToken);
+            auto navHandler =
                 Callback<ICoreWebView2NavigationCompletedEventHandler>(
                     [hwnd](ICoreWebView2*,
-                           ICoreWebView2NavigationCompletedEventArgs*)
-                        -> HRESULT {
+                           ICoreWebView2NavigationCompletedEventArgs*
+                               args) -> HRESULT {
                       Win* w = winOf(hwnd);
+                      BOOL navOk = FALSE;
+                      COREWEBVIEW2_WEB_ERROR_STATUS navErr =
+                          COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                      if (args) {
+                        args->get_IsSuccess(&navOk);
+                        args->get_WebErrorStatus(&navErr);
+                      }
+                      startupLog(
+                          std::string("navigation completed success=") +
+                          (navOk ? "1" : "0") + " webError=" +
+                          std::to_string(static_cast<int>(navErr)));
                       if (!w) return S_OK;
+                      if (!navOk && w->control) {
+                        startupFail(
+                            L"界面文件加载失败（错误码 " +
+                            std::to_wstring(static_cast<int>(navErr)) +
+                            L"）。\n请确认 renderer 文件夹和 "
+                            L"AdouPlay.exe 放在一起、没有被杀毒软件"
+                            L"拦截，然后重新打开。");
+                        return S_OK;
+                      }
                       w->ready = true;
                       if (w->control) {
                         g_controlReady = true;
@@ -2806,10 +2925,11 @@ void createWebView(Win* w) {
                         syncMpv();
                       }
                       return S_OK;
-                    })
-                    .Get(),
-                &w->navToken);
-            w->webview->add_ProcessFailed(
+                    });
+            w->navHandler = navHandler;
+            w->webview->add_NavigationCompleted(navHandler.Get(),
+                                                &w->navToken);
+            auto failHandler =
                 Callback<ICoreWebView2ProcessFailedEventHandler>(
                     [hwnd](ICoreWebView2*,
                            ICoreWebView2ProcessFailedEventArgs*)
@@ -2829,10 +2949,12 @@ void createWebView(Win* w) {
                         // window occupying the display
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                       }
+                      startupLog("webview process failed");
                       return S_OK;
-                    })
-                    .Get(),
-                &w->failToken);
+                    });
+            w->failHandler = failHandler;
+            w->webview->add_ProcessFailed(failHandler.Get(),
+                                          &w->failToken);
             // Inject bridge before any page script, then navigate.
             std::wstring page = w->control
                 ? joinPath(g_appRoot, L"renderer\\index.html")
@@ -2840,20 +2962,31 @@ void createWebView(Win* w) {
             std::wstring url = fileUrlFor(page);
             if (!w->control)
               url += L"?displayId=" + widen(w->displayId);
+            auto scriptHandler = Callback<
+                ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+                [hwnd, url](HRESULT hr, LPCWSTR) -> HRESULT {
+                  startupLog("bridge script injected hr=" + hrStr(hr));
+                  Win* w = winOf(hwnd);
+                  if (w && w->webview) {
+                    HRESULT navHr = w->webview->Navigate(url.c_str());
+                    startupLog("Navigate hr=" + hrStr(navHr) +
+                               " url=" + narrow(url));
+                  }
+                  return S_OK;
+                });
+            w->scriptHandler = scriptHandler;
             w->webview->AddScriptToExecuteOnDocumentCreated(
-                widen(g_bridgeScript).c_str(),
-                Callback<
-                    ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
-                    [hwnd, url](HRESULT, LPCWSTR) -> HRESULT {
-                      Win* w = winOf(hwnd);
-                      if (w && w->webview)
-                        w->webview->Navigate(url.c_str());
-                      return S_OK;
-                    })
-                    .Get());
+                widen(g_bridgeScript).c_str(), scriptHandler.Get());
+            startupLog("controller ready, bridge injected, navigating");
             return S_OK;
-          })
-          .Get());
+          });
+  w->controllerHandler = handler;
+  HRESULT hr = g_env->CreateCoreWebView2Controller(hwnd, handler.Get());
+  startupLog("CreateCoreWebView2Controller hr=" + hrStr(hr));
+  if (FAILED(hr) && w->control)
+    startupFail(L"界面窗口创建失败（" + widen(hrStr(hr)) +
+                L"）。\n请确认 Microsoft Edge WebView2 Runtime "
+                L"已安装，然后重新打开。");
 }
 
 /* ---------------- window procedures ---------------- */
@@ -3131,6 +3264,7 @@ bool findAppRoot() {
   if (GetCurrentDirectoryW(MAX_PATH * 2, cwd)) candidates.push_back(cwd);
   for (auto& c : candidates) {
     if (c.empty()) continue;
+    startupLog("appRoot candidate: " + narrow(c));
     if (fileExists(joinPath(c, L"renderer\\index.html")) &&
         fileExists(joinPath(c, L"native-shell\\bridge\\playout-bridge.js"))) {
       g_appRoot = c;
@@ -3165,21 +3299,143 @@ void findMpvExe() {
   g_mpvExe = candidates[0];
 }
 
+// WebView2 environment creation. Deliberately passes nullptr
+// options: the previous build handed the loader a
+// CoreWebView2EnvironmentOptions object built on the cross-compile
+// WRL shim, whose QueryInterface returned E_NOINTERFACE for
+// IID_IUnknown, and CreateCoreWebView2EnvironmentWithOptions
+// failed synchronously on the real machine ("WebView2 初始化
+// 失败"). Browser arguments go through the loader's documented
+// environment variable instead, which needs no COM object.
+bool createEnvironment() {
+  // Pre-check the runtime so "runtime missing" is reported as
+  // itself, not as a generic init failure.
+  LPWSTR version = nullptr;
+  HRESULT vhr =
+      GetAvailableCoreWebView2BrowserVersionString(nullptr, &version);
+  startupLog("WebView2 runtime check hr=" + hrStr(vhr) + " version=" +
+             (version ? narrow(version) : std::string("(none)")));
+  if (version) CoTaskMemFree(version);
+  if (FAILED(vhr)) {
+    startupFail(
+        L"这台电脑没有可用的 Microsoft Edge WebView2 Runtime（" +
+        widen(hrStr(vhr)) +
+        L"），AdouPlay 小外壳版打不开。\nWindows 11 自带；"
+        L"Windows 10 请安装 WebView2 Runtime 后再打开。");
+    return false;
+  }
+  wchar_t existing[1024] = {};
+  DWORD n = GetEnvironmentVariableW(
+      L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", existing, 1024);
+  std::wstring args = n ? existing : L"";
+  if (args.find(L"autoplay-policy") == std::wstring::npos) {
+    if (!args.empty()) args += L" ";
+    args += L"--autoplay-policy=no-user-gesture-required "
+            L"--enable-gpu-rasterization --enable-zero-copy";
+    SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                            args.c_str());
+  }
+  startupLog("browser arguments: " + narrow(args));
+  auto handler =
+      Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+          [](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+            startupLog("environment completed hr=" + hrStr(hr) +
+                       (env ? " env=ok" : " env=null"));
+            if (FAILED(hr) || !env) {
+              if (!g_envRetriedAltData) {
+                // Profile folder may be locked/corrupt/unwritable:
+                // retry once with a fresh folder under %TEMP%.
+                g_envRetriedAltData = true;
+                wchar_t tempBuf[MAX_PATH] = {};
+                GetTempPathW(MAX_PATH, tempBuf);
+                g_webViewData =
+                    joinPath(tempBuf, L"AdouPlayWebView2Data");
+                startupLog("retrying environment, userData=" +
+                           narrow(g_webViewData));
+                if (!createEnvironment()) PostQuitMessage(1);
+                return S_OK;
+              }
+              startupFail(
+                  L"WebView2 初始化失败（" + widen(hrStr(hr)) +
+                  L"）。\n请确认 WebView2 Runtime 已安装、"
+                  L"杀毒软件没有拦截，然后重新打开。");
+              PostQuitMessage(1);
+              return S_OK;
+            }
+            g_env = env;
+            std::vector<HWND> hwnds;
+            for (auto& kv : g_wins) hwnds.push_back(kv.first);
+            for (HWND hwnd : hwnds)
+              if (Win* w = winOf(hwnd)) createWebView(w);
+            return S_OK;
+          });
+  g_envHandler = handler;  // keep alive past this call
+  std::error_code ec;
+  fs::create_directories(fs::path(g_webViewData), ec);
+  startupLog("CreateCoreWebView2EnvironmentWithOptions userData=" +
+             narrow(g_webViewData) + " options=nullptr");
+  HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+      nullptr, g_webViewData.c_str(), nullptr, handler.Get());
+  startupLog("CreateCoreWebView2EnvironmentWithOptions sync hr=" +
+             hrStr(hr));
+  if (FAILED(hr)) {
+    if (!g_envRetriedAltData) {
+      g_envRetriedAltData = true;
+      wchar_t tempBuf[MAX_PATH] = {};
+      GetTempPathW(MAX_PATH, tempBuf);
+      g_webViewData = joinPath(tempBuf, L"AdouPlayWebView2Data");
+      startupLog("sync failure, retrying userData=" +
+                 narrow(g_webViewData));
+      return createEnvironment();
+    }
+    startupFail(L"WebView2 初始化失败（" + widen(hrStr(hr)) +
+                L"）。\n请确认 WebView2 Runtime 已安装、"
+                L"杀毒软件没有拦截，然后重新打开。");
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   g_inst = inst;
+  g_exeDir = exeDir();
+  startupLogInit(g_exeDir);
+  {
+    wchar_t exeBuf[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH * 2);
+    wchar_t cwdBuf[MAX_PATH * 2] = {};
+    GetCurrentDirectoryW(MAX_PATH * 2, cwdBuf);
+    startupLog("--- start pid=" +
+               std::to_string(GetCurrentProcessId()) +
+               " exe=" + narrow(exeBuf) + " cwd=" + narrow(cwdBuf) +
+               " ---");
+  }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  OleInitialize(nullptr);
+  HRESULT oleHr = OleInitialize(nullptr);
+  startupLog("OleInitialize hr=" + hrStr(oleHr));
+  if (FAILED(oleHr)) {
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    startupLog("CoInitializeEx(STA) hr=" + hrStr(coHr));
+  }
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   std::string projectArg = projectPathFromArgv(argc, argv);
+  if (!projectArg.empty()) startupLog("project arg=" + projectArg);
 
-  // Single instance: hand the project file to the running window.
+  // Single instance: hand the project file to the running window
+  // and bring it to front; never exit silently.
   HANDLE mutex = CreateMutexW(nullptr, FALSE,
                               L"AdouPlayNativeShellSingleInstance");
-  if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+  DWORD mutexErr = GetLastError();
+  startupLog(std::string("single-instance mutex ") +
+             (mutex ? "ok" : "FAILED") + " lastError=" +
+             std::to_string(mutexErr));
+  if (mutex && mutexErr == ERROR_ALREADY_EXISTS) {
     HWND existing = FindWindowW(kControlClass, nullptr);
+    startupLog(std::string("already running, existing window ") +
+               (existing ? "found" : "NOT found"));
     if (existing) {
       COPYDATASTRUCT cds{};
       cds.dwData = 1;
@@ -3187,23 +3443,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       cds.lpData = const_cast<char*>(projectArg.data());
       SendMessageW(existing, WM_COPYDATA, 0,
                    reinterpret_cast<LPARAM>(&cds));
+      if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+      SetForegroundWindow(existing);
+    } else {
+      startupFail(
+          L"AdouPlay 已经在运行，但找不到它的窗口。\n"
+          L"请在任务管理器里结束 AdouPlay.exe，再重新打开。");
     }
     return 0;
   }
 
-  g_exeDir = exeDir();
   if (!findAppRoot()) {
-    MessageBoxW(nullptr,
-                L"找不到界面文件（renderer/index.html）。\n"
-                L"请把 AdouPlay.exe 和 renderer、bridge 文件夹放在一起。",
-                L"AdouPlay", MB_OK | MB_ICONERROR);
+    startupFail(
+        L"找不到界面文件（renderer/index.html）。\n"
+        L"请先把整个压缩包解压，再打开解压文件夹里的 "
+        L"AdouPlay.exe，不要只拷贝 exe、不要在压缩包里直接双击。");
     return 1;
   }
+  startupLog("appRoot=" + narrow(g_appRoot));
   if (!readFileBytes(bridgePath(), g_bridgeScript)) {
-    MessageBoxW(nullptr, L"找不到 bridge/playout-bridge.js。",
-                L"AdouPlay", MB_OK | MB_ICONERROR);
+    startupFail(
+        L"找不到 bridge/playout-bridge.js。\n"
+        L"请先把整个压缩包解压，再打开解压文件夹里的 "
+        L"AdouPlay.exe，不要只拷贝 exe。");
     return 1;
   }
+  startupLog("bridge loaded bytes=" +
+             std::to_string(g_bridgeScript.size()));
   // userData: keep the legacy folder if it exists (backups/logs),
   // else %APPDATA%\AdouPlay — same rule as the Electron build.
   PWSTR roaming = nullptr;
@@ -3215,11 +3481,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     CoTaskMemFree(roaming);
   }
   std::wstring legacy = joinPath(appData, L"StagePlay播控台");
-  g_userData = fs::is_directory(fs::path(legacy))
-                   ? legacy
-                   : joinPath(appData, L"AdouPlay");
+  g_userData = appData.empty()
+                   ? joinPath(g_exeDir, L"AdouPlayData")
+                   : (fs::is_directory(fs::path(legacy))
+                          ? legacy
+                          : joinPath(appData, L"AdouPlay"));
   std::error_code ec;
   fs::create_directories(fs::path(g_userData), ec);
+  if (!startupLogWritable(joinPath(g_userData, L".write-probe"))) {
+    startupLog("userData not writable: " + narrow(g_userData) +
+               ", falling back next to exe");
+    g_userData = joinPath(g_exeDir, L"AdouPlayData");
+    fs::create_directories(fs::path(g_userData), ec);
+  } else {
+    fs::remove(fs::path(joinPath(g_userData, L".write-probe")), ec);
+  }
+  startupLog("userData=" + narrow(g_userData));
   g_logDir = joinPath(g_userData, L"logs");
   fs::create_directories(fs::path(g_logDir), ec);
   g_diagLogPath = narrow(joinPath(g_logDir, L"mpv-diagnostic.log"));
@@ -3242,6 +3519,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   g_pendingProject = projectArg;
   registerFileAssociations();
   g_displays = enumerateDisplays();
+  startupLog("displays=" + std::to_string(g_displays.size()) +
+             " mpv=" + narrow(g_mpvExe) + " mpvAvailable=" +
+             (mpvAvailable() ? "1" : "0"));
 
   HICON icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
   auto registerClass = [&](const wchar_t* name, WNDPROC proc,
@@ -3253,7 +3533,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = icon;
     wc.hbrBackground = bg;
-    RegisterClassW(&wc);
+    if (!RegisterClassW(&wc))
+      startupLog("RegisterClassW failed err=" +
+                 std::to_string(GetLastError()));
   };
   registerClass(kControlClass, ControlWndProc,
                 CreateSolidBrush(RGB(0x10, 0x12, 0x16)));
@@ -3272,7 +3554,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
           WS_SYSMENU | WS_CLIPCHILDREN,
       x, y, width, height, nullptr, nullptr, inst, nullptr);
-  if (!g_control) return 1;
+  if (!g_control) {
+    startupFail(L"主窗口创建失败（错误 " +
+                std::to_wstring(GetLastError()) + L"）。");
+    return 1;
+  }
+  startupLog("control window created");
   {
     auto w = std::make_unique<Win>();
     w->hwnd = g_control;
@@ -3280,48 +3567,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_wins[g_control] = std::move(w);
   }
   ShowWindow(g_control, show == SW_HIDE ? SW_SHOWNORMAL : show);
+  UpdateWindow(g_control);
   SetTimer(g_control, 1, 100, nullptr);
 
-  // WebView2 environment (system runtime; user data under userData)
-  auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-  options->put_AdditionalBrowserArguments(
-      L"--autoplay-policy=no-user-gesture-required "
-      L"--enable-gpu-rasterization --enable-zero-copy");
-  options->put_Language(L"zh-CN");
-  std::wstring webViewData = joinPath(g_userData, L"WebView2Native");
-  HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
-      nullptr, webViewData.c_str(), options.Get(),
-      Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-          [](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-            if (FAILED(hr) || !env) {
-              MessageBoxW(
-                  nullptr,
-                  L"WebView2 运行时不可用，AdouPlay 小外壳版打不开。\n"
-                  L"Windows 11 自带；Windows 10 请安装 Microsoft "
-                  L"Edge WebView2 Runtime 后再试。",
-                  L"AdouPlay", MB_OK | MB_ICONERROR);
-              PostQuitMessage(1);
-              return S_OK;
-            }
-            g_env = env;
-            std::vector<HWND> hwnds;
-            for (auto& kv : g_wins) hwnds.push_back(kv.first);
-            for (HWND hwnd : hwnds)
-              if (Win* w = winOf(hwnd)) createWebView(w);
-            return S_OK;
-          })
-          .Get());
-  if (FAILED(hr)) {
-    MessageBoxW(nullptr, L"WebView2 初始化失败。", L"AdouPlay",
-                MB_OK | MB_ICONERROR);
-    return 1;
-  }
+  // WebView2 environment (system runtime; user data under
+  // userData; nullptr options, see createEnvironment).
+  g_webViewData = joinPath(g_userData, L"WebView2Native");
+  if (!createEnvironment()) return 1;
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  startupLog("message loop ended wParam=" +
+             std::to_string(static_cast<long long>(msg.wParam)));
   stopAllMpv();
   OleUninitialize();
   return static_cast<int>(msg.wParam);

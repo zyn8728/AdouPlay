@@ -75,8 +75,16 @@ class Implements<RuntimeClassFlags<flags>, Ifaces...>
     HRESULT hr = QueryEach<Ifaces...>(riid, ppv);
     if (SUCCEEDED(hr)) return hr;
     if (IsEqualIID(riid, IID_IUnknown)) {
-      if constexpr (!std::is_base_of<Details::ImplementsMarker,
-                                      FirstType>::value) {
+      if constexpr (std::is_base_of<Details::ImplementsMarker,
+                                    FirstType>::value) {
+        // FirstType is itself an Implements chain (e.g.
+        // CoreWebView2EnvironmentOptions : RuntimeClass<Flags,
+        // OptionsBase>): delegate so IUnknown still resolves to
+        // the chain's first interface. Returning E_NOINTERFACE
+        // here breaks COM identity rules and can make
+        // CreateCoreWebView2EnvironmentWithOptions fail outright.
+        return FirstType::QueryInterface(riid, ppv);
+      } else {
         *ppv = static_cast<IUnknown*>(static_cast<FirstType*>(this));
         AddRef();
         return S_OK;
