@@ -1,0 +1,41 @@
+name: native-shell
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native-shell/**'
+      - '.github/workflows/native-shell.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch WebView2 SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2 -OutFile webview2.zip
+          Expand-Archive webview2.zip -DestinationPath webview2-sdk -Force
+
+      - name: Configure
+        shell: pwsh
+        run: cmake -S native-shell -B build/native-shell -A x64 "-DWEBVIEW2_SDK=$env:GITHUB_WORKSPACE/webview2-sdk"
+
+      - name: Build
+        run: cmake --build build/native-shell --config Release
+
+      - name: Test core
+        run: ctest --test-dir build/native-shell -C Release --output-on-failure
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdouPlay-native-shell
+          path: build/native-shell/Release/AdouPlay.exe
+          if-no-files-found: error
