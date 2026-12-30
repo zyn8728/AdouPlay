@@ -23,4 +23,21 @@ inline int realtimeDecoders(int videos, int clones) {
 
 inline bool cloneDecodes() { return false; }
 
+// Seamless preset switch (Zhang 2026-12-30: 切换预案为什么会黑屏).
+// Old layers stay on the stage (topmost) until every new video has
+// a first frame (duration known + time-pos observed); only then are
+// they destroyed. Timeout prevents a stuck old picture; missing new
+// media keeps the old picture instead of going black.
+enum class SwitchState { HoldOld, ReleaseOld, KeepOldBroken };
+inline SwitchState switchState(int newVideos, int newReady,
+                               int newMissing, double elapsedSec,
+                               double timeoutSec) {
+  if (newMissing > 0 && newReady < newVideos)
+    return elapsedSec >= timeoutSec ? SwitchState::KeepOldBroken
+                                    : SwitchState::HoldOld;
+  if (newReady >= newVideos) return SwitchState::ReleaseOld;
+  if (elapsedSec >= timeoutSec) return SwitchState::ReleaseOld;
+  return SwitchState::HoldOld;
+}
+
 }  // namespace adou::sync

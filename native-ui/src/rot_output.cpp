@@ -141,9 +141,11 @@ struct Renderer::Impl {
       auto session = pool.CreateCaptureSession(item);
       session.IsCursorCaptureEnabled(false);
       try { session.IsBorderRequired(false); } catch (...) {}
-      pool.FrameArrived([this](auto&&, auto&&) {
-        if (wake) SetEvent(wake);
-      });
+      pool.FrameArrived(
+          [this](Direct3D11CaptureFramePool const&,
+                 winrt::Windows::Foundation::IInspectable const&) {
+            if (wake) SetEvent(wake);
+          });
       session.StartCapture();
       started = true;
       // Swapchain on the output window

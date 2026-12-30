@@ -449,6 +449,10 @@ struct MonitorInfo { RECT rc; bool primary; std::wstring name; };
 
 static HWND g_main = nullptr, g_output = nullptr;
 static std::vector<std::unique_ptr<Layer>> g_layers;
+// Seamless preset switch: previous layers kept on stage (topmost,
+// muted) until new videos show first frame -- no black flash.
+static std::vector<std::unique_ptr<Layer>> g_retiringLayers;
+static double g_retiringSince = 0;
 static std::vector<Preset> g_presets;
 static int g_selected = -1, g_selectedPreset = -1, g_playingPreset = -1;
 static bool g_paused = false, g_outputOn = false;
@@ -932,8 +936,9 @@ static void clearOutputLayers() {
   }
   g_outputLayers.clear();
 }
-static void clearLayers() {
-  for (auto& l : g_layers) {
+static void destroyLayers(
+    std::vector<std::unique_ptr<Layer>>& layers) {
+  for (auto& l : layers) {
     if (l->mpv && l->continueProgress) {
       bool found = false;
       for (auto& kv : g_savedPos)
@@ -944,15 +949,56 @@ static void clearLayers() {
         g_savedPos.push_back({l->path, l->mpv->timePos.load()});
     }
   }
-  for (auto& l : g_layers) {
+  for (auto& l : layers) {
     if (l->mpv) l->mpv->stop();
     if (l->child) DestroyWindow(l->child);
   }
-  g_layers.clear();
+  layers.clear();
+}
+static void clearLayers() {
+  destroyLayers(g_layers);
   g_selected = -1;
 }
+// Release the held old picture once new videos have first frames.
+static void checkRetiringLayers() {
+  if (g_retiringLayers.empty()) return;
+  int videos = 0, ready = 0, missing = 0;
+  for (auto& l : g_layers) {
+    if (!l->video || l->cloneOfId >= 0) continue;
+    ++videos;
+    if (l->missing) ++missing;
+    else if (l->mpv && l->mpv->duration.load() > 0 &&
+             l->mpv->timePos.load() >= l->trimIn)
+      ++ready;
+  }
+  double elapsed = GetTickCount64() / 1000.0 - g_retiringSince;
+  auto state = adou::sync::switchState(videos, ready, missing,
+                                       elapsed, 3.0);
+  if (state == adou::sync::SwitchState::HoldOld) return;
+  if (state == adou::sync::SwitchState::KeepOldBroken) {
+    setStatus(L"新预案素材缺失，保留旧画面不黑屏");
+    g_retiringSince = GetTickCount64() / 1000.0;  // re-check later
+    return;
+  }
+  destroyLayers(g_retiringLayers);
+  if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
+  updateThumbs();
+  InvalidateRect(g_main, nullptr, FALSE);
+}
 static void loadItems(const std::vector<Preset::Item>& items) {
-  clearLayers();
+  if (g_realtime && !g_layers.empty() && g_stage) {
+    // Hold old picture on stage until new first frames arrive.
+    destroyLayers(g_retiringLayers);  // rapid switch: oldest goes
+    g_retiringLayers = std::move(g_layers);
+    g_layers.clear();
+    g_selected = -1;
+    g_retiringSince = GetTickCount64() / 1000.0;
+    for (auto& l : g_retiringLayers)
+      if (l->mpv) l->mpv->setVolume(0);  // old sound fades out now
+  } else {
+    destroyLayers(g_retiringLayers);
+    clearLayers();
+  }
   std::vector<int> ids;
   for (auto& it : items) {
     auto l = makeLayer(it.path, it.rect);
@@ -986,6 +1032,11 @@ static void loadItems(const std::vector<Preset::Item>& items) {
   }
   syncLayerChildren();
   for (auto& l : g_layers) startLayerMpv(l.get());
+  // Old children above new (black) children until first frames.
+  for (auto& l : g_retiringLayers)
+    if (l->child)
+      SetWindowPos(l->child, HWND_TOP, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   refreshVolumes();
   g_selected = g_layers.empty() ? -1 : 0;
   if (g_realtime) {
@@ -1155,6 +1206,7 @@ static RECT outputMapRect(const Rect& r) {
 static Rect stageViewRectFwd() {
   std::vector<Rect> rects;
   for (auto& l : g_layers) rects.push_back(l->rect);
+  for (auto& l : g_retiringLayers) rects.push_back(l->rect);
   for (auto& o : g_outputLayers) rects.push_back(o->rect);
   return adou::scr::stageViewRect(kStage, rects.data(),
                                   (int)rects.size());
@@ -5371,6 +5423,15 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (l->image)
           drawImage(l->img.get(), l->gif, l->rect, l->keepRatio);
       }
+      // held old picture during seamless switch (under old mpv
+      // children, above new layers)
+      for (auto& l : g_retiringLayers) {
+        if (l->widget)
+          drawWidget(l->rect, l->widgetType, l->text, l->widgetDur,
+                     l->widgetStartTick, l->fontSize, l->colorIdx);
+        else if (l->image)
+          drawImage(l->img.get(), l->gif, l->rect, l->keepRatio);
+      }
     } else {
       for (auto& o : g_outputLayers) {
         if (o->widget)
@@ -5409,7 +5470,8 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetTimer(hwnd, 2, 50, nullptr);  // GIF animation clock
       return 0;
     case WM_TIMER:
-      if (wp == 2) {  // GIF: advance frames, freeze while paused
+      if (wp == 2) {  // 50ms: seamless switch release + GIF clock
+        checkRetiringLayers();
         static double last = 0;
         double now = GetTickCount64() / 1000.0;
         double dt = last > 0 ? now - last : 0;
@@ -7446,6 +7508,13 @@ static int runSelftest() {
       check(uv180.u > 0.99 && uv180.v > 0.99 && uv180.inside &&
                 uv90.u > 0.49 && uv90.u < 0.51 && uv90.v < 0.01,
             "rotated output 180 upside down, 90 clockwise");
+      check(adou::sync::switchState(2, 1, 0, 0.5, 3.0) ==
+                adou::sync::SwitchState::HoldOld &&
+                adou::sync::switchState(2, 2, 0, 0.5, 3.0) ==
+                    adou::sync::SwitchState::ReleaseOld &&
+                adou::sync::switchState(1, 0, 1, 4.0, 3.0) ==
+                    adou::sync::SwitchState::KeepOldBroken,
+            "preset switch holds old picture until first frame");
       check(adou::scr::rotationActive(180) &&
                 adou::scr::rotationActive(45) &&
                 !adou::scr::rotationActive(0) &&

@@ -226,6 +226,21 @@ int main() {
               !rotationActive(0) && !rotationActive(360),
           "rotation active detection");
   }
+  check(adou::sync::switchState(2, 0, 0, 0.1, 3.0) ==
+            adou::sync::SwitchState::HoldOld,
+        "switch holds old while new loading");
+  check(adou::sync::switchState(2, 2, 0, 0.5, 3.0) ==
+            adou::sync::SwitchState::ReleaseOld,
+        "switch releases old at first frames");
+  check(adou::sync::switchState(0, 0, 0, 0.0, 3.0) ==
+            adou::sync::SwitchState::ReleaseOld,
+        "image-only switch releases immediately");
+  check(adou::sync::switchState(1, 0, 0, 3.5, 3.0) ==
+            adou::sync::SwitchState::ReleaseOld,
+        "switch timeout releases old");
+  check(adou::sync::switchState(1, 0, 1, 3.5, 3.0) ==
+            adou::sync::SwitchState::KeepOldBroken,
+        "missing new media keeps old, no black");
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }
