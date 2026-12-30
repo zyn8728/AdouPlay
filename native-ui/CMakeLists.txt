@@ -19,3 +19,9 @@ if(MSVC)
   target_compile_options(test_geometry PRIVATE /utf-8)
 endif()
 add_test(NAME geometry COMMAND test_geometry)
+# TEMP diagnostic: surface MSVC errors as CI annotations (no admin
+# log access). Remove once Build is green again.
+if(MSVC)
+  set_target_properties(AdouPlay test_geometry PROPERTIES
+    CXX_COMPILER_LAUNCHER "python;${CMAKE_CURRENT_SOURCE_DIR}/scripts/cl_wrap.py")
+endif()
