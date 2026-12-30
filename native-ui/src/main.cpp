@@ -381,6 +381,12 @@ struct Preset {
     double adj[17] = {};
   };
   std::vector<Item> items;
+  // real-picture thumbnail (BGRA), grabbed from the stage on
+  // save/update and refreshed live for the playing preset;
+  // thumbReal=false -> minimap fallback (Zhang 2026-12-30)
+  std::vector<unsigned char> thumb;
+  int thumbW = 0, thumbH = 0;
+  bool thumbReal = false;
 };
 struct MonitorInfo { RECT rc; bool primary; std::wstring name; };
 
@@ -825,6 +831,33 @@ static void loadItems(const std::vector<Preset::Item>& items) {
   }
   InvalidateRect(g_main, nullptr, FALSE);
 }
+static bool capturePresetThumb(Preset& pr) {
+  if (!g_stage || g_screenshotMode || g_layers.empty()) return false;
+  const int TW = 320, TH = 180;
+  HDC dc = GetDC(g_stage);
+  HDC full = CreateCompatibleDC(dc);
+  HBITMAP fb = CreateCompatibleBitmap(dc, g_stageW, g_stageH);
+  HGDIOBJ of = SelectObject(full, fb);
+  // PW_RENDERFULLCONTENT captures DWM-composed children (mpv)
+  BOOL ok = PrintWindow(g_stage, full, PW_CLIENTONLY | 0x00000002);
+  HDC small = CreateCompatibleDC(dc);
+  HBITMAP sb = CreateCompatibleBitmap(dc, TW, TH);
+  HGDIOBJ os = SelectObject(small, sb);
+  SetStretchBltMode(small, HALFTONE);
+  StretchBlt(small, 0, 0, TW, TH, full, 0, 0, g_stageW, g_stageH, SRCCOPY);
+  BITMAPINFOHEADER bi{};
+  bi.biSize = sizeof bi; bi.biWidth = TW; bi.biHeight = -TH;
+  bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = BI_RGB;
+  std::vector<unsigned char> px((size_t)TW * TH * 4);
+  GetDIBits(small, sb, 0, TH, px.data(), (BITMAPINFO*)&bi, DIB_RGB_COLORS);
+  SelectObject(full, of); SelectObject(small, os);
+  DeleteObject(fb); DeleteObject(sb);
+  DeleteDC(full); DeleteDC(small); ReleaseDC(g_stage, dc);
+  if (!ok || !adou::scr::thumbUsable(px.data(), TW, TH)) return false;
+  pr.thumb = std::move(px); pr.thumbW = TW; pr.thumbH = TH;
+  pr.thumbReal = true;
+  return true;
+}
 static void savePreset() {
   if (g_layers.empty()) { setStatus(L"画布是空的，先拖素材进来"); return; }
   Preset p;
@@ -856,6 +889,7 @@ static void savePreset() {
     p.items.push_back(it);
   }
   g_presets.push_back(std::move(p));
+  capturePresetThumb(g_presets.back());  // real picture, not minimap
   g_selectedPreset = (int)g_presets.size() - 1;
   setStatus(L"已保存预案：" + g_presets.back().name);
   InvalidateRect(g_main, nullptr, FALSE);
@@ -1430,6 +1464,88 @@ static void captureCloneFrames() {
   }
 }
 
+// Preset thumbnail <-> JPEG base64 for project JSON (small file).
+static std::string b64encode(const unsigned char* d, size_t n) {
+  static const char* T =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string o;
+  for (size_t i = 0; i < n; i += 3) {
+    int v = d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) |
+            (i + 2 < n ? d[i + 2] : 0);
+    o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63];
+    o += i + 1 < n ? T[(v >> 6) & 63] : '=';
+    o += i + 2 < n ? T[v & 63] : '=';
+  }
+  return o;
+}
+static std::vector<unsigned char> b64decode(const std::string& s) {
+  std::vector<unsigned char> o;
+  int val = 0, bits = -8;
+  for (char c : s) {
+    int v = c >= 'A' && c <= 'Z' ? c - 'A'
+            : c >= 'a' && c <= 'z' ? c - 'a' + 26
+            : c >= '0' && c <= '9' ? c - '0' + 52
+            : c == '+' ? 62 : c == '/' ? 63 : -1;
+    if (v < 0) continue;
+    val = (val << 6) | v; bits += 6;
+    if (bits >= 0) { o.push_back((unsigned char)(val >> bits)); bits -= 8; }
+  }
+  return o;
+}
+static std::string thumbToJpegB64(const Preset& pr) {
+  if (!pr.thumbReal || pr.thumb.empty()) return "";
+  Gdiplus::Bitmap bmp(pr.thumbW, pr.thumbH, pr.thumbW * 4,
+                      PixelFormat32bppARGB,
+                      (BYTE*)pr.thumb.data());
+  CLSID clsid{};
+  UINT num = 0, size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  std::vector<char> buf(size);
+  auto* info = (Gdiplus::ImageCodecInfo*)buf.data();
+  Gdiplus::GetImageEncoders(num, size, info);
+  for (UINT i = 0; i < num; ++i)
+    if (wcscmp(info[i].MimeType, L"image/jpeg") == 0) clsid = info[i].Clsid;
+  IStream* stream = nullptr;
+  if (CreateStreamOnHGlobal(nullptr, TRUE, &stream) != S_OK) return "";
+  std::string out;
+  if (bmp.Save(stream, &clsid, nullptr) == Gdiplus::Ok) {
+    HGLOBAL hg = nullptr;
+    GetHGlobalFromStream(stream, &hg);
+    SIZE_T n = GlobalSize(hg);
+    auto* d = (unsigned char*)GlobalLock(hg);
+    if (d) { out = b64encode(d, n); GlobalUnlock(hg); }
+  }
+  stream->Release();
+  return out;
+}
+static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
+  if (b64.empty()) return;
+  auto jpg = b64decode(b64);
+  if (jpg.empty()) return;
+  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, jpg.size());
+  if (!hg) return;
+  memcpy(GlobalLock(hg), jpg.data(), jpg.size());
+  GlobalUnlock(hg);
+  IStream* stream = nullptr;
+  if (CreateStreamOnHGlobal(hg, TRUE, &stream) != S_OK) return;
+  Gdiplus::Bitmap bmp(stream);
+  if (bmp.GetLastStatus() == Gdiplus::Ok) {
+    int w = (int)bmp.GetWidth(), h = (int)bmp.GetHeight();
+    Gdiplus::BitmapData bd{};
+    Gdiplus::Rect rc(0, 0, w, h);
+    if (bmp.LockBits(&rc, Gdiplus::ImageLockModeRead,
+                     PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+      pr.thumb.assign((size_t)w * h * 4, 0);
+      for (int y = 0; y < h; ++y)
+        memcpy(&pr.thumb[(size_t)y * w * 4],
+               (char*)bd.Scan0 + (size_t)y * bd.Stride, w * 4);
+      bmp.UnlockBits(&bd);
+      pr.thumbW = w; pr.thumbH = h; pr.thumbReal = true;
+    }
+  }
+  stream->Release();
+}
+
 // ---------- project JSON (simple, prototype) ----------
 static std::string itemJson(const Preset::Item& it) {
   char b[1024];
@@ -1500,6 +1616,7 @@ static std::string projectJson() {
   for (size_t i = 0; i < g_presets.size(); ++i) {
     if (i) s += ",\n";
     s += "{\"preset\":\"" + jsonEscape(toUtf8(g_presets[i].name)) +
+         "\",\"thumb\":\"" + thumbToJpegB64(g_presets[i]) +
          "\",\"group\":" + std::to_string(g_presets[i].group) +
          ",\"shortcut\":" +
          std::to_string((int)g_presets[i].shortcut) +
@@ -1646,6 +1763,14 @@ static bool parseProject(const std::string& s) {
                    ? 0.0
                    : std::atof(line.c_str() + q + std::strlen(key));
       };
+      {
+        size_t tq = line.find("\"thumb\":\"");
+        if (tq != std::string::npos) {
+          tq += 9;
+          size_t te = line.find('"', tq);
+          thumbFromJpegB64(pr, line.substr(tq, te - tq));
+        }
+      }
       pr.group = (int)pnum("\"group\":");
       pr.shortcut = (wchar_t)(int)pnum("\"shortcut\":");
       pr.volume = pnum("\"volume\":") ? (int)pnum("\"volume\":") : 80;
@@ -2876,7 +3001,17 @@ static void paintMain(HWND hwnd, HDC dc) {
     if (r.top > L.presetSlots.bottom) break;
     roundRect(dc, r, 8, RGB(18, 18, 20), kLine, 1);
     RECT pic{r.left + 4, r.top + 4, r.right - 4, r.bottom - 30};
-    for (auto& it : g_presets[i].items) {
+    if (g_presets[i].thumbReal && !g_presets[i].thumb.empty()) {
+      BITMAPINFOHEADER bi{};
+      bi.biSize = sizeof bi; bi.biWidth = g_presets[i].thumbW;
+      bi.biHeight = -g_presets[i].thumbH; bi.biPlanes = 1;
+      bi.biBitCount = 32; bi.biCompression = BI_RGB;
+      SetStretchBltMode(dc, HALFTONE);
+      StretchDIBits(dc, pic.left, pic.top, pic.right - pic.left,
+                    pic.bottom - pic.top, 0, 0, g_presets[i].thumbW,
+                    g_presets[i].thumbH, g_presets[i].thumb.data(),
+                    (BITMAPINFO*)&bi, DIB_RGB_COLORS, SRCCOPY);
+    } else for (auto& it : g_presets[i].items) {
       RECT tr{pic.left + (int)((pic.right - pic.left) * it.rect.x /
                                kStage.width),
               pic.top + (int)((pic.bottom - pic.top) * it.rect.y /
@@ -4742,6 +4877,12 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_TIMER:
       g_caretOn = !g_caretOn;
+      {  // playing preset thumbnail: real picture, low frequency
+        static int tick = 0;
+        if (++tick % 8 == 0 && g_playingPreset >= 0 &&
+            g_playingPreset < (int)g_presets.size() && g_realtime)
+          capturePresetThumb(g_presets[g_playingPreset]);
+      }
       timerWork();
       updateThumb();
       {  // stage repaint only when image/widget content changes;
@@ -6627,6 +6768,13 @@ static int runSelftest() {
       auto sh = adou::scr::stageOriginShift(stg, 1);
       check(sh.x == 480 && sh.y == -25,
             "stage origin shift fixes -480 to 0");
+      std::vector<unsigned char> black((size_t)320 * 180 * 4, 0);
+      check(!adou::scr::thumbUsable(black.data(), 320, 180),
+            "black thumbnail grab rejected, minimap kept");
+      black[((size_t)90 * 320 + 160) * 4 + 2] = 255;
+      for (size_t k = 0; k < black.size(); k += 997) black[k] = 200;
+      check(adou::scr::thumbUsable(black.data(), 320, 180),
+            "lit thumbnail grab usable");
     }
     // screen-management snapping: map block to display edge,
     // stage block to other stage block, display frame to screen
@@ -6940,6 +7088,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       it2.path = L"白底图.png";
       it2.rect = {420, 560, 560, 340};
       pr.items.push_back(it2);
+      if (i < 4) {  // demo real-picture thumb (synthetic scene)
+        pr.thumbW = 320; pr.thumbH = 180; pr.thumbReal = true;
+        pr.thumb.assign((size_t)320 * 180 * 4, 0);
+        for (int yy = 0; yy < 180; ++yy)
+          for (int xx = 0; xx < 320; ++xx) {
+            unsigned char* px = &pr.thumb[((size_t)yy * 320 + xx) * 4];
+            bool sun = (xx - 240 - i * 20) * (xx - 240 - i * 20) +
+                           (yy - 45) * (yy - 45) < 900;
+            if (sun) { px[0] = 60; px[1] = 210; px[2] = 255; }
+            else if (yy > 130) { px[0] = 40; px[1] = 140 + i * 20; px[2] = 60; }
+            else { px[0] = 200 - yy; px[1] = 120; px[2] = 40 + i * 40; }
+            px[3] = 255;
+          }
+      }
       g_presets.push_back(pr);
     }
     g_selectedPreset = 0;

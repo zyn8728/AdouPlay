@@ -171,6 +171,14 @@ int main() {
               stg[1].x + sh.x == 1920,
           "stage origin normalized to 0, relative layout kept");
   }
+  {
+    std::vector<unsigned char> black((size_t)320*180*4, 0);
+    check(!adou::scr::thumbUsable(black.data(), 320, 180),
+          "black thumb grab rejected");
+    for (size_t k = 0; k < black.size(); k += 997) black[k] = 200;
+    check(adou::scr::thumbUsable(black.data(), 320, 180),
+          "lit thumb grab usable");
+  }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }

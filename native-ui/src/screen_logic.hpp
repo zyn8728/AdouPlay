@@ -107,6 +107,21 @@ inline Shift stageOriginShift(const Rect* rects, int count) {
   return {-u.x, -u.y};
 }
 
+// Preset thumbnail capture is usable only if it is not (nearly) all
+// black: a black grab means PrintWindow missed the video surface,
+// keep the minimap instead of showing a black slot.
+inline bool thumbUsable(const unsigned char* bgra, int w, int h) {
+  if (!bgra || w <= 0 || h <= 0) return false;
+  long lit = 0, total = 0;
+  for (int y = 0; y < h; y += 4)
+    for (int x = 0; x < w; x += 4) {
+      const unsigned char* px = bgra + ((size_t)y * w + x) * 4;
+      if (px[0] > 12 || px[1] > 12 || px[2] > 12) ++lit;
+      ++total;
+    }
+  return total > 0 && lit * 200 > total;  // >0.5% lit
+}
+
 // Rotated footprint (bounding box) of a stage rect, as the original
 // shows in 实际舞台参数.
 inline Rect footprint(const Rect& r, double rotationDeg) {
