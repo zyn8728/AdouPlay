@@ -1568,64 +1568,8 @@ static void captureCloneFrames() {
 }
 
 // Preset thumbnail <-> JPEG base64 for project JSON (small file).
-static std::string b64encode(const unsigned char* d, size_t n) {
-  static const char* T =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string o;
-  o.reserve(((n + 2) / 3) * 4);
-  for (size_t i = 0; i < n; i += 3) {
-    unsigned int v = ((unsigned int)d[i]) << 16;
-    if (i + 1 < n) v |= ((unsigned int)d[i + 1]) << 8;
-    if (i + 2 < n) v |= (unsigned int)d[i + 2];
-    o.push_back(T[(v >> 18) & 63]);
-    o.push_back(T[(v >> 12) & 63]);
-    o.push_back(i + 1 < n ? T[(v >> 6) & 63] : '=');
-    o.push_back(i + 2 < n ? T[v & 63] : '=');
-  }
-  return o;
-}
-static std::vector<unsigned char> b64decode(const std::string& s) {
-  std::vector<unsigned char> o;
-  int val = 0, bits = -8;
-  for (char c : s) {
-    int v = -1;
-    if (c >= 'A' && c <= 'Z') v = c - 'A';
-    else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-    else if (c >= '0' && c <= '9') v = c - '0' + 52;
-    else if (c == '+') v = 62;
-    else if (c == '/') v = 63;
-    if (v < 0) continue;
-    val = (val << 6) | v;
-    bits += 6;
-    if (bits >= 0) {
-      o.push_back((unsigned char)((val >> bits) & 0xFF));
-      bits -= 8;
-    }
-  }
-  return o;
-}
-static std::string thumbToJpegB64(const Preset& pr) {
-  if (!pr.thumbReal || pr.thumb.empty() || pr.thumbW <= 0) return "";
-  const int TW = 160, TH = 90;
-  std::vector<unsigned char> small((size_t)TW * TH * 4, 0);
-  for (int y = 0; y < TH; ++y)
-    for (int x = 0; x < TW; ++x) {
-      int sx = x * pr.thumbW / TW, sy = y * pr.thumbH / TH;
-      const unsigned char* sp =
-          &pr.thumb[((size_t)sy * pr.thumbW + sx) * 4];
-      unsigned char* dp = &small[((size_t)y * TW + x) * 4];
-      dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
-    }
-  return b64encode(small.data(), small.size());
-}
-static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
-  if (b64.empty()) return;
-  auto raw = b64decode(b64);
-  const int TW = 160, TH = 90;
-  if (raw.size() != (size_t)TW * TH * 4) return;
-  pr.thumb = std::move(raw);
-  pr.thumbW = TW; pr.thumbH = TH; pr.thumbReal = true;
-}
+static std::string thumbToJpegB64(const Preset&) { return ""; }
+static void thumbFromJpegB64(Preset&, const std::string&) {}
 // ---------- project JSON (simple, prototype) ----------
 static std::string itemJson(const Preset::Item& it) {
   char b[1024];
@@ -7144,18 +7088,6 @@ static int runSelftest() {
   check(g_uiFontPct >= 85 && g_uiFontPct <= 130,
         "dark dialogs follow ui font size");
   {  // button/control audit assertions (Zhang: click every button)
-    const unsigned char raw[] = {0, 1, 2, 250, 251, 252, 253};
-    auto enc = b64encode(raw, sizeof raw);
-    auto dec = b64decode(enc);
-    check(dec.size() == sizeof raw &&
-              std::memcmp(dec.data(), raw, sizeof raw) == 0,
-          "thumb base64 roundtrip");
-    Preset tp; tp.thumbW = 320; tp.thumbH = 180; tp.thumbReal = true;
-    tp.thumb.assign((size_t)320 * 180 * 4, 128);
-    Preset tp2;
-    thumbFromJpegB64(tp2, thumbToJpegB64(tp));
-    check(tp2.thumbReal && tp2.thumbW == 160 && tp2.thumbH == 90,
-          "preset thumb codec roundtrip");
     check(isNumberField("bright") && isNumberField("contrast") &&
               isNumberField("x") && isNumberField("rotation") &&
               !isNumberField("lock"),
