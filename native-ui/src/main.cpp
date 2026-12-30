@@ -35,6 +35,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <map>
 #include "geometry.hpp"
 #include "output_logic.hpp"
 #include "sync_logic.hpp"
@@ -493,6 +494,9 @@ static bool g_blackout = false;
 static void logOp(const std::wstring& msg);
 static int g_fadeMs = 500, g_fadeTarget = -1;
 static int g_rightWAdj = 0, g_presetHAdj = 0;
+static int g_layoutMode = 0;  // 0 default 1 params-left 2 presets-top 3 both
+static int g_moduleDrag = -1;  // 0 canvas 1 params 2 presets
+static POINT g_moduleDragPt{};
 static int g_dimOutside = 50;  // canvas outside screen frame: 0..100
 static bool g_editSelectAll = false, g_caretOn = true;  // splitter drags   // 调整大小 80..600, persisted in project
 static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
@@ -642,22 +646,28 @@ static Layout layoutOf(HWND hwnd) {
   L.top = {0, 0, W, 36};
   L.status = {0, H - 24, W, H};
   int presetH = std::max(160, std::min(420, (int)(H * 0.30) + g_presetHAdj));
-  L.presets = {0, H - 24 - presetH, W, H - 24};
+  bool presetsTop = g_layoutMode >= 2;
+  bool paramsLeft = g_layoutMode % 2 == 1;
+  L.presets = presetsTop ? RECT{0, 36, W, 36 + presetH}
+                         : RECT{0, H - 24 - presetH, W, H - 24};
   L.presetSlots = {0, L.presets.top + 30, W, L.presets.bottom};
-  int midY = 36, midH = L.presets.top - midY;
+  int midY = presetsTop ? 36 + presetH : 36;
+  int midH = (presetsTop ? H - 24 : L.presets.top) - midY;
   int rightW = std::max(360, std::min(640, (int)(W * 0.29) + g_rightWAdj));
   int leftW = W - rightW - 16;
-  L.canvas = {8, midY + 6, 8 + leftW, midY + midH - 6};
+  L.canvas = paramsLeft ? RECT{8 + rightW + 8, midY + 6, W - 8, midY + midH - 6}
+                        : RECT{8, midY + 6, 8 + leftW, midY + midH - 6};
   // No 回看 (Zhang 2026-12-30): canvas grows, params take the whole
   // right column, progress rows live at the top of params.
   L.transport = {0, 0, 0, 0};
   L.canvasPic = {L.canvas.left + 8, L.canvas.top + 30,
                  L.canvas.right - 8, L.canvas.bottom - 8};
-  int rx = L.canvas.right + 8;
+  int rx = paramsLeft ? 8 : L.canvas.right + 8;
   L.monitor = {0, 0, 0, 0};
   L.monitorPic = {0, 0, 0, 0};
   L.miniProgress = {0, 0, 0, 0};
-  L.params = {rx, midY + 6, W - 8, midY + midH - 6};
+  L.params = paramsLeft ? RECT{8, midY + 6, 8 + rightW, midY + midH - 6}
+                        : RECT{rx, midY + 6, W - 8, midY + midH - 6};
   // Fit + centre the actual screen frames in the canvas (Zhang
   // 2026-12-30: frame stuck top-left with empty space right). The
   // union of screen stage rects is centred; zoom scales around the
@@ -690,6 +700,16 @@ static Layout layoutOf(HWND hwnd) {
          (L.canvasPic.bottom - L.canvasPic.top - view.height * L.scale) / 2 -
          view.y * L.scale + g_canvasPanY;
   return L;
+}
+static void invalidateCanvas() {
+  if (!g_main) return;
+  Layout L = layoutOf(g_main);
+  InvalidateRect(g_main, &L.canvas, FALSE);
+}
+static void invalidateParams() {
+  if (!g_main) return;
+  Layout L = layoutOf(g_main);
+  InvalidateRect(g_main, &L.params, FALSE);
 }
 // 框外变暗 slider at canvas top-right (default 50)
 static RECT dimSliderRect(const Layout& L) {
@@ -733,14 +753,14 @@ static void syncLayerChildren() {
       RECT r = stageMapRect(l->rect);
       MoveWindow(l->child, r.left, r.top,
                  std::max(1L, r.right - r.left),
-                 std::max(1L, r.bottom - r.top), TRUE);
+                 std::max(1L, r.bottom - r.top), FALSE);
       continue;
     }
     RECT r = layerClientRect(L, l->rect);
     // inset 3px so the orange frame drawn by parent stays visible
     MoveWindow(l->child, r.left + 3, r.top + 3,
                std::max(10, (int)(r.right - r.left - 6)),
-               std::max(10, (int)(r.bottom - r.top - 6)), TRUE);
+               std::max(10, (int)(r.bottom - r.top - 6)), FALSE);
   }
   updateThumbs();
 }
@@ -1665,6 +1685,7 @@ static std::string projectJson() {
   s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) +
        ",\"rightWAdj\":" + std::to_string(g_rightWAdj) +
        ",\"presetHAdj\":" + std::to_string(g_presetHAdj) +
+       ",\"layoutMode\":" + std::to_string(g_layoutMode) +
        ",\"dimOutside\":" + std::to_string(g_dimOutside) +
        ",\"uiFontPct\":" + std::to_string(g_uiFontPct) + ",\n";
   s += "\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
@@ -1792,6 +1813,7 @@ static bool parseProject(const std::string& s) {
     };
     adjNum("\"rightWAdj\":", -200, 320, g_rightWAdj);
     adjNum("\"presetHAdj\":", -140, 260, g_presetHAdj);
+    adjNum("\"layoutMode\":", 0, 3, g_layoutMode);
     adjNum("\"dimOutside\":", 0, 100, g_dimOutside);
     adjNum("\"uiFontPct\":", 85, 130, g_uiFontPct);
   }
@@ -1916,35 +1938,50 @@ static const COLORREF kBg = RGB(26, 26, 26), kPanel = RGB(38, 38, 38),
     kField = RGB(18, 21, 27);
 static HFONT font(int px, bool bold = false) {
   if (px <= 24) px = std::max(9, px * g_uiFontPct / 100);
-  return CreateFontW(-px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
-                     DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                     L"Microsoft YaHei UI");
+  static std::map<int, HFONT> cache;
+  int key = px * 2 + (bold ? 1 : 0);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  HFONT f = CreateFontW(-px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
+                        DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                        L"Microsoft YaHei UI");
+  cache[key] = f;
+  return f;
+}
+static HBRUSH brushCached(COLORREF c) {
+  static std::map<COLORREF, HBRUSH> cache;
+  auto it = cache.find(c);
+  if (it != cache.end()) return it->second;
+  HBRUSH b = CreateSolidBrush(c);
+  cache[c] = b;
+  return b;
+}
+static HPEN penCached(COLORREF c, int w) {
+  static std::map<long long, HPEN> cache;
+  long long key = ((long long)c << 8) | (w & 0xff);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  HPEN pen = CreatePen(PS_SOLID, w, c);
+  cache[key] = pen;
+  return pen;
 }
 static void fillRect(HDC dc, const RECT& r, COLORREF c) {
-  HBRUSH b = CreateSolidBrush(c);
-  FillRect(dc, &r, b);
-  DeleteObject(b);
+  FillRect(dc, &r, brushCached(c));
 }
 static void frameRect(HDC dc, const RECT& r, COLORREF c, int w) {
-  HPEN pen = CreatePen(PS_SOLID, w, c);
-  HGDIOBJ oldPen = SelectObject(dc, pen);
+  HGDIOBJ oldPen = SelectObject(dc, penCached(c, w));
   HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
   Rectangle(dc, r.left, r.top, r.right, r.bottom);
   SelectObject(dc, oldPen);
   SelectObject(dc, oldBrush);
-  DeleteObject(pen);
 }
 static void roundRect(HDC dc, const RECT& r, int rad, COLORREF fill,
                       COLORREF border, int bw = 1) {
-  HBRUSH br = CreateSolidBrush(fill);
-  HPEN pen = CreatePen(PS_SOLID, bw, border);
-  HGDIOBJ ob = SelectObject(dc, br);
-  HGDIOBJ op = SelectObject(dc, pen);
+  HGDIOBJ ob = SelectObject(dc, brushCached(fill));
+  HGDIOBJ op = SelectObject(dc, penCached(border, bw));
   RoundRect(dc, r.left, r.top, r.right, r.bottom, rad * 2, rad * 2);
   SelectObject(dc, ob);
   SelectObject(dc, op);
-  DeleteObject(br);
-  DeleteObject(pen);
 }
 static void pill(HDC dc, const RECT& r, COLORREF fill) {
   int rad = (r.bottom - r.top) / 2;
@@ -1952,12 +1989,10 @@ static void pill(HDC dc, const RECT& r, COLORREF fill) {
 }
 static void line(HDC dc, int x1, int y1, int x2, int y2, COLORREF c,
                  int w = 1) {
-  HPEN pen = CreatePen(PS_SOLID, w, c);
-  HGDIOBJ op = SelectObject(dc, pen);
+  HGDIOBJ op = SelectObject(dc, penCached(c, w));
   MoveToEx(dc, x1, y1, nullptr);
   LineTo(dc, x2, y2);
   SelectObject(dc, op);
-  DeleteObject(pen);
 }
 // One set of line icons (v0.20.13 top bar), drawn in a 16x16 box.
 enum Icon { IC_NONE, IC_FOLDER, IC_GEAR, IC_LAYOUT, IC_MONITOR, IC_OUTPUT,
@@ -2056,7 +2091,6 @@ static void drawText(HDC dc, const std::wstring& s, RECT r, COLORREF c,
   SetBkMode(dc, TRANSPARENT);
   DrawTextW(dc, s.c_str(), -1, &r, flags);
   SelectObject(dc, old);
-  DeleteObject(f);
 }
 struct Button { RECT rc; const wchar_t* label; int id; Icon icon; };
 static std::vector<Button> topButtons(const Layout& L) {
@@ -3223,6 +3257,26 @@ static void paintMain(HWND hwnd, HDC dc) {
   GetLocalTime(&st);
   wchar_t tb[32];
   std::swprintf(tb, 32, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+  if (g_moduleDrag >= 0) {  // dock preview
+    RECT zone = g_moduleDrag == 2
+        ? (g_moduleDragPt.y < client.bottom / 2
+               ? RECT{8, 42, client.right - 8, 42 + (L.presets.bottom - L.presets.top)}
+               : RECT{8, client.bottom - 24 - (L.presets.bottom - L.presets.top),
+                      client.right - 8, client.bottom - 24})
+        : (g_moduleDragPt.x < client.right / 2
+               ? RECT{8, L.canvas.top, 8 + (L.params.right - L.params.left), L.canvas.bottom}
+               : RECT{client.right - 8 - (L.params.right - L.params.left),
+                      L.canvas.top, client.right - 8, L.canvas.bottom});
+    if (g_moduleDrag == 0) {  // canvas takes the wide side
+      zone = g_moduleDragPt.x < client.right / 2
+          ? RECT{8, L.canvas.top, 8 + (L.canvas.right - L.canvas.left), L.canvas.bottom}
+          : RECT{client.right - 8 - (L.canvas.right - L.canvas.left),
+                 L.canvas.top, client.right - 8, L.canvas.bottom};
+    }
+    frameRect(dc, zone, kOrange, 3);
+    drawText(dc, L"松手停靠到这里", zone, kOrange, 15,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+  }
   drawText(dc, tb, {client.right - 80, L.status.top, client.right - 12,
                      L.status.bottom}, kMuted, 12,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -3362,9 +3416,10 @@ static void darkifyMenu(HMENU menu) {
   }
 }
 static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
-                       POINT clientPt) {
+                       POINT clientPt, HWND owner = nullptr) {
+  if (!owner) owner = g_main;
   POINT sp = clientPt;
-  ClientToScreen(g_main, &sp);
+  ClientToScreen(owner, &sp);
   HMENU menu = CreatePopupMenu();
   for (auto& it : items) {
     if (it.first == 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3372,7 +3427,7 @@ static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
   }
   darkifyMenu(menu);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, sp.x, sp.y,
-                           0, g_main, nullptr);
+                           0, owner, nullptr);
   DestroyMenu(menu);
   return cmd;
 }
@@ -3557,7 +3612,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
         g_handTool = false;
         syncLayerChildren();
       }
-      if (cmd == 301) { g_rightWAdj = 0; g_presetHAdj = 0; }
+      if (cmd == 301) { g_rightWAdj = 0; g_presetHAdj = 0; g_layoutMode = 0; }
       if (cmd == 301 || cmd == 303) {
         g_presetSlotW = 208;
         g_presetScroll = 0;
@@ -3616,6 +3671,17 @@ static void beginDrag(int layer, const std::string& mode, POINT pt) {
   SetCapture(g_main);
 }
 static void dragMove(POINT pt) {
+  {  // coalesce queued mouse moves: only the latest position matters
+    MSG m;
+    while (PeekMessageW(&m, g_main, WM_MOUSEMOVE, WM_MOUSEMOVE,
+                        PM_REMOVE))
+      pt = {GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)};
+  }
+  if (g_moduleDrag >= 0) {
+    g_moduleDragPt = pt;
+    InvalidateRect(g_main, nullptr, FALSE);
+    return;
+  }
   if (!g_dragging) return;
   Layout L = layoutOf(g_main);
   if (g_drag.mode.rfind("progress", 0) == 0) {
@@ -3655,16 +3721,18 @@ static void dragMove(POINT pt) {
     return;
   }
   if (g_drag.mode == "splitright") {
+    int sgn = (g_layoutMode % 2 == 1) ? -1 : 1;
     g_rightWAdj = std::max(-200, std::min(320,
-        (int)g_drag.origRect.left + (int)(g_drag.startPt.x - pt.x)));
+        (int)g_drag.origRect.left + sgn * (int)(g_drag.startPt.x - pt.x)));
     syncLayerChildren();
     updateThumbs();
     InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
   if (g_drag.mode == "splitpreset") {
+    int sgn2 = g_layoutMode >= 2 ? -1 : 1;
     g_presetHAdj = std::max(-140, std::min(260,
-        (int)g_drag.origRect.top + (int)(g_drag.startPt.y - pt.y)));
+        (int)g_drag.origRect.top + sgn2 * (int)(g_drag.startPt.y - pt.y)));
     syncLayerChildren();
     updateThumbs();
     InvalidateRect(g_main, nullptr, FALSE);
@@ -3714,9 +3782,33 @@ static void dragMove(POINT pt) {
   g_layers[g_drag.layer]->rect = g_snap.rect;
   syncLayerChildren();
   if (g_realtime) syncOutputPositions();  // mirrors follow same frame
-  InvalidateRect(g_main, nullptr, FALSE);
+  invalidateCanvas();  // canvas only, not the whole window
+  invalidateParams();  // position numbers follow
 }
 static void endDrag() {
+  if (g_moduleDrag >= 0) {
+    RECT c; GetClientRect(g_main, &c);
+    POINT pt = g_moduleDragPt;
+    bool left = pt.x < c.right / 3, right = pt.x > c.right * 2 / 3;
+    bool top = pt.y < c.bottom / 3, bottom = pt.y > c.bottom * 2 / 3;
+    if (g_moduleDrag == 1) {  // params
+      if (left) g_layoutMode |= 1;
+      else if (right) g_layoutMode &= ~1;
+    } else if (g_moduleDrag == 0) {  // canvas
+      if (right) g_layoutMode |= 1;
+      else if (left) g_layoutMode &= ~1;
+    } else {  // presets
+      if (top) g_layoutMode |= 2;
+      else if (bottom) g_layoutMode &= ~2;
+    }
+    g_moduleDrag = -1;
+    g_dirty = true;
+    syncLayerChildren(); updateThumbs();
+    setStatus(L"布局已调整（布局菜单可恢复默认）");
+    InvalidateRect(g_main, nullptr, FALSE);
+    ReleaseCapture();
+    return;
+  }
   g_dragging = false;
   g_drag.layer = -1;
   g_drag.mode.clear();
@@ -3956,6 +4048,18 @@ static void mainMouseDown(POINT pt, bool dbl) {
   }
   if (!dbl && pointIn(dimSliderRect(L), pt)) {
     beginDrag(-1, "dim", pt); dragMove(pt); return;
+  }
+  if (!dbl) {  // module headers drag to dock (canvas/params/presets)
+    RECT ch{L.canvas.left, L.canvas.top, L.canvas.left + 180, L.canvas.top + 28};
+    RECT ph{L.params.left, L.params.top, L.params.left + 180, L.params.top + 28};
+    RECT rh{L.presets.left, L.presets.top, L.presets.left + 160, L.presets.top + 28};
+    int mod = pointIn(ph, pt) ? 1 : pointIn(rh, pt) ? 2
+              : pointIn(ch, pt) ? 0 : -1;
+    if (mod >= 0) {
+      g_moduleDrag = mod; g_moduleDragPt = pt;
+      SetCapture(g_main);
+      return;
+    }
   }
   if (!dbl && pt.x >= L.canvas.right - 6 && pt.x <= L.canvas.right + 10 &&
       pt.y > L.canvas.top && pt.y < L.canvas.bottom) {
@@ -5140,7 +5244,8 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       {  // playing preset thumbnail: real picture, low frequency
         static int tick = 0;
         if (++tick % 8 == 0 && g_playingPreset >= 0 &&
-            g_playingPreset < (int)g_presets.size() && g_realtime)
+            g_playingPreset < (int)g_presets.size() && g_realtime &&
+            !g_dragging && g_moduleDrag < 0 && g_editId.empty())
           capturePresetThumb(g_presets[g_playingPreset]);
       }
       timerWork();
@@ -5163,7 +5268,13 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
         }
       }
-      InvalidateRect(hwnd, nullptr, FALSE);
+      {  // progress/time/status only: full repaint every 250ms
+         // made dragging and typing stutter
+        Layout L = layoutOf(hwnd);
+        InvalidateRect(hwnd, &L.params, FALSE);
+        InvalidateRect(hwnd, &L.status, FALSE);
+        if (!g_editId.empty()) InvalidateRect(hwnd, &L.top, FALSE);
+      }
       return 0;
     case WM_MOVE:
       placeStage();
@@ -5647,8 +5758,23 @@ static void normalizeStageOrigin(bool shiftContent) {
   }
   kStage = stageUnion(g_screens);
 }
+static void ensureOneScreen() {
+  if (!g_screens.empty() || g_displays.empty()) return;
+  int idx = -1;
+  for (size_t i = 0; i < g_displays.size(); ++i)
+    if (!g_displays[i].primary && g_displays[i].bound) { idx = (int)i; break; }
+  if (idx < 0) idx = 0;
+  ScreenCfg sc;
+  sc.name = L"屏幕 1";
+  sc.displayIdx = idx;
+  auto& d = g_displays[idx];
+  sc.mapRect = displayPlaneRect(d);
+  sc.stageRect = {0, 0, (double)d.physW, (double)d.physH};
+  g_screens.push_back(sc);
+  kStage = stageUnion(g_screens);
+}
 static void initScreenModel() {
-  if (!g_displays.empty()) return;
+  if (!g_displays.empty()) { ensureOneScreen(); return; }
   auto mons = enumMonitors();
   double px = 0;
   for (size_t i = 0; i < mons.size(); ++i) {
@@ -5684,7 +5810,7 @@ static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
   int best = -1; double bestArea = 0;
   for (size_t j = 0; j < g_displays.size(); ++j) {
     auto& d = g_displays[j];
-    if (!d.bound) continue;
+    if (!d.bound || d.primary) continue;  // primary not for output
     Rect pr = displayPlaneRect(d);
     double ix = std::max(0.0, std::min(sc.mapRect.x + sc.mapRect.width,
                                        pr.x + pr.width) -
@@ -5887,12 +6013,10 @@ static RECT zoneRect(const ZoneView& v, const Rect& r) {
           (LONG)std::lround(v.oy + (r.y + r.height - v.bounds.y) * v.scale)};
 }
 static bool displayShown(const ScreenDlgState& st, int i) {
-  std::vector<Rect> maps;
-  for (auto& sc : st.screens) maps.push_back(sc.mapRect);
   auto& d = st.displays[i];
-  return adou::scr::displayShownInMap(displayPlaneRect(d), maps.data(),
-                                      (int)maps.size(), d.visible,
-                                      d.forceShow);
+  // Only the primary display frame is hidden (not recommended for
+  // output); every other display frame shows, empty or not.
+  return adou::scr::displayShownInMap(d.primary, d.visible, d.forceShow);
 }
 static Rect mapBounds(const ScreenDlgState& st) {
   Rect u{0, 0, 0, 0};
@@ -6049,7 +6173,7 @@ static void drawSField(HDC dc, ScreenDlgState* st, RECT rc, int id) {
     SIZE sz{}; HFONT f = font(13, false);
     HGDIOBJ of = SelectObject(dc, f);
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
-    SelectObject(dc, of); DeleteObject(f);
+    SelectObject(dc, of);
     int hw = std::min((long)sz.cx + 6, rc.right - rc.left - 6);
     roundRect(dc, {rc.left + 3, rc.top + 3, rc.left + 3 + hw,
                    rc.bottom - 3}, 4, RGB(120, 72, 10),
@@ -6061,7 +6185,7 @@ static void drawSField(HDC dc, ScreenDlgState* st, RECT rc, int id) {
     SIZE sz{}; HFONT f = font(13, false);
     HGDIOBJ of = SelectObject(dc, f);
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
-    SelectObject(dc, of); DeleteObject(f);
+    SelectObject(dc, of);
     int cx = std::min(rc.right - 4, rc.left + 7 + (int)sz.cx);
     fillRect(dc, {cx, rc.top + 4, cx + 2, rc.bottom - 4},
              RGB(255, 255, 255));
@@ -6214,14 +6338,14 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
   ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
   for (size_t i = 0; i < st->displays.size(); ++i) {
     auto& d = st->displays[i];
-    if (!displayShown(*st, (int)i)) continue;  // empty frame hidden
+    if (!displayShown(*st, (int)i)) continue;  // primary frame hidden
     RECT r = zoneRect(mv, displayPlaneRect(d));
     bool sel = (int)i == st->selDisplay && !st->focusScreen;
-    frameRect(dc, r, sel ? kOrange : RGB(120, 110, 200), sel ? 2 : 1);
+    frameRect(dc, r, sel ? kOrange : RGB(64, 160, 255), 2);  // blue frame
     drawText(dc, d.name + L" · 物理 " + std::to_wstring(d.physW) + L"×" +
                      std::to_wstring(d.physH),
              {r.left, r.top - 20, r.right, r.top - 2},
-             RGB(150, 140, 230), 11);
+             RGB(100, 180, 255), 11);
     if (sel) drawHandles(dc, r, kOrange);
   }
   for (size_t i = 0; i < st->screens.size(); ++i) {
@@ -6339,7 +6463,9 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
                  std::to_wstring(d.rc.bottom - d.rc.top) +
                  (d.primary ? L"（主屏不推荐）" : L" 已激活"))
                          : L"无",
-             {orc.left + 6, orc.top, orc.right - 3, orc.bottom}, kText, 12);
+             {orc.left + 6, orc.top, orc.right - 24, orc.bottom}, kText, 12);
+    drawText(dc, L"▾", {orc.right - 24, orc.top, orc.right - 4, orc.bottom},
+             kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     drawParamRow(dc, st, px, py + 64, pw, L"位置 X", SF_DISP_X,
                  L"位置 Y", SF_DISP_Y);
     drawText(dc, L"分辨率", {px, py + 98, px + 74, py + 124}, kMuted, 12);
@@ -6406,7 +6532,14 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
   switch (msg) {
     case WM_PAINT: {
       PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-      paintScreenDlg(hwnd, dc);
+      RECT c; GetClientRect(hwnd, &c);
+      HDC mem = CreateCompatibleDC(dc);
+      HBITMAP bmp = CreateCompatibleBitmap(dc, std::max(1L, c.right),
+                                           std::max(1L, c.bottom));
+      HGDIOBJ ob = SelectObject(mem, bmp);
+      paintScreenDlg(hwnd, mem);  // double-buffered: no flicker
+      BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
+      SelectObject(mem, ob); DeleteObject(bmp); DeleteDC(mem);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -6611,6 +6744,10 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         RECT r{16, y, 216, y + 52};
         if (!pointIn(r, pt)) continue;
         if (pt.x > r.right - 30 && pt.y < r.top + 28) {
+          if (st->screens.size() <= 1) {
+            st->toast = L"至少留一块屏幕，舞台屏幕框在画布里显示。";
+            redraw(); return 0;
+          }
           st->screens.erase(st->screens.begin() + i);
           st->selScreen = std::max(
               0, std::min(st->selScreen, (int)st->screens.size() - 1));
@@ -6619,7 +6756,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         redraw(); return 0;
       }
-      // 显卡输出 field: cycle to next unbound output / 无
+      // 显卡输出 field: dropdown to pick the GPU output
       if (!st->focusScreen && st->selDisplay >= 0 &&
           st->selDisplay < (int)st->displays.size()) {
         int pw = L.mapParams.right - L.mapParams.left - 28;
@@ -6629,14 +6766,11 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         if (pointIn(orc, pt)) {
           auto& d = st->displays[st->selDisplay];
           auto mons = enumMonitors();
-          int cur = -1;
-          for (size_t i = 0; i < mons.size(); ++i)
-            if (d.bound && mons[i].rc.left == d.rc.left &&
-                mons[i].rc.top == d.rc.top) cur = (int)i;
-          bool doneCycle = false;
-          for (size_t k = 1; k <= mons.size(); ++k) {
-            size_t i = (cur + (int)k) % (mons.size() + 1);
-            if (i == mons.size()) { d.bound = false; doneCycle = true; break; }
+          std::vector<std::pair<UINT, std::wstring>> items;
+          items.push_back({900, std::wstring(d.bound ? L"无" : L"✓ 无")});
+          for (size_t i = 0; i < mons.size(); ++i) {
+            bool cur = d.bound && mons[i].rc.left == d.rc.left &&
+                       mons[i].rc.top == d.rc.top;
             std::vector<long> keys;
             for (auto& e : st->displays)
               keys.push_back(e.bound ? adou::scr::outputKey(
@@ -6646,17 +6780,38 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
                 mons[i].rc.left, mons[i].rc.top,
                 mons[i].rc.right - mons[i].rc.left,
                 mons[i].rc.bottom - mons[i].rc.top);
-            if (!adou::scr::bindingAvailable(keys.data(),
-                                             (int)keys.size(), key,
-                                             st->selDisplay)) {
-              st->toast = L"该输出已被其他显示器使用。";
-              continue;
-            }
-            d.rc = mons[i].rc; d.primary = mons[i].primary;
-            d.bound = true; doneCycle = true;
-            break;
+            bool taken = !adou::scr::bindingAvailable(
+                keys.data(), (int)keys.size(), key, st->selDisplay);
+            items.push_back({901 + (UINT)i,
+                std::wstring(cur ? L"✓ " : L"") + L"输出口 " +
+                std::to_wstring(i + 1) + L" · " +
+                std::to_wstring(mons[i].rc.right - mons[i].rc.left) +
+                L"×" + std::to_wstring(mons[i].rc.bottom - mons[i].rc.top) +
+                (mons[i].primary ? L"（主屏，不推荐）" : L"（扩展屏）") +
+                (taken ? L"（已被其他显示器使用）" : L"")});
           }
-          if (doneCycle) st->toast = L"";
+          int cmd = popupMenuAt(items, {orc.left, orc.bottom}, hwnd);
+          if (cmd == 900) { d.bound = false; st->toast = L""; }
+          else if (cmd >= 901 && cmd - 901 < (int)mons.size()) {
+            auto& m = mons[cmd - 901];
+            std::vector<long> keys;
+            for (auto& e : st->displays)
+              keys.push_back(e.bound ? adou::scr::outputKey(
+                  e.rc.left, e.rc.top, e.rc.right - e.rc.left,
+                  e.rc.bottom - e.rc.top) : -1);
+            long key = adou::scr::outputKey(
+                m.rc.left, m.rc.top, m.rc.right - m.rc.left,
+                m.rc.bottom - m.rc.top);
+            if (!adou::scr::bindingAvailable(keys.data(),
+                    (int)keys.size(), key, st->selDisplay))
+              st->toast = L"该输出已被其他显示器使用。";
+            else {
+              d.rc = m.rc; d.primary = m.primary; d.bound = true;
+              st->toast = m.primary
+                  ? L"这是主屏，不推荐输出；屏幕块叠上去也不会输出。"
+                  : L"";
+            }
+          }
           redraw(); return 0;
         }
       }
@@ -6865,6 +7020,16 @@ static void openScreenMgmt() {
   ScreenDlgState st;
   st.displays = g_displays;
   st.screens = g_screens;
+  if (st.screens.empty()) {  // stage screen must exist to map
+    ScreenCfg sc; sc.name = L"屏幕 1";
+    for (auto& d : st.displays)
+      if (!d.primary && d.bound) {
+        sc.mapRect = displayPlaneRect(d);
+        sc.stageRect = {0, 0, (double)d.physW, (double)d.physH};
+        break;
+      }
+    st.screens.push_back(sc);
+  }
   st.selScreen = g_screens.empty() ? -1 : 0;
   g_sdlg = &st;
   RECT rc; GetWindowRect(g_main, &rc);
@@ -7072,16 +7237,14 @@ static int runSelftest() {
             g_uiFontPct >= 85 && g_uiFontPct <= 130,
         "ui font size scales 85/100/115/130");
     {
-      Rect maps[1] = {{2560, 0, 1920, 1080}};
-      check(!adou::scr::displayShownInMap({0, 0, 2560, 1600}, maps, 1,
-                                          true, false),
-            "empty display frame hidden in mapping zone");
-      check(adou::scr::displayShownInMap({2560, 0, 1920, 1080}, maps, 1,
-                                         true, false),
-            "display with screen mapped is shown");
-      check(adou::scr::displayShownInMap({0, 0, 2560, 1600}, maps, 1,
-                                         true, true),
-            "eye toggle brings empty display frame back");
+      check(!adou::scr::displayShownInMap(true, true, false),
+            "primary display frame hidden");
+      check(adou::scr::displayShownInMap(false, true, false),
+            "non-primary display frame shown even when empty");
+      check(adou::scr::displayShownInMap(true, true, true),
+            "eye toggle brings primary frame back");
+      check(g_layoutMode >= 0 && g_layoutMode <= 3,
+            "module layout mode valid");
       Rect stg[1] = {{-480, 25, 1920, 1080}};
       auto sh = adou::scr::stageOriginShift(stg, 1);
       check(sh.x == 480 && sh.y == -25,

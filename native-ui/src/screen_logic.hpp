@@ -81,19 +81,15 @@ inline int dimAlpha(int dim) {
   return dim * 255 / 100;
 }
 
-// A display frame is drawn in the mapping zone only when a screen
-// block overlaps it, or the user forced it on with the eye toggle.
-// Empty displays (no screen mapped) stay hidden by default
-// (Zhang 2026-12-30: 显示器1空框可以不显示).
-inline bool displayShownInMap(const Rect& plane, const Rect* screens,
-                              int count, bool visible, bool forceShow) {
+// Only the primary display frame is hidden in the mapping zone
+// (Zhang 2026-12-30: 显示器框恢复蓝色框框，只是主屏幕不显示、
+// 也不推荐使用); every other display frame shows, empty or not.
+// The eye toggle can force the primary frame back on.
+inline bool displayShownInMap(bool primary, bool visible,
+                              bool forceShow) {
   if (!visible) return false;
   if (forceShow) return true;
-  for (int i = 0; i < count; ++i) {
-    Rect in = intersectRect(plane, screens[i]);
-    if (in.width > 0 && in.height > 0) return true;
-  }
-  return false;
+  return !primary;
 }
 // Stage origin is always 0,0: shift every stage rect so the union
 // starts at the origin, preserving relative layout. Fixes the
