@@ -26,3 +26,9 @@ for line in out.splitlines():
         msg = line.replace("%", "%25")
         print("::error::" + msg[:900])
 print("::error::diag exit=" + str(r.returncode))
+try:
+    root = os.path.join(os.path.dirname(__file__), "..", "..", "selftest.log")
+    with open(root, "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(out)
+except Exception as e:
+    print(e)
