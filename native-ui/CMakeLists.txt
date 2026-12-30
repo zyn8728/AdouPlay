@@ -4,7 +4,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(AdouPlay WIN32 src/main.cpp src/thumb_codec.cpp src/rot_output.cpp)
-target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 if(MSVC)
   target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1)
 else()
