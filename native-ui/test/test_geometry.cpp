@@ -118,6 +118,23 @@ int main() {
     auto u = adou::scr::unionRect({0, 0, 1920, 1080}, {1920, 0, 960, 1080});
     check(eq(u, 0, 0, 2880, 1080), "stage union covers all screens");
   }
+  // screen block vs display overlap (Zhang 2026-12-30)
+  {
+    auto none = adou::scr::intersectRect({2589, 1118, 1920, 1080},
+                                         {2560, 0, 1920, 1080});
+    check(none.width <= 0 || none.height <= 0,
+          "screen below display does not overlap, no output");
+    auto part = adou::scr::intersectRect({960, 540, 1920, 1080},
+                                         {0, 0, 1920, 1080});
+    check(eq(part, 960, 540, 960, 540), "partial overlap intersects");
+    auto src = adou::scr::overlapStageSrc({960, 540, 1920, 1080}, part,
+                                          {0, 0, 1920, 1080});
+    check(eq(src, 0, 0, 960, 540),
+          "partial overlap outputs only overlapping stage part");
+    check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
+              adou::scr::dimAlpha(100) == 255,
+          "outside-frame dim 0/50/100");
+  }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }

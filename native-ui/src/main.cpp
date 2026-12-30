@@ -348,6 +348,8 @@ struct Layer {
   int endAction = EA_LOOP, jumpPreset = -1;
   double dwellSec = 5, shownTick = 0;
   int playMode = 0;  // 0正常 1循环 2播完定格
+  int volume = 80, prevVolume = 80;  // per-layer, independently set
+  bool volumeTouched = false;
   double adj[17] = {};
   double savedPos = 0;
   bool endFired = false;
@@ -375,6 +377,7 @@ struct Preset {
     int endAction = EA_LOOP, jumpPreset = -1;
     double dwellSec = 5;
     int playMode = 0;
+    int volume = 80;
     double adj[17] = {};
   };
   std::vector<Item> items;
@@ -406,6 +409,7 @@ struct OutputLayer {
   double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
   bool alphaChannel = false, keepRatio = false;
   double adj[17] = {};
+  int volume = 80;
   std::unique_ptr<Gdiplus::Image> img;
   HWND child = nullptr;
   std::unique_ptr<Mpv> mpv;
@@ -429,7 +433,9 @@ static int g_presetSlotW = 208;
 static bool g_blackout = false;
 static void logOp(const std::wstring& msg);
 static int g_fadeMs = 500, g_fadeTarget = -1;
-static int g_rightWAdj = 0, g_presetHAdj = 0;  // splitter drags   // 调整大小 80..600, persisted in project
+static int g_rightWAdj = 0, g_presetHAdj = 0;
+static int g_dimOutside = 50;  // canvas outside screen frame: 0..100
+static bool g_editSelectAll = false, g_caretOn = true;  // splitter drags   // 调整大小 80..600, persisted in project
 static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
 static double g_canvasZoom = 1.0, g_canvasPanX = 0, g_canvasPanY = 0;
 static bool g_handTool = false;
@@ -448,9 +454,20 @@ static int g_stageW = 1920, g_stageH = 1080;
 struct Thumb {
   HTHUMBNAIL h = nullptr;
   HWND dest = nullptr;
-  int kind = 0;  // 0 canvas layer 1 monitor 2 output whole 3 clone output
+  int kind = 0;  // 0 canvas in-frame 2 output 3 clone out 4 extra out
+                 // 5 canvas outside-frame strip (dimmed)
   int layerId = -1;
+  int sub = 0;
 };
+// screen index -> stage sub-rect actually output (overlap portion)
+static std::vector<std::pair<int, Rect>> g_outputSrc;
+static std::vector<int> g_extraScreenIdx;
+static int g_firstOutScreen = 0;
+static bool outputSrcRectFwd(int i, Rect& r) {
+  for (auto& kv : g_outputSrc)
+    if (kv.first == i) { r = kv.second; return true; }
+  return false;
+}
 static std::vector<Thumb> g_thumbs;
 static bool g_dirty = false;
 static std::wstring g_clipPath;
@@ -569,31 +586,16 @@ static Layout layoutOf(HWND hwnd) {
   int rightW = std::max(360, std::min(640, (int)(W * 0.29) + g_rightWAdj));
   int leftW = W - rightW - 16;
   L.canvas = {8, midY + 6, 8 + leftW, midY + midH - 6};
-  int rows = std::min(videoLayerCount(), 4);
-  int transportH = rows ? rows * 46 + 10 : 0;
-  L.transport = {L.canvas.left + 8, L.canvas.bottom - transportH,
-                 L.canvas.right - 8, L.canvas.bottom - 6};
+  // No 回看 (Zhang 2026-12-30): canvas grows, params take the whole
+  // right column, progress rows live at the top of params.
+  L.transport = {0, 0, 0, 0};
   L.canvasPic = {L.canvas.left + 8, L.canvas.top + 30,
-                 L.canvas.right - 8, L.transport.top - 4};
+                 L.canvas.right - 8, L.canvas.bottom - 8};
   int rx = L.canvas.right + 8;
-  L.monitor = {rx, midY + 6, W - 8, 0};
-  int picW = W - 8 - rx - 20;
-  int picH = picW * 9 / 16;
-  L.monitorPic = {rx + 10, L.monitor.top + 28, rx + 10 + picW,
-                  L.monitor.top + 28 + picH};
-  L.monitor.bottom = L.monitorPic.bottom + 8;
-  int miniH = rows ? rows * 20 + 6 : 0;
-  L.miniProgress = {rx, L.monitor.bottom + 4, W - 8,
-                    L.monitor.bottom + 4 + miniH};
-  L.params = {rx, L.miniProgress.bottom + 6, W - 8, midY + midH - 6};
-  if (rows) {
-    // first transport row: pause btn + bar + time + volume pill
-    RECT row{L.transport.left, L.transport.top + 4, L.transport.right,
-             L.transport.top + 44};
-    L.progress = {row.left + 44, row.top + 4, row.right - 300,
-                  row.bottom - 4};
-    L.volume = {row.right - 190, row.top + 4, row.right, row.bottom - 4};
-  }
+  L.monitor = {0, 0, 0, 0};
+  L.monitorPic = {0, 0, 0, 0};
+  L.miniProgress = {0, 0, 0, 0};
+  L.params = {rx, midY + 6, W - 8, midY + midH - 6};
   // fit stage into canvas picture area (manual zoom/pan on top)
   double aw = L.canvasPic.right - L.canvasPic.left - 16;
   double ah = L.canvasPic.bottom - L.canvasPic.top - 16;
@@ -607,6 +609,13 @@ static Layout layoutOf(HWND hwnd) {
          g_canvasPanY;
   return L;
 }
+// 框外变暗 slider at canvas top-right (default 50)
+static RECT dimSliderRect(const Layout& L) {
+  return {L.canvas.right - 196, L.canvas.top + 4, L.canvas.right - 44,
+          L.canvas.top + 28};
+}
+struct ProgressRow { RECT row{}, pb{}, bar{}, vol{}; int layerId = -1; };
+static std::vector<ProgressRow> g_progressRows;
 static POINT toClient(const Layout& L, double x, double y) {
   return {(LONG)std::round(L.ox + x * L.scale),
           (LONG)std::round(L.oy + y * L.scale)};
@@ -666,10 +675,13 @@ static Layer* layerById(int id);
 static void refreshOutputMirror();
 static void syncOutputPositions();
 static void ensureOutputAuto(const wchar_t* why);
+static void refreshVolumes();
+static void setLayerVolume(Layer*, int);
 static void initScreenModel();
 struct ScreenCfgFwd;
 static bool screenOutputRect(RECT& out, std::wstring& target);
-static bool screenOutputRectFor(int i, RECT& out, std::wstring& target);
+static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
+                                Rect* srcStage = nullptr);
 static int screenCountFwd();
 static bool screenStageRectFwd(int i, Rect& r);
 static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd();
@@ -709,7 +721,7 @@ static void startLayerMpv(Layer* l) {
   if (l->continueProgress)
     for (auto& kv : g_savedPos)
       if (kv.first == l->path) startAt = kv.second;
-  if (!l->mpv->start(l->child, l->path, g_volume, startAt))
+  if (!l->mpv->start(l->child, l->path, l->volume, startAt))
     setStatus(L"MPV 启动失败：" + fileNameOf(l->path) +
               L"（检查 mpv\\mpv.exe 是否在软件目录）");
   else if (g_paused) l->mpv->setPaused(true);
@@ -730,12 +742,16 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
   g_selected = (int)g_layers.size() - 1;
   syncLayerChildren();
   startLayerMpv(raw);
+  refreshVolumes();
   setStatus(L"已添加 " + fileNameOf(path) +
             (drop.snapped == "screen" ? L"（铺满屏幕框）"
                                       : L"（落在鼠标位置）"));
   if (g_realtime) {
     ensureOutputAuto(L"add media");
-    refreshOutputMirror();
+    // Image/widget: stage repaint only. Rebuilding mirrors here
+    // re-registered every thumbnail and the picture flashed.
+    if (raw->video) refreshOutputMirror();
+    else if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
   }
   InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -780,6 +796,7 @@ static void loadItems(const std::vector<Preset::Item>& items) {
     l->cropR = it.cropR; l->trimIn = it.trimIn; l->trimOut = it.trimOut;
     l->endAction = it.endAction; l->jumpPreset = it.jumpPreset;
     l->dwellSec = it.dwellSec; l->playMode = it.playMode;
+    l->volume = it.volume; l->prevVolume = it.volume ? it.volume : 80;
     for (int k = 0; k < 17; ++k) l->adj[k] = it.adj[k];
     if (it.widget) { l->video = l->image = l->audio = false; }
     ids.push_back(l->id);
@@ -799,6 +816,7 @@ static void loadItems(const std::vector<Preset::Item>& items) {
   }
   syncLayerChildren();
   for (auto& l : g_layers) startLayerMpv(l.get());
+  refreshVolumes();
   g_selected = g_layers.empty() ? -1 : 0;
   if (g_realtime) {
     ensureOutputAuto(L"load items");
@@ -828,6 +846,8 @@ static void savePreset() {
     it.cropR = l->cropR; it.trimIn = l->trimIn; it.trimOut = l->trimOut;
     it.endAction = l->endAction; it.jumpPreset = l->jumpPreset;
     it.dwellSec = l->dwellSec; it.playMode = l->playMode;
+  it.volume = l->volume;
+    it.volume = l->volume;
     for (int k = 0; k < 17; ++k) it.adj[k] = l->adj[k];
     if (l->cloneOfId >= 0)
       for (size_t j = 0; j < g_layers.size(); ++j)
@@ -885,7 +905,10 @@ static void placeStage() {
   if (!g_stage || !g_main) return;
   RECT rc;
   if (g_outputOn && g_output) GetWindowRect(g_output, &rc);
-  else GetWindowRect(g_main, &rc);
+  else {
+    GetWindowRect(g_main, &rc);
+    InflateRect(&rc, -4, -4);  // never peek out around the main window
+  }
   g_stageW = std::max(320, (int)(rc.right - rc.left));
   g_stageH = std::max(180, (int)(rc.bottom - rc.top));
   SetWindowPos(g_stage, HWND_BOTTOM, rc.left, rc.top, g_stageW, g_stageH,
@@ -915,26 +938,50 @@ static void addThumb(HWND dest, int kind, int layerId) {
               std::to_string(kind));
     return;
   }
-  g_thumbs.push_back({h, dest, kind, layerId});
+  g_thumbs.push_back({h, dest, kind, layerId, 0});
 }
 // Rebuild all mirrors. Registration order decides stacking inside a
 // destination: output whole first, clones above it; canvas layers in
 // layer order, 回看 last (different area).
 static void rebuildThumbs() {
-  clearThumbs();
   if (!g_stage || g_screenshotMode) return;
+  // Desired mirror set; if unchanged, keep existing thumbnails.
+  // Re-registering on every add made the picture flash (2026-12-30).
+  struct Want { HWND dest; int kind; int layerId; int sub; };
+  std::vector<Want> want;
   if (g_outputOn && g_output) {
-    addThumb(g_output, 2, -1);
+    want.push_back({g_output, 2, -1, 0});
     for (size_t i = 0; i < g_extraOutputs.size(); ++i)
-      addThumb(g_extraOutputs[i], 4, (int)i + 1);
+      want.push_back({g_extraOutputs[i], 4,
+                        i < g_extraScreenIdx.size() ? g_extraScreenIdx[i]
+                                                    : (int)i + 1, 0});
     if (g_realtime)
       for (auto& l : g_layers)
-        if (l->video && l->cloneOfId >= 0) addThumb(g_output, 3, l->id);
+        if (l->video && l->cloneOfId >= 0)
+          want.push_back({g_output, 3, l->id, 0});
   }
   if (g_realtime)
     for (auto& l : g_layers)
-      if (l->video) addThumb(g_main, 0, l->id);
-  if (g_outputOn) addThumb(g_main, 1, -1);
+      if (l->video) {
+        want.push_back({g_main, 0, l->id, 0});
+        if (g_dimOutside > 0 && g_dimOutside < 100)
+          for (int k = 0; k < 4; ++k)
+            want.push_back({g_main, 5, l->id, k});
+      }
+  bool same = want.size() == g_thumbs.size();
+  if (same)
+    for (size_t i = 0; i < want.size(); ++i)
+      if (want[i].dest != g_thumbs[i].dest ||
+          want[i].kind != g_thumbs[i].kind ||
+          want[i].layerId != g_thumbs[i].layerId ||
+          want[i].sub != g_thumbs[i].sub) { same = false; break; }
+  if (!same) {
+    clearThumbs();
+    for (auto& w : want) {
+      addThumb(w.dest, w.kind, w.layerId);
+      if (!g_thumbs.empty()) g_thumbs.back().sub = w.sub;
+    }
+  }
   updateThumbs();
 }
 static Layer* layerByIdFwd(int id);
@@ -944,7 +991,8 @@ static void updateThumbs() {
   for (auto& t : g_thumbs) {
     RECT dest{}, src{0, 0, g_stageW, g_stageH};
     bool vis = true;
-    if (t.kind == 0) {  // canvas layer mirror, clipped to canvas area
+    int opacity = 255;
+    if (t.kind == 0 || t.kind == 5) {  // canvas layer mirror
       Layer* l = layerByIdFwd(t.layerId);
       if (!l || l->missing) { vis = false; }
       else {
@@ -954,10 +1002,36 @@ static void updateThumbs() {
           src = stageMapRect(shown->rect);
           RECT r = layerClientRect(L, l->rect);
           dest = {r.left + 3, r.top + 3, r.right - 3, r.bottom - 3};
-          RECT clip;
-          if (!IntersectRect(&clip, &dest, &L.canvasPic)) vis = false;
-          else if (clip.left != dest.left || clip.top != dest.top ||
-                   clip.right != dest.right || clip.bottom != dest.bottom) {
+          // clip: in-frame part full bright; outside strips dimmed
+          POINT fa = toClient(L, kStage.x, kStage.y);
+          POINT fb = toClient(L, kStage.x + kStage.width,
+                              kStage.y + kStage.height);
+          RECT frame{fa.x, fa.y, fb.x, fb.y};
+          RECT area;
+          if (!IntersectRect(&area, &dest, &L.canvasPic)) vis = false;
+          RECT clip = area;
+          if (vis && g_dimOutside > 0) {
+            RECT in;
+            bool hasIn = IntersectRect(&in, &area, &frame);
+            if (t.kind == 0) {
+              if (!hasIn) vis = false; else clip = in;
+            } else {
+              opacity = 255 - adou::scr::dimAlpha(g_dimOutside);
+              if (!hasIn) clip = (t.sub == 0) ? area : RECT{0,0,0,0};
+              else if (t.sub == 0)
+                clip = {area.left, area.top, area.right, in.top};
+              else if (t.sub == 1)
+                clip = {area.left, in.bottom, area.right, area.bottom};
+              else if (t.sub == 2)
+                clip = {area.left, in.top, in.left, in.bottom};
+              else
+                clip = {in.right, in.top, area.right, in.bottom};
+              if (clip.right <= clip.left || clip.bottom <= clip.top)
+                vis = false;
+            }
+          }
+          if (vis && (clip.left != dest.left || clip.top != dest.top ||
+                   clip.right != dest.right || clip.bottom != dest.bottom)) {
             double dw = std::max(1L, dest.right - dest.left);
             double dh = std::max(1L, dest.bottom - dest.top);
             double sw = src.right - src.left, sh = src.bottom - src.top;
@@ -971,21 +1045,21 @@ static void updateThumbs() {
           }
         }
       }
-    } else if (t.kind == 1) {  // 回看 whole stage
-      dest = L.monitorPic;
-      vis = g_outputOn;
-    } else if (t.kind == 2) {  // screen 1 portion of the stage
+    } else if (t.kind == 2) {  // screen 1 overlapping portion
       if (g_output) GetClientRect(g_output, &dest);
       Rect sr;
-      if (screenStageRectFwd(0, sr)) src = stageMapRect(sr);
-      vis = g_outputOn && g_output && !g_blackout;
+      if (outputSrcRectFwd(g_firstOutScreen, sr)) src = stageMapRect(sr);
+      else vis = false;
+      vis = vis && g_outputOn && g_output && !g_blackout;
     } else if (t.kind == 4) {  // screens 2..n, own window each
       Rect sr;
-      if (t.layerId - 1 < (int)g_extraOutputs.size() &&
-          g_extraOutputs[t.layerId - 1])
-        GetClientRect(g_extraOutputs[t.layerId - 1], &dest);
-      if (screenStageRectFwd(t.layerId, sr)) src = stageMapRect(sr);
-      vis = g_outputOn && !g_blackout && dest.right > dest.left;
+      for (size_t ei = 0; ei < g_extraOutputs.size(); ++ei)
+        if (ei < g_extraScreenIdx.size() &&
+            g_extraScreenIdx[ei] == t.layerId)
+          GetClientRect(g_extraOutputs[ei], &dest);
+      if (outputSrcRectFwd(t.layerId, sr)) src = stageMapRect(sr);
+      else vis = false;
+      vis = vis && g_outputOn && !g_blackout && dest.right > dest.left;
     } else if (t.kind == 3) {  // clone on extended screen
       Layer* l = layerByIdFwd(t.layerId);
       Layer* shown = l ? layerByIdFwd(l->cloneOfId) : nullptr;
@@ -1001,7 +1075,7 @@ static void updateThumbs() {
                     DWM_TNP_SOURCECLIENTAREAONLY;
     props.rcDestination = dest;
     props.rcSource = src;
-    props.opacity = 255;
+    props.opacity = (BYTE)opacity;
     props.fVisible = vis && dest.right > dest.left &&
                      dest.bottom > dest.top;
     props.fSourceClientAreaOnly = TRUE;
@@ -1046,15 +1120,31 @@ static void setOutput(bool on, bool manual) {
             L"AdouPlay 输出", MB_OK | MB_ICONWARNING);
       return;
     }
-    RECT rc = mons[idx].rc;
-    std::wstring mappedTarget;
-    RECT mappedRc;
     initScreenModel();
-    if (screenOutputRect(mappedRc, mappedTarget)) rc = mappedRc;
-    g_outputTarget = mappedTarget.empty()
-        ? mons[idx].name + L" " + std::to_wstring(rc.right - rc.left) +
-              L"×" + std::to_wstring(rc.bottom - rc.top)
-        : mappedTarget;
+    // Output only where the screen block overlaps a display; no
+    // overlap = no output (was: fell back to extended fullscreen).
+    g_outputSrc.clear();
+    RECT rc; std::wstring mappedTarget; Rect src0;
+    int firstScreen = -1;
+    for (int i = 0; i < screenCountFwd(); ++i) {
+      RECT r2; std::wstring t2; Rect s2;
+      if (screenOutputRectFor(i, r2, t2, &s2)) {
+        g_outputSrc.push_back({i, s2});
+        if (firstScreen < 0) { firstScreen = i; rc = r2; mappedTarget = t2; }
+      }
+    }
+    if (firstScreen < 0) {
+      setStatus(L"屏幕块没有叠在显示器上，不输出（去屏幕管理把块拖到显示器上）");
+      logOutput("open output refused: screen block overlaps no display");
+      if (manual)
+        MessageBoxW(g_main,
+            L"屏幕块没有叠在任何显示器上，所以不输出。\n"
+            L"去屏幕管理把屏幕块拖到显示器上再打开输出。",
+            L"AdouPlay 输出", MB_OK | MB_ICONWARNING);
+      return;
+    }
+    g_outputTarget = mappedTarget;
+    g_firstOutScreen = firstScreen;
     g_output = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         kOutputClass, L"AdouPlay 输出",
         WS_POPUP, rc.left, rc.top, rc.right - rc.left,
@@ -1080,7 +1170,9 @@ static void setOutput(bool on, bool manual) {
     if (manual) g_outputUserClosed = false;
     // one output window per additional screen (same single decode,
     // DWM mirror cropped to that screen's stage portion)
-    for (int i = 1; i < screenCountFwd(); ++i) {
+    g_extraScreenIdx.clear();
+    for (int i = 0; i < screenCountFwd(); ++i) {
+      if (i == firstScreen) continue;
       RECT erc; std::wstring etarget;
       if (!screenOutputRectFor(i, erc, etarget)) continue;
       HWND ew = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -1093,6 +1185,7 @@ static void setOutput(bool on, bool manual) {
                      erc.right - erc.left, erc.bottom - erc.top,
                      SWP_SHOWWINDOW);
         g_extraOutputs.push_back(ew);
+        g_extraScreenIdx.push_back(i);
         logOutput("extra output window " + rectStr(erc) + " target " +
                   toUtf8(etarget));
       }
@@ -1345,13 +1438,13 @@ static std::string itemJson(const Preset::Item& it) {
       ",\"cloneOf\":%d,\"locked\":%d,\"keepRatio\":%d,\"cont\":%d"
       ",\"alphaCh\":%d,\"rot\":%d,\"cropT\":%.0f,\"cropB\":%.0f"
       ",\"cropL\":%.0f,\"cropR\":%.0f,\"trimIn\":%.2f,\"trimOut\":%.2f"
-      ",\"end\":%d,\"jump\":%d,\"dwell\":%.1f,\"playMode\":%d,\"adj\":[",
+      ",\"end\":%d,\"jump\":%d,\"dwell\":%.1f,\"playMode\":%d,\"lvol\":%d,\"adj\":[",
       it.rect.x, it.rect.y, it.rect.width, it.rect.height,
       it.widget ? 1 : 0, it.widgetType, it.widgetDur, it.fontSize,
       it.colorIdx, it.cloneOf, it.locked ? 1 : 0, it.keepRatio ? 1 : 0,
       it.continueProgress ? 1 : 0, it.alphaChannel ? 1 : 0, it.rotation,
       it.cropT, it.cropB, it.cropL, it.cropR, it.trimIn, it.trimOut,
-      it.endAction, it.jumpPreset, it.dwellSec, it.playMode);
+      it.endAction, it.jumpPreset, it.dwellSec, it.playMode, it.volume);
   std::string out = "{\"path\":\"" + jsonEscape(toUtf8(it.path)) +
                     "\",\"text\":\"" + jsonEscape(toUtf8(it.text)) +
                     "\"" + b;
@@ -1386,7 +1479,10 @@ static std::string projectJson() {
     if (i) s += ",";
     s += "\"" + jsonEscape(toUtf8(g_groups[i])) + "\"";
   }
-  s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) + ",\n";
+  s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) +
+       ",\"rightWAdj\":" + std::to_string(g_rightWAdj) +
+       ",\"presetHAdj\":" + std::to_string(g_presetHAdj) +
+       ",\"dimOutside\":" + std::to_string(g_dimOutside) + ",\n";
   s += "\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
        ",\"h\":" + std::to_string((int)kStage.height) + "},\n";
   s += screenModelJson();
@@ -1468,6 +1564,7 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
                       ? -1 : (int)num("\"jump\":");
   it.dwellSec = num("\"dwell\":") ? num("\"dwell\":") : 5;
   it.playMode = (int)num("\"playMode\":");
+  { double lv = num("\"lvol\":"); it.volume = lv ? (int)lv : 80; }
   {
     size_t ap = line.find("\"adj\":[");
     if (ap != std::string::npos) {
@@ -1502,6 +1599,15 @@ static bool parseProject(const std::string& s) {
       int v = std::atoi(s.c_str() + pos + 14);
       if (v >= 80 && v <= 600) g_presetSlotW = v;
     }
+    auto adjNum = [&](const char* key, int lo, int hi, int& dst) {
+      size_t q = s.find(key);
+      if (q != std::string::npos)
+        dst = std::max(lo, std::min(hi, std::atoi(s.c_str() + q +
+                                                  std::strlen(key))));
+    };
+    adjNum("\"rightWAdj\":", -200, 320, g_rightWAdj);
+    adjNum("\"presetHAdj\":", -140, 260, g_presetHAdj);
+    adjNum("\"dimOutside\":", 0, 100, g_dimOutside);
   }
   loadScreenModelLines(s);
   std::vector<Preset::Item> layers;
@@ -1814,10 +1920,32 @@ static std::wstring fmtNum(double v, int dec = 0) {
   else std::swprintf(b, 64, L"%.0f", v);
   return b;
 }
+// Editing value with visible caret / select-all highlight so the
+// user can see which field is being edited (Zhang 2026-12-30).
+static void drawEditValue(HDC dc, const std::wstring& text, RECT rc,
+                          bool editing, COLORREF c, int px = 12) {
+  if (editing && g_editSelectAll && !text.empty()) {
+    SIZE sz{};
+    HFONT f = font(px, false);
+    HGDIOBJ of = SelectObject(dc, f);
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    int hw = std::min((long)sz.cx + 6, rc.right - rc.left - 4);
+    roundRect(dc, {rc.right - hw - 2, rc.top + 3, rc.right - 2,
+                   rc.bottom - 3}, 4, RGB(120, 72, 10), RGB(120, 72, 10), 1);
+  }
+  drawText(dc, text, rc, c, px, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  if (editing && g_caretOn)
+    fillRect(dc, {rc.right - 3, rc.top + 4, rc.right - 1, rc.bottom - 4},
+             RGB(255, 255, 255));
+}
 static Layer* selLayer() {
   return (g_selected >= 0 && g_selected < (int)g_layers.size())
              ? g_layers[g_selected].get() : nullptr;
 }
+static std::vector<Layer*> videoLayers();
+static std::wstring fmtClock(double);
 static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   // v0.20.13 metrics (renderer styles.css final overrides): label 64px,
   // row 26px pitch 31, capsule fields #2c2c2e radius 999, switches
@@ -1860,9 +1988,9 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
               editing ? 2 : 1);
     drawText(dc, tag, {rc.left + 6, rc.top, rc.left + 22, rc.bottom},
              kHint, 11);
-    drawText(dc, editing ? g_editBuf : fmtNum(v, dec),
-             {rc.left + 20, rc.top, rc.right - 6, rc.bottom}, kLabel, 12,
-             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    drawEditValue(dc, editing ? g_editBuf : fmtNum(v, dec),
+                  {rc.left + 20, rc.top, rc.right - 6, rc.bottom},
+                  editing, kLabel);
     g_fields.push_back({rc, id});
   };
   auto switchAt = [&](const std::string& id, bool on, int sx, int sw,
@@ -1897,6 +2025,80 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   drawText(dc, L"参数设置", {x, y, x + w, y + 20}, kOrange, 13,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
   y += 26;
+  // Progress rows inside params, above 媒体名称 (Zhang 2026-12-30):
+  // one row per video, own pause / seek bar / time / volume.
+  g_progressRows.clear();
+  {
+    auto vids = videoLayers();
+    for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
+      Layer* m = vids[vi];
+      RECT row{x, y, x + w, y + 40};
+      roundRect(dc, row, 8, RGB(30, 30, 30), kLine, 1);
+      RECT pb{row.left + 4, row.top + 5, row.left + 34, row.bottom - 5};
+      HBRUSH br = CreateSolidBrush(RGB(240, 240, 240));
+      HGDIOBJ ob = SelectObject(dc, br);
+      HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+      Ellipse(dc, pb.left, pb.top, pb.right, pb.bottom);
+      SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(br);
+      bool paused = m->mpv ? m->mpv->paused.load() : g_paused;
+      if (g_screenshotMode) paused = false;
+      drawIcon(dc, paused ? IC_PLAY : IC_PAUSE, (pb.left + pb.right) / 2,
+               (pb.top + pb.bottom) / 2, RGB(30, 30, 30));
+      double pos = m->mpv ? m->mpv->timePos.load() : 0;
+      double dur = m->mpv ? m->mpv->duration.load() : 0;
+      if (g_screenshotMode) { pos = 7; dur = 75; }
+      double trimDur = (m->trimOut > 0 ? m->trimOut : dur) - m->trimIn;
+      double trimPos = std::max(0.0, pos - m->trimIn);
+      RECT vol{row.right - 104, row.top + 6, row.right - 4, row.bottom - 6};
+      RECT bar{row.left + 40, row.top + 6, vol.left - 86, row.bottom - 6};
+      roundRect(dc, bar, 6, RGB(58, 58, 64), kLine, 1);
+      if (trimDur > 0) {
+        int fw = (int)((bar.right - bar.left) *
+                       std::max(0.0, std::min(1.0, trimPos / trimDur)));
+        if (fw > 4) {
+          roundRect(dc, {bar.left, bar.top, bar.left + fw, bar.bottom}, 6,
+                    kGreen, kGreen, 1);
+          fillRect(dc, {bar.left + fw - 2, bar.top + 2, bar.left + fw,
+                        bar.bottom - 2}, RGB(255, 255, 255));
+        }
+      }
+      drawText(dc, fileNameOf(m->path),
+               {bar.left + 8, bar.top, bar.right - 4, bar.bottom},
+               RGB(255, 255, 255), 12);
+      double left = std::max(0.0, trimDur - trimPos);
+      COLORREF cc = left <= 10 ? RGB(255, 80, 80)
+                    : left <= 60 ? RGB(255, 210, 0) : kModeGreen;
+      drawText(dc, fmtClock(trimPos) + L"/" + fmtClock(trimDur),
+               {bar.right + 4, row.top + 2, vol.left - 2, row.top + 20},
+               kText, 11, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+      drawText(dc, L"-" + fmtClock(left),
+               {bar.right + 4, row.top + 19, vol.left - 2, row.bottom - 2},
+               cc, 11, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+      pill(dc, vol, RGB(58, 58, 64));
+      int vw2 = (vol.right - vol.left) * m->volume / 100;
+      if (vw2 > 8) {
+        int sv = SaveDC(dc);
+        HRGN rgn = CreateRoundRectRgn(vol.left, vol.top, vol.right + 1,
+                                      vol.bottom + 1, 28, 28);
+        SelectClipRgn(dc, rgn);
+        for (int i = 0; i < 8; ++i)
+          fillRect(dc, {vol.left + vw2 * i / 8, vol.top,
+                        vol.left + vw2 * (i + 1) / 8 + 1, vol.bottom},
+                   RGB(240 - i * 4, 140 + i * 10, 26));
+        RestoreDC(dc, sv);
+        DeleteObject(rgn);
+      }
+      drawIcon(dc, m->volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 15,
+               (vol.top + vol.bottom) / 2, RGB(255, 255, 255));
+      drawText(dc, m->volume == 0 ? L"静音" : std::to_wstring(m->volume),
+               {vol.right - 42, vol.top, vol.right - 8, vol.bottom},
+               RGB(255, 255, 255), 12,
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+      g_progressRows.push_back({row, pb, bar, vol, m->id});
+      y += 46;
+    }
+    if (!vids.empty()) divider();
+  }
   Layer* l = selLayer();
   auto nameKeyEnd = [&](const std::wstring& name, bool missing,
                         const std::wstring& key, const std::wstring& endVal,
@@ -1975,7 +2177,7 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   label(L"音量");
   RECT vol{fx, y, fx + fw, y + 27};
   pill(dc, vol, RGB(58, 58, 60));
-  int vw = (vol.right - vol.left) * g_volume / 100;
+  int vw = (vol.right - vol.left) * l->volume / 100;
   if (vw > 10) {
     int save2 = SaveDC(dc);
     HRGN rgn = CreateRoundRectRgn(vol.left, vol.top, vol.right + 1,
@@ -1990,9 +2192,9 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     RestoreDC(dc, save2);
     DeleteObject(rgn);
   }
-  drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 17,
+  drawIcon(dc, l->volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 17,
            y + 13, RGB(255, 255, 255));
-  drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
+  drawText(dc, l->volume == 0 ? L"静音" : std::to_wstring(l->volume),
            {vol.right - 48, vol.top, vol.right - 12, vol.bottom},
            RGB(255, 255, 255), 12,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE, true);
@@ -2026,9 +2228,9 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     bool editing = g_editId == "rotation";
     roundRect(dc, rc, 9, kCapsule, editing ? kOrange : kCapsule,
               editing ? 2 : 1);
-    drawText(dc, editing ? g_editBuf : fmtNum(l->rotation),
-             {rc.left + 4, rc.top, rc.right - 4, rc.bottom}, kLabel, 12,
-             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    drawEditValue(dc, editing ? g_editBuf : fmtNum(l->rotation),
+                  {rc.left + 4, rc.top, rc.right - 4, rc.bottom},
+                  editing, kLabel);
     g_fields.push_back({rc, "rotation"});
     drawText(dc, L"°", {rc.right, y, rc.right + 12, y + kRowH}, kLabel, 12);
     if (dwellW)
@@ -2135,7 +2337,10 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
       RECT rc{ix, y, ix + 86, y + kRowH};
       bool editing = g_editId == id;
       capsule(rc, editing);
-      drawText(dc, editing ? g_editBuf : fmtNum(v, 2),
+      drawEditValue(dc, editing ? g_editBuf : fmtNum(v, 2),
+                  {rc.left, rc.top, rc.right - 6, rc.bottom}, editing,
+                  kLabel);
+    if (false) drawText(dc, L"",
                {rc.left, rc.top, rc.right, rc.bottom}, kLabel, 12,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
       g_fields.push_back({rc, id});
@@ -2334,9 +2539,15 @@ static void paintMain(HWND hwnd, HDC dc) {
       RECT f{b.rc.left + 62, 6, b.rc.right, 30};
       pill(dc, f, RGB(58, 58, 64));
       bool editing = g_editId == (b.id == 20 ? "bright" : "contrast");
-      drawText(dc, editing ? g_editBuf : std::to_wstring(val),
-               {f.left + 8, f.top, f.right - 6, f.bottom}, kText, 13,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      if (editing) {
+        roundRect(dc, f, 12, RGB(58, 58, 64), kOrange, 2);
+        drawEditValue(dc, g_editBuf,
+                      {f.left + 8, f.top, f.right - 6, f.bottom}, true,
+                      kText, 13);
+      } else
+        drawText(dc, std::to_wstring(val),
+                 {f.left + 8, f.top, f.right - 6, f.bottom}, kText, 13,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
       continue;
     }
     if (b.icon != IC_NONE)
@@ -2542,6 +2753,53 @@ static void paintMain(HWND hwnd, HDC dc) {
     DeleteObject(pen);
   }
   RestoreDC(dc, saved);
+  // Outside-frame dim (replaces 回看): inside the screen frame is
+  // exactly what outputs; outside is dimmed by the slider value.
+  // Video mirrors get matching opacity in updateThumbs (kind 5).
+  if (g_dimOutside > 0) {
+    Gdiplus::Graphics g(dc);
+    Gdiplus::SolidBrush br(Gdiplus::Color(
+        (BYTE)adou::scr::dimAlpha(g_dimOutside), 0, 0, 0));
+    RECT cp = L.canvasPic;
+    RECT in;
+    if (IntersectRect(&in, &cp, &stage)) {
+      g.FillRectangle(&br, (INT)cp.left, (INT)cp.top,
+                      (INT)(cp.right - cp.left), (INT)(in.top - cp.top));
+      g.FillRectangle(&br, (INT)cp.left, (INT)in.bottom,
+                      (INT)(cp.right - cp.left), (INT)(cp.bottom - in.bottom));
+      g.FillRectangle(&br, (INT)cp.left, (INT)in.top,
+                      (INT)(in.left - cp.left), (INT)(in.bottom - in.top));
+      g.FillRectangle(&br, (INT)in.right, (INT)in.top,
+                      (INT)(cp.right - in.right), (INT)(in.bottom - in.top));
+    } else {
+      g.FillRectangle(&br, (INT)cp.left, (INT)cp.top,
+                      (INT)(cp.right - cp.left), (INT)(cp.bottom - cp.top));
+    }
+    // redraw frame + label above the dim
+    HPEN pen = CreatePen(PS_DASH, 1, kOrange);
+    HGDIOBJ op2 = SelectObject(dc, pen);
+    HGDIOBJ ob2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, stage.left, stage.top, stage.right, stage.bottom);
+    SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(pen);
+  }
+  // 框外 slider, canvas top-right: 0 不暗 / 50 默认 / 100 不显示框外
+  {
+    RECT sr = dimSliderRect(L);
+    drawText(dc, L"框外", {sr.left - 40, sr.top, sr.left - 4, sr.bottom},
+             kMuted, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    pill(dc, {sr.left, sr.top + 8, sr.right, sr.bottom - 8},
+         RGB(58, 58, 64));
+    int kx = sr.left + (sr.right - sr.left) * g_dimOutside / 100;
+    if (kx > sr.left + 4)
+      pill(dc, {sr.left, sr.top + 8, kx, sr.bottom - 8}, kOrange);
+    HBRUSH br = CreateSolidBrush(RGB(255, 255, 255));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, kx - 7, sr.top + 5, kx + 7, sr.bottom - 5);
+    SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(br);
+    drawText(dc, std::to_wstring(g_dimOutside),
+             {sr.right + 4, sr.top, sr.right + 40, sr.bottom}, kText, 12);
+  }
   // canvas zoom toolbar, bottom-right vertical pill
   {
     RECT bar{L.canvasPic.right - 44, L.canvasPic.bottom - 158,
@@ -2555,166 +2813,6 @@ static void paintMain(HWND hwnd, HDC dc) {
       drawIcon(dc, icons[i], (r.left + r.right) / 2, (r.top + r.bottom) / 2,
                on ? kOrange : kMuted);
     }
-  }
-  // ---- transport rows inside canvas module bottom ----
-  auto vids = videoLayers();
-  for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
-    Layer* m = vids[vi];
-    RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
-             L.transport.right, L.transport.top + 44 + (int)vi * 46};
-    roundRect(dc, row, 8, RGB(30, 30, 30), kLine, 1);
-    // round play/pause
-    RECT pb{row.left + 6, row.top + 4, row.left + 38, row.bottom - 4};
-    HBRUSH br = CreateSolidBrush(RGB(240, 240, 240));
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, pb.left, pb.top, pb.right, pb.bottom);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    bool paused = m->mpv ? m->mpv->paused.load() : g_paused;
-    if (g_screenshotMode) paused = false;
-    drawIcon(dc, paused ? IC_PLAY : IC_PAUSE, (pb.left + pb.right) / 2,
-             (pb.top + pb.bottom) / 2, RGB(30, 30, 30));
-    double pos = m->mpv ? m->mpv->timePos.load() : 0;
-    double dur = m->mpv ? m->mpv->duration.load() : 0;
-    if (g_screenshotMode) { pos = 7; dur = 75; }
-    double trimDur = (m->trimOut > 0 ? m->trimOut : dur) - m->trimIn;
-    double trimPos = std::max(0.0, pos - m->trimIn);
-    RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
-    roundRect(dc, bar, 6, RGB(58, 58, 64), kLine, 1);
-    if (trimDur > 0) {
-      int fw = (int)((bar.right - bar.left) *
-                     std::max(0.0, std::min(1.0, trimPos / trimDur)));
-      if (fw > 4) {
-        RECT f{bar.left, bar.top, bar.left + fw, bar.bottom};
-        roundRect(dc, f, 6, kGreen, kGreen, 1);
-        fillRect(dc, {f.right - 2, f.top + 2, f.right, f.bottom - 2},
-                 RGB(255, 255, 255));
-      }
-    }
-    drawText(dc, fileNameOf(m->path),
-             {bar.left + 10, bar.top, bar.left + 170, bar.bottom},
-             RGB(255, 255, 255), 13);
-    bool audible = g_multiAudio || vi == 0;
-    drawText(dc, audible ? L"有声" : L"静音",
-             {bar.left + 176, bar.top, bar.left + 216, bar.bottom},
-             audible ? kModeGreen : kMuted, 12);
-    double left = std::max(0.0, trimDur - trimPos);
-    COLORREF cc = left <= 10 ? RGB(255, 80, 80)
-                  : left <= 60 ? RGB(255, 210, 0) : kModeGreen;
-    drawText(dc, fmtClock(trimPos) + L" / " + fmtClock(trimDur),
-             {row.right - 292, row.top + 2, row.right - 196, row.top + 22},
-             kText, 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    drawText(dc, L"倒数 -" + fmtClock(left),
-             {row.right - 292, row.top + 20, row.right - 196, row.bottom - 2},
-             cc, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    // volume pill with speaker
-    RECT vol{row.right - 190, row.top + 6, row.right - 6, row.bottom - 6};
-    pill(dc, vol, RGB(58, 58, 64));
-    int vw = (vol.right - vol.left) * g_volume / 100;
-    if (vw > 8) {
-      for (int i = 0; i < 8; ++i) {
-        RECT band{vol.left + vw * i / 8, vol.top,
-                  vol.left + vw * (i + 1) / 8 + 1, vol.bottom};
-        fillRect(dc, band, RGB(240 - i * 4, 140 + i * 10, 26));
-      }
-      pill(dc, {vol.left, vol.top, vol.left + 28, vol.bottom},
-           RGB(240, 140, 26));
-    }
-    drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 16,
-             (vol.top + vol.bottom) / 2, RGB(255, 255, 255));
-    drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
-             {vol.right - 46, vol.top, vol.right - 10, vol.bottom},
-             RGB(255, 255, 255), 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  }
-  // ---- 回看 ----
-  roundRect(dc, L.monitor, 8, kPanel, kLine, 1);
-  drawText(dc, L"回看", {L.monitor.left + 12, L.monitor.top + 2,
-                         L.monitor.left + 52, L.monitor.top + 26}, kText, 14,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  if (g_outputOn || g_screenshotMode) {
-    HBRUSH br = CreateSolidBrush(kModeGreen);
-    HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, L.monitor.left + 54, L.monitor.top + 10,
-            L.monitor.left + 62, L.monitor.top + 18);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(br);
-    drawText(dc, L"播出中", {L.monitor.left + 66, L.monitor.top + 2,
-                             L.monitor.left + 126, L.monitor.top + 26},
-             kModeGreen, 13);
-  } else {
-    drawText(dc, L"○ 未输出", {L.monitor.left + 54, L.monitor.top + 2,
-                               L.monitor.left + 140, L.monitor.top + 26},
-             kMuted, 13);
-  }
-  roundRect(dc, L.monitorPic, 8, RGB(16, 16, 18), kLine, 1);
-  Layer* m = mainLayer();
-  if (g_screenshotMode) {
-    // demo stage picture: layers mini-map like reference
-    RECT inner{L.monitorPic.left + 70, L.monitorPic.top + 14,
-               L.monitorPic.right - 70, L.monitorPic.bottom - 14};
-    frameRect(dc, inner, kOrange, 1);
-    for (auto& lp : g_layers) {
-      Layer* l = lp.get();
-      if (l->widget) continue;
-      RECT r{inner.left + (int)((inner.right - inner.left) * l->rect.x /
-                                kStage.width),
-             inner.top + (int)((inner.bottom - inner.top) * l->rect.y /
-                               kStage.height),
-             inner.left + (int)((inner.right - inner.left) *
-                                (l->rect.x + l->rect.width) / kStage.width),
-             inner.top + (int)((inner.bottom - inner.top) *
-                               (l->rect.y + l->rect.height) / kStage.height)};
-      static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
-          RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220)};
-      int bw = std::max(1, (int)(r.right - r.left) / 5);
-      for (int k = 0; k < 5; ++k)
-        fillRect(dc, {r.left + k * bw, r.top,
-                      k == 4 ? r.right : r.left + (k + 1) * bw, r.bottom},
-                 l->image ? RGB(240, 240, 240) : bars[k]);
-    }
-  } else if (m && m->image && m->img && !g_outputOn) {
-    Gdiplus::Graphics g(dc);
-    g.DrawImage(m->img.get(), (INT)L.monitorPic.left, (INT)L.monitorPic.top,
-                (INT)(L.monitorPic.right - L.monitorPic.left),
-                (INT)(L.monitorPic.bottom - L.monitorPic.top));
-  } else if (!g_outputOn) {
-    drawText(dc, m ? fileNameOf(m->path) : L"无画面", L.monitorPic, kMuted,
-             15, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    drawText(dc, displayInfoText(),
-             {L.monitorPic.left, L.monitorPic.bottom - 28, L.monitorPic.right,
-              L.monitorPic.bottom - 6}, kMuted, 12,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  }
-  // mini progress rows under 回看
-  for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
-    Layer* v = vids[vi];
-    RECT row{L.miniProgress.left + 4,
-             L.miniProgress.top + 2 + (int)vi * 20, L.miniProgress.right - 4,
-             L.miniProgress.top + 20 + (int)vi * 20};
-    roundRect(dc, row, 4, RGB(30, 30, 30), kLine, 1);
-    double pos = v->mpv ? v->mpv->timePos.load() : 0;
-    double dur = v->mpv ? v->mpv->duration.load() : 0;
-    if (g_screenshotMode) { pos = 7; dur = 75; }
-    double tdur = (v->trimOut > 0 ? v->trimOut : dur) - v->trimIn;
-    double tpos = std::max(0.0, pos - v->trimIn);
-    if (tdur > 0) {
-      int fw = (int)((row.right - row.left) *
-                     std::max(0.0, std::min(1.0, tpos / tdur)));
-      if (fw > 4)
-        roundRect(dc, {row.left, row.top, row.left + fw, row.bottom}, 4,
-                  kGreen, kGreen, 1);
-    }
-    drawText(dc, fileNameOf(v->path), {row.left + 8, row.top, row.left + 180,
-                                       row.bottom}, RGB(255, 255, 255), 12);
-    drawText(dc, fmtClock(tpos) + L" / " + fmtClock(tdur),
-             {row.right - 120, row.top, row.right - 28, row.bottom},
-             kModeGreen, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    drawText(dc, L"❚❚", {row.right - 24, row.top, row.right - 4, row.bottom},
-             kOrange, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   }
   paintParams(hwnd, dc, L);
   // ---- presets ----
@@ -2935,30 +3033,39 @@ static void togglePause() {
     if (l->mpv && !l->audio) l->mpv->setPaused(g_paused);
   setStatus(g_paused ? L"已暂停" : L"播放中");
 }
-static void applyVolume(int v) {
+// Per-layer volume (Zhang 2026-12-30): each video row / the params
+// pill adjusts only that layer. Default single main audio stays:
+// first video audible; touching another layer's volume makes it
+// audible at its own level.
+static bool layerAudible(Layer* l) {
+  if (!g_realtime && l->video) return false;  // snapshot owns sound
+  if (g_multiAudio || l->audio || !l->video) return true;
+  if (l->volumeTouched) return true;
+  for (auto& o : g_layers)
+    if (o->video && o->cloneOfId < 0) return o.get() == l;
+  return true;
+}
+static void refreshVolumes() {
+  for (auto& l : g_layers)
+    if (l->mpv) l->mpv->setVolume(layerAudible(l.get()) ? l->volume : 0);
+  if (!g_realtime)
+    for (auto& o : g_outputLayers)
+      if (o->mpv) o->mpv->setVolume(o->volume);
+}
+static void setLayerVolume(Layer* l, int v) {
+  if (!l) return;
   v = std::max(0, std::min(100, v));
-  if (v > 0) g_prevVolume = v;
+  if (v > 0) l->prevVolume = v;
+  l->volume = v;
+  l->volumeTouched = true;
   g_volume = v;
-  if (g_playingPreset >= 0 && g_playingPreset < (int)g_presets.size())
-    g_presets[g_playingPreset].volume = v;
-  bool firstVideo = true;
-  for (auto& l : g_layers) {
-    if (!l->mpv) continue;
-    bool audible = g_multiAudio || l->audio || !l->video || firstVideo;
-    if (l->video) firstVideo = false;
-    // 预编: live snapshot owns the sound, editing canvas stays muted
-    if (!g_realtime && l->video) audible = false;
-    l->mpv->setVolume(audible ? g_volume : 0);
-  }
-  if (!g_realtime) {
-    bool first = true;
-    for (auto& o : g_outputLayers) {
-      if (!o->mpv) continue;
-      o->mpv->setVolume((g_multiAudio || first) ? g_volume : 0);
-      first = false;
-    }
-  }
+  refreshVolumes();
   InvalidateRect(g_main, nullptr, FALSE);
+}
+static void applyVolume(int v) {  // selected layer, else first video
+  Layer* l = selLayer();
+  if (!l) for (auto& o : g_layers) if (o->video) { l = o.get(); break; }
+  setLayerVolume(l, v);
 }
 static void applyBrightnessContrast() {
   for (auto& l : g_layers) applyLayerParams(l.get());
@@ -3085,7 +3192,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
     case 11: {  // 设置 (direct, no second-level page)
       int cmd = popupMenuAt(
           {{201, std::wstring(g_multiAudio ? L"✓ " : L"") + L"允许多路声音"},
-           {204, std::wstring(g_blackout ? L"✓ " : L"") + L"黑屏（大屏黑、回看保留）"},
+           {204, std::wstring(g_blackout ? L"✓ " : L"") + L"黑屏（大屏黑、画布保留）"},
            {205, L"预案淡入：" + (g_fadeMs ? std::to_wstring(g_fadeMs) + L"ms" : std::wstring(L"关")) + L"（点选切换）"},
            {202, L"亮度/对比度复原"},
            {0, L""},
@@ -3183,12 +3290,12 @@ static void onButton(int id, POINT pt = {0, 0}) {
       break;
     }
     case 20:
-      g_editId = "bright";
+      g_editId = "bright"; g_editSelectAll = true;
       g_editBuf = std::to_wstring(g_brightness);
       InvalidateRect(g_main, nullptr, FALSE);
       break;
     case 21:
-      g_editId = "contrast";
+      g_editId = "contrast"; g_editSelectAll = true;
       g_editBuf = std::to_wstring(g_contrast);
       InvalidateRect(g_main, nullptr, FALSE);
       break;
@@ -3238,14 +3345,25 @@ static void dragMove(POINT pt) {
   if (g_drag.mode.rfind("progress", 0) == 0) {
     int vi = std::atoi(g_drag.mode.c_str() + 8);
     auto vids = videoLayers();
-    if (vi >= 0 && vi < (int)vids.size()) {
-      RECT row{L.transport.left, L.transport.top + 4 + vi * 46,
-               L.transport.right, L.transport.top + 44 + vi * 46};
-      RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
+    if (vi >= 0 && vi < (int)vids.size() &&
+        vi < (int)g_progressRows.size()) {
+      RECT bar = g_progressRows[vi].bar;
       double frac = (double)(pt.x - bar.left) /
                     std::max(1L, bar.right - bar.left);
       seekLayer(vids[vi], frac);
     }
+    return;
+  }
+  if (g_drag.mode == "dim") {
+    RECT sr = dimSliderRect(L);
+    double frac = (double)(pt.x - sr.left) /
+                  std::max(1L, sr.right - sr.left);
+    int nd = (int)std::round(std::max(0.0, std::min(1.0, frac)) * 100);
+    bool cross = (nd == 0) != (g_dimOutside == 0) ||
+                 (nd == 100) != (g_dimOutside == 100);
+    g_dimOutside = nd;
+    if (cross) rebuildThumbs(); else updateThumbs();
+    InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
   if (g_drag.mode == "presetsize") {
@@ -3260,17 +3378,18 @@ static void dragMove(POINT pt) {
     return;
   }
   if (g_drag.mode == "splitright") {
-    g_rightWAdj = std::max(-120, std::min(220,
-        g_rightWAdj + (int)(g_drag.startPt.x - pt.x)));
-    g_drag.startPt = pt;
+    g_rightWAdj = std::max(-200, std::min(320,
+        (int)g_drag.origRect.left + (int)(g_drag.startPt.x - pt.x)));
     syncLayerChildren();
+    updateThumbs();
     InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
   if (g_drag.mode == "splitpreset") {
-    g_presetHAdj = std::max(-90, std::min(160,
-        g_presetHAdj + (int)(g_drag.startPt.y - pt.y)));
-    g_drag.startPt = pt;
+    g_presetHAdj = std::max(-140, std::min(260,
+        (int)g_drag.origRect.top + (int)(g_drag.startPt.y - pt.y)));
+    syncLayerChildren();
+    updateThumbs();
     InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
@@ -3288,11 +3407,18 @@ static void dragMove(POINT pt) {
     fieldClick(pt);
     return;
   }
-  if (g_drag.mode == "volume" || g_drag.mode == "paramvolume") {
+  if (g_drag.mode.rfind("volume", 0) == 0 ||
+      g_drag.mode == "paramvolume") {
     RECT bar = g_drag.origRect;
     double frac = (double)(pt.x - bar.left) /
                   std::max(1L, bar.right - bar.left);
-    applyVolume((int)std::round(frac * 100));
+    int v = (int)std::round(std::max(0.0, std::min(1.0, frac)) * 100);
+    if (g_drag.mode == "paramvolume") applyVolume(v);
+    else {
+      int vi = std::atoi(g_drag.mode.c_str() + 6);
+      auto vids = videoLayers();
+      if (vi >= 0 && vi < (int)vids.size()) setLayerVolume(vids[vi], v);
+    }
     return;
   }
   if (g_drag.layer < 0 || g_drag.layer >= (int)g_layers.size()) return;
@@ -3402,7 +3528,8 @@ static bool fieldClick(POINT pt) {
     }
     if (f.id == "paramvolume") {
       if (pt.x < f.rc.left + 32) {
-        applyVolume(g_volume == 0 ? (g_prevVolume ? g_prevVolume : 80) : 0);
+        Layer* sl = selLayer();
+        if (sl) setLayerVolume(sl, sl->volume == 0 ? sl->prevVolume : 0);
       } else {
         g_drag.origRect = f.rc;
         beginDrag(-1, "paramvolume", pt);
@@ -3442,6 +3569,8 @@ static bool fieldClick(POINT pt) {
     const std::string& id = f.id;
     if (isNumberField(id)) {
       g_editId = id;
+      g_editSelectAll = true;
+      g_caretOn = true;
       g_editBuf = fmtNum(fieldNumber(id),
                          id.rfind("trim", 0) == 0 ? 2 : 0);
       InvalidateRect(g_main, nullptr, FALSE);
@@ -3541,46 +3670,52 @@ static void mainMouseDown(POINT pt, bool dbl) {
       return;
     }
   }
-  if (!dbl && pt.x >= L.canvas.right - 2 && pt.x <= L.canvas.right + 6 &&
-      pt.y > L.canvas.top && pt.y < L.canvas.bottom) {
-    beginDrag(-1, "splitright", pt); return;
+  if (!dbl && pointIn(dimSliderRect(L), pt)) {
+    beginDrag(-1, "dim", pt); dragMove(pt); return;
   }
-  if (!dbl && pt.y >= L.presets.top - 4 && pt.y <= L.presets.top + 4 &&
+  if (!dbl && pt.x >= L.canvas.right - 6 && pt.x <= L.canvas.right + 10 &&
+      pt.y > L.canvas.top && pt.y < L.canvas.bottom) {
+    g_drag.origRect = {g_rightWAdj, 0, 0, 0};
+    beginDrag(-1, "splitright", pt);
+    g_drag.origRect = {g_rightWAdj, 0, 0, 0};
+    return;
+  }
+  if (!dbl && pt.y >= L.presets.top - 8 && pt.y <= L.presets.top + 2 &&
       pt.x > 8 && pt.x < L.presets.right - 8) {
-    beginDrag(-1, "splitpreset", pt); return;
+    beginDrag(-1, "splitpreset", pt);
+    g_drag.origRect = {0, g_presetHAdj, 0, 0};
+    return;
   }
   if (!dbl && pointIn(L.params, pt) && fieldClick(pt)) return;
-  // transport rows: pause btn / progress bar / volume pill per video
+  // progress rows in params (above media name): pause/seek/volume
   {
     auto vids = videoLayers();
-    for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
-      RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
-               L.transport.right, L.transport.top + 44 + (int)vi * 46};
-      if (!pointIn(row, pt)) continue;
-      RECT pb{row.left + 6, row.top + 4, row.left + 38, row.bottom - 4};
-      RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
-      RECT vol{row.right - 190, row.top + 6, row.right - 6, row.bottom - 6};
-      if (pointIn(pb, pt)) {
+    for (size_t vi = 0; vi < g_progressRows.size() && vi < vids.size();
+         ++vi) {
+      auto& pr = g_progressRows[vi];
+      if (!pointIn(pr.row, pt)) continue;
+      if (pointIn(pr.pb, pt)) {
         if (!dbl) {
-          bool p = vids[vi]->mpv ? vids[vi]->mpv->paused.load() : g_paused;
-          if (vids[vi]->mpv) vids[vi]->mpv->setPaused(!p);
+          bool pp = vids[vi]->mpv ? vids[vi]->mpv->paused.load() : g_paused;
+          if (vids[vi]->mpv) vids[vi]->mpv->setPaused(!pp);
           InvalidateRect(g_main, nullptr, FALSE);
         }
         return;
       }
-      if (pointIn(vol, pt)) {
-        if (pt.x < vol.left + 32) {
+      if (pointIn(pr.vol, pt)) {
+        if (pt.x < pr.vol.left + 30) {
           if (!dbl)
-            applyVolume(g_volume == 0 ? (g_prevVolume ? g_prevVolume : 80)
-                                      : 0);
+            setLayerVolume(vids[vi], vids[vi]->volume == 0
+                                         ? vids[vi]->prevVolume : 0);
         } else {
-          g_drag.origRect = vol;
-          beginDrag(-1, "volume", pt);
+          g_drag.origRect = pr.vol;
+          beginDrag(-1, "volume" + std::to_string(vi), pt);
+          g_drag.origRect = pr.vol;
           dragMove(pt);
         }
         return;
       }
-      if (pointIn(bar, pt)) {
+      if (pointIn(pr.bar, pt)) {
         beginDrag(-1, "progress" + std::to_string(vi), pt);
         dragMove(pt);
         return;
@@ -3764,10 +3899,11 @@ static void snapshotLiveToStage() {
           g_stage, nullptr, GetModuleHandleW(nullptr), nullptr);
       o->mpv = std::make_unique<Mpv>();
       double at = l->mpv ? l->mpv->timePos.load() : 0;
-      bool audible = g_multiAudio || firstVideo;
+      bool audible = true;
       firstVideo = false;
+      o->volume = l->volume;
       bool ok = o->child &&
-          o->mpv->start(o->child, l->path, audible ? g_volume : 0, at);
+          o->mpv->start(o->child, l->path, audible ? l->volume : 0, at);
       o->failed = !ok;
       if (ok && g_paused) o->mpv->setPaused(true);
       if (ok) {
@@ -3805,7 +3941,7 @@ static void setMode(bool realtime) {
     applyVolume(g_volume);
     ensureOutputAuto(L"back to realtime");
     refreshOutputMirror();
-    setStatus(L"实时模式：画布 = 回看 = 扩展屏（同一画面）");
+    setStatus(L"实时模式：画布框内 = 扩展屏（同一画面）");
   }
   syncLayerChildren();
   InvalidateRect(g_main, nullptr, FALSE);
@@ -4388,7 +4524,11 @@ static void timerWork() {
     if (g_fadeTarget >= 0) {
       int step = std::max(1, g_fadeTarget * 250 / std::max(1, g_fadeMs));
       int nv = std::min(g_fadeTarget, g_volume + step);
-      applyVolume(nv);
+      g_volume = nv;
+      for (auto& l : g_layers)
+        if (l->mpv)
+          l->mpv->setVolume(layerAudible(l.get())
+              ? l->volume * nv / std::max(1, g_fadeTarget) : 0);
       if (nv >= g_fadeTarget) g_fadeTarget = -1;
     }
     if (tick % 4 == 0 && !g_screenshotMode) {
@@ -4506,8 +4646,12 @@ static LRESULT CALLBACK outputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_PAINT) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(hwnd, &ps);
+    HDC dc0 = BeginPaint(hwnd, &ps);
     RECT c; GetClientRect(hwnd, &c);
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bmp = CreateCompatibleBitmap(dc0, std::max(1L, c.right),
+                                         std::max(1L, c.bottom));
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
     fillRect(dc, c, RGB(0, 0, 0));
     auto drawWidget = [&](const Rect& rect, int type,
                           const std::wstring& text, double dur,
@@ -4564,6 +4708,10 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           drawImage(o->img.get(), o->rect, o->keepRatio);
       }
     }
+    BitBlt(dc0, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(hwnd, &ps);
     return 0;
   }
@@ -4578,9 +4726,27 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetTimer(hwnd, 1, 250, nullptr);
       return 0;
     case WM_TIMER:
+      g_caretOn = !g_caretOn;
       timerWork();
       updateThumb();
-      if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
+      {  // stage repaint only when image/widget content changes;
+         // repainting every 250ms made dragged-in images flash
+        static std::wstring sig;
+        std::wstring cur;
+        for (auto& l : g_layers)
+          if (l->image || l->widget) {
+            cur += std::to_wstring(l->id) + L":" +
+                   std::to_wstring((int)l->rect.x) + L"," +
+                   std::to_wstring((int)l->rect.y) + L"," +
+                   std::to_wstring((int)l->rect.width) + L"," +
+                   std::to_wstring((int)l->rect.height) + L";";
+            if (l->widget) cur += widgetDisplayText(l.get());
+          }
+        if (cur != sig) {
+          sig = cur;
+          if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
+        }
+      }
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     case WM_MOVE:
@@ -4637,15 +4803,18 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (g_dragging && (wp & MK_LBUTTON)) dragMove(pt);
       else {
         Layout L = layoutOf(hwnd);
+        if (pt.x >= L.canvas.right - 6 && pt.x <= L.canvas.right + 10 &&
+            pt.y > L.canvas.top && pt.y < L.canvas.bottom)
+          SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+        else if (pt.y >= L.presets.top - 8 && pt.y <= L.presets.top + 2)
+          SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
         int hover = -1;
         auto vids = videoLayers();
-        for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
-          RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
-                   L.transport.right, L.transport.top + 44 + (int)vi * 46};
-          if (pointIn(row, pt))
+        for (size_t vi = 0; vi < g_progressRows.size() && vi < vids.size();
+             ++vi)
+          if (pointIn(g_progressRows[vi].row, pt))
             for (size_t i = 0; i < g_layers.size(); ++i)
               if (g_layers[i].get() == vids[vi]) hover = (int)i;
-        }
         if (hover != g_hoverLayer) {
           g_hoverLayer = hover;
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -4720,9 +4889,11 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == VK_ESCAPE) {
           g_editId.clear();
         } else if (wp == VK_BACK) {
-          if (!g_editBuf.empty()) g_editBuf.pop_back();
+          if (g_editSelectAll) { g_editBuf.clear(); g_editSelectAll = false; }
+          else if (!g_editBuf.empty()) g_editBuf.pop_back();
         } else if ((wp >= L'0' && wp <= L'9') || wp == L'.' ||
                    wp == L'-') {
+          if (g_editSelectAll) { g_editBuf.clear(); g_editSelectAll = false; }
           g_editBuf += (wchar_t)wp;
         }
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -4773,9 +4944,14 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           return 0;
         }
       }
-      if (pointIn(L.transport, pt)) {
-        applyVolume(g_volume + dir * 5);
-        return 0;
+      {
+        auto vids = videoLayers();
+        for (size_t vi = 0; vi < g_progressRows.size() &&
+                            vi < vids.size(); ++vi)
+          if (pointIn(g_progressRows[vi].vol, pt)) {
+            setLayerVolume(vids[vi], vids[vi]->volume + dir * 5);
+            return 0;
+          }
       }
       if (pointIn(L.presetSlots, pt)) {
         g_presetScroll = std::max(0, g_presetScroll - dir * 60);
@@ -4786,7 +4962,8 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto& f : g_fields) {
           if (!pointIn(f.rc, pt)) continue;
           if (f.id == "paramvolume") {
-            applyVolume(g_volume + dir * 5);
+            Layer* sl = selLayer();
+            if (sl) setLayerVolume(sl, sl->volume + dir * 5);
             return 0;
           }
           Layer* l = selLayer();
@@ -5011,7 +5188,8 @@ static void initScreenModel() {
 }
 // Output pixel rect for screen i: its mapping block scaled from the
 // display it mostly covers (res/phys). One window per screen.
-static bool screenOutputRectFor(int i, RECT& out, std::wstring& target) {
+static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
+                                Rect* srcStage) {
   if (i < 0 || i >= (int)g_screens.size() || g_displays.empty())
     return false;
   auto& sc = g_screens[i];
@@ -5028,11 +5206,14 @@ static bool screenOutputRectFor(int i, RECT& out, std::wstring& target) {
                                   std::max(sc.mapRect.y, pr.y));
     if (ix * iy > bestArea) { bestArea = ix * iy; best = (int)j; }
   }
-  if (best < 0) return false;
+  if (best < 0) return false;  // no overlap: does not output
   auto& d = g_displays[best];
-  if (d.primary && g_displays.size() > 1 && i == 0) return false;
+  Rect inter = adou::scr::intersectRect(sc.mapRect, displayPlaneRect(d));
+  if (inter.width <= 0 || inter.height <= 0) return false;
+  if (srcStage)
+    *srcStage = adou::scr::overlapStageSrc(sc.mapRect, inter, sc.stageRect);
   auto pr = adou::scr::mapToDisplayPixels(
-      sc.mapRect, displayPlaneRect(d), d.rc.left, d.rc.top,
+      inter, displayPlaneRect(d), d.rc.left, d.rc.top,
       d.rc.right - d.rc.left, d.rc.bottom - d.rc.top);
   out = {pr.x, pr.y, pr.x + pr.w, pr.y + pr.h};
   target = sc.name + L" → " + d.name + L" " + std::to_wstring(pr.w) +
@@ -6275,6 +6456,19 @@ static int runSelftest() {
     auto fp = adou::scr::footprint({0, 0, 1920, 1080}, 90);
     check(std::abs(fp.width - 1080) < 1 && std::abs(fp.height - 1920) < 1,
           "rotated footprint swaps size");
+    auto none = adou::scr::intersectRect({2589, 1118, 1920, 1080},
+                                         {2560, 0, 1920, 1080});
+    check(none.width <= 0 || none.height <= 0,
+          "screen not overlapping display does not output");
+    auto part = adou::scr::intersectRect({960, 540, 1920, 1080},
+                                         {0, 0, 1920, 1080});
+    auto src = adou::scr::overlapStageSrc({960, 540, 1920, 1080}, part,
+                                          {0, 0, 1920, 1080});
+    check(part.width == 960 && src.width == 960 && src.height == 540,
+          "partial overlap outputs overlapping part only");
+    check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
+              adou::scr::dimAlpha(100) == 255,
+          "outside-frame dim 0/50/100");
   }
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {
@@ -6500,11 +6694,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
                      args.find(L"--screenshot") != std::wstring::npos;
 
   g_main = CreateWindowExW(0, kMainClass, L"AdouPlay",
-      WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
+      WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX |
           WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
       CW_USEDEFAULT, CW_USEDEFAULT, 1600, 950, nullptr, nullptr, inst,
       nullptr);
   if (!g_main) return 1;
+  {  // dark window border instead of the light system frame
+    using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    auto fn = dwm ? (DwmSetFn)GetProcAddress(
+                        dwm, "DwmSetWindowAttribute") : nullptr;
+    if (fn) {
+      COLORREF bc = RGB(26, 26, 28);
+      fn(g_main, 34 /*DWMWA_BORDER_COLOR*/, &bc, sizeof bc);
+    }
+  }
   ShowWindow(g_main, g_screenshotMode ? SW_SHOW : show);
   UpdateWindow(g_main);
   if (!g_screenshotMode) {
@@ -6534,7 +6738,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       return g_layers.back().get();
     };
     Layer* v1 = addDemo(L"主视频.mp4", {30, 60, 760, 430}, true, false);
-    addDemo(L"第二路.mp4", {830, 60, 760, 430}, true, false);
+    addDemo(L"第二路.mp4", {830, 60, 760, 430}, true, false)->volume = 35;
     addDemo(L"白底图.png", {420, 560, 560, 340}, false, true);
     g_selected = 0;
     v1->adj[0] = 20;

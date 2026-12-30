@@ -54,6 +54,32 @@ inline long outputKey(long x, long y, long w, long h) {
   return (long)(((long long)(x + 32768) << 42) ^ ((long long)(y + 32768) << 28) ^ ((long long)w << 14) ^ h);
 }
 
+// Intersection of two rects; empty (w/h<=0) when they do not overlap.
+// A screen block that does not overlap any display must not output.
+inline Rect intersectRect(const Rect& a, const Rect& b) {
+  double x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+  double r = std::min(a.x + a.width, b.x + b.width);
+  double bo = std::min(a.y + a.height, b.y + b.height);
+  if (r <= x || bo <= y) return {x, y, 0, 0};
+  return {x, y, r - x, bo - y};
+}
+// Portion of the stage shown for the part of mapRect overlapping a
+// display: partial overlap outputs only the overlapping part.
+inline Rect overlapStageSrc(const Rect& map, const Rect& inter,
+                            const Rect& stage) {
+  if (map.width <= 0 || map.height <= 0) return stage;
+  return {stage.x + stage.width * (inter.x - map.x) / map.width,
+          stage.y + stage.height * (inter.y - map.y) / map.height,
+          stage.width * inter.width / map.width,
+          stage.height * inter.height / map.height};
+}
+// Dim alpha for canvas outside the screen frame: 0=not dim,
+// 50=half, 100=outside not shown.
+inline int dimAlpha(int dim) {
+  dim = std::max(0, std::min(100, dim));
+  return dim * 255 / 100;
+}
+
 // Rotated footprint (bounding box) of a stage rect, as the original
 // shows in 实际舞台参数.
 inline Rect footprint(const Rect& r, double rotationDeg) {
