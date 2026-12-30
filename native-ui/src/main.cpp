@@ -4615,6 +4615,94 @@ static void showIdentify() {
     }
   }
 }
+static void paintScreenDlg(HWND hwnd, HDC dc) {
+  ScreenDlgState* st = g_sdlg;
+  if (!st) return;
+    RECT c; GetClientRect(hwnd, &c);
+    fillRect(dc, c, kBg);
+    drawText(dc, L"屏幕管理", {16, 10, 200, 40}, kText, 18,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    // left column: displays then screens
+    int y = 60;
+    drawText(dc, L"显示器  ＋", {16, y, 220, y + 24}, kOrange, 14,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    y += 28;
+    for (size_t i = 0; i < st->displays.size(); ++i) {
+      auto& d = st->displays[i];
+      RECT r{16, y, 220, y + 52};
+      fillRect(dc, r, (int)i == st->selDisplay ? RGB(58,58,64)
+                                               : RGB(40,40,44));
+      drawText(dc, d.name + (d.primary ? L"（主）" : L""),
+               {r.left + 8, r.top + 2, r.right - 30, r.top + 24}, kText,
+               13);
+      drawText(dc, L"分辨率 " +
+                       std::to_wstring(d.rc.right - d.rc.left) + L"×" +
+                       std::to_wstring(d.rc.bottom - d.rc.top) +
+                       L"  物理 " + std::to_wstring(d.physW) + L"×" +
+                       std::to_wstring(d.physH),
+               {r.left + 8, r.top + 26, r.right - 4, r.bottom - 2},
+               kMuted, 11);
+      drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.top + 24},
+               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      y += 58;
+    }
+    y += 8;
+    drawText(dc, L"屏幕  ＋", {16, y, 220, y + 24}, kOrange, 14,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    y += 28;
+    for (size_t i = 0; i < st->screens.size(); ++i) {
+      RECT r{16, y, 220, y + 36};
+      fillRect(dc, r, (int)i == st->selScreen ? RGB(58,58,64)
+                                              : RGB(40,40,44));
+      drawText(dc, st->screens[i].name,
+               {r.left + 8, r.top, r.right - 30, r.bottom}, kText, 13);
+      drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.bottom},
+               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      y += 42;
+    }
+    // centre areas
+    RECT mapArea = sdlgMapArea(hwnd), stageArea = sdlgStageArea(hwnd);
+    drawText(dc, L"屏幕映射到显示器", {mapArea.left, 34, mapArea.right, 58},
+             kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, L"实际舞台", {stageArea.left, 34, stageArea.right, 58},
+             kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    frameRect(dc, mapArea, kFrame, 1);
+    frameRect(dc, stageArea, kFrame, 1);
+    if (st->selScreen >= 0 && st->selScreen < (int)st->screens.size()) {
+      auto& sc = st->screens[st->selScreen];
+      double dw = 1920, dh = 1080;
+      if (sc.displayIdx >= 0 && sc.displayIdx < (int)st->displays.size()) {
+        auto& d = st->displays[sc.displayIdx];
+        dw = d.rc.right - d.rc.left; dh = d.rc.bottom - d.rc.top;
+      }
+      RECT mb = blockInArea(mapArea, sc.mapRect, dw, dh);
+      fillRect(dc, mb, RGB(60, 45, 20));
+      frameRect(dc, mb, kOrange, 2);
+      drawText(dc, sc.name + L" " + fmtNum(sc.mapRect.width) + L"×" +
+                       fmtNum(sc.mapRect.height),
+               mb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      RECT sb = blockInArea(stageArea, sc.stageRect,
+                            std::max(1920.0, sc.stageRect.width),
+                            std::max(1080.0, sc.stageRect.height));
+      fillRect(dc, sb, RGB(25, 50, 35));
+      frameRect(dc, sb, kGreen, 2);
+      drawText(dc, sc.name + L" " + fmtNum(sc.stageRect.width) + L"×" +
+                       fmtNum(sc.stageRect.height),
+               sb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    // bottom buttons
+    const wchar_t* btns[] = {L"显示标识", L"应用", L"取消", L"确认"};
+    for (int i = 0; i < 4; ++i) {
+      RECT r{c.right - 420 + i * 104, c.bottom - 52,
+             c.right - 420 + i * 104 + 92, c.bottom - 14};
+      fillRect(dc, r, i == 3 ? RGB(30,90,55) : RGB(58,58,64));
+      frameRect(dc, r, kOrange, 1);
+      drawText(dc, btns[i], r, kText, 14,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    drawText(dc, L"拖块移动，拖右下角改大小；点物理尺寸可改",
+             {16, c.bottom - 52, 460, c.bottom - 14}, kMuted, 12);
+}
 static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
                                       LPARAM lp) {
   ScreenDlgState* st = g_sdlg;
@@ -4622,90 +4710,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
   switch (msg) {
     case WM_PAINT: {
       PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
-      RECT c; GetClientRect(hwnd, &c);
-      fillRect(dc, c, kBg);
-      drawText(dc, L"屏幕管理", {16, 10, 200, 40}, kText, 18,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-      // left column: displays then screens
-      int y = 60;
-      drawText(dc, L"显示器  ＋", {16, y, 220, y + 24}, kOrange, 14,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-      y += 28;
-      for (size_t i = 0; i < st->displays.size(); ++i) {
-        auto& d = st->displays[i];
-        RECT r{16, y, 220, y + 52};
-        fillRect(dc, r, (int)i == st->selDisplay ? RGB(58,58,64)
-                                                 : RGB(40,40,44));
-        drawText(dc, d.name + (d.primary ? L"（主）" : L""),
-                 {r.left + 8, r.top + 2, r.right - 30, r.top + 24}, kText,
-                 13);
-        drawText(dc, L"分辨率 " +
-                         std::to_wstring(d.rc.right - d.rc.left) + L"×" +
-                         std::to_wstring(d.rc.bottom - d.rc.top) +
-                         L"  物理 " + std::to_wstring(d.physW) + L"×" +
-                         std::to_wstring(d.physH),
-                 {r.left + 8, r.top + 26, r.right - 4, r.bottom - 2},
-                 kMuted, 11);
-        drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.top + 24},
-                 kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        y += 58;
-      }
-      y += 8;
-      drawText(dc, L"屏幕  ＋", {16, y, 220, y + 24}, kOrange, 14,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-      y += 28;
-      for (size_t i = 0; i < st->screens.size(); ++i) {
-        RECT r{16, y, 220, y + 36};
-        fillRect(dc, r, (int)i == st->selScreen ? RGB(58,58,64)
-                                                : RGB(40,40,44));
-        drawText(dc, st->screens[i].name,
-                 {r.left + 8, r.top, r.right - 30, r.bottom}, kText, 13);
-        drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.bottom},
-                 kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        y += 42;
-      }
-      // centre areas
-      RECT mapArea = sdlgMapArea(hwnd), stageArea = sdlgStageArea(hwnd);
-      drawText(dc, L"屏幕映射到显示器", {mapArea.left, 34, mapArea.right, 58},
-               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      drawText(dc, L"实际舞台", {stageArea.left, 34, stageArea.right, 58},
-               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      frameRect(dc, mapArea, kFrame, 1);
-      frameRect(dc, stageArea, kFrame, 1);
-      if (st->selScreen >= 0 && st->selScreen < (int)st->screens.size()) {
-        auto& sc = st->screens[st->selScreen];
-        double dw = 1920, dh = 1080;
-        if (sc.displayIdx >= 0 && sc.displayIdx < (int)st->displays.size()) {
-          auto& d = st->displays[sc.displayIdx];
-          dw = d.rc.right - d.rc.left; dh = d.rc.bottom - d.rc.top;
-        }
-        RECT mb = blockInArea(mapArea, sc.mapRect, dw, dh);
-        fillRect(dc, mb, RGB(60, 45, 20));
-        frameRect(dc, mb, kOrange, 2);
-        drawText(dc, sc.name + L" " + fmtNum(sc.mapRect.width) + L"×" +
-                         fmtNum(sc.mapRect.height),
-                 mb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        RECT sb = blockInArea(stageArea, sc.stageRect,
-                              std::max(1920.0, sc.stageRect.width),
-                              std::max(1080.0, sc.stageRect.height));
-        fillRect(dc, sb, RGB(25, 50, 35));
-        frameRect(dc, sb, kGreen, 2);
-        drawText(dc, sc.name + L" " + fmtNum(sc.stageRect.width) + L"×" +
-                         fmtNum(sc.stageRect.height),
-                 sb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      }
-      // bottom buttons
-      const wchar_t* btns[] = {L"显示标识", L"应用", L"取消", L"确认"};
-      for (int i = 0; i < 4; ++i) {
-        RECT r{c.right - 420 + i * 104, c.bottom - 52,
-               c.right - 420 + i * 104 + 92, c.bottom - 14};
-        fillRect(dc, r, i == 3 ? RGB(30,90,55) : RGB(58,58,64));
-        frameRect(dc, r, kOrange, 1);
-        drawText(dc, btns[i], r, kText, 14,
-                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      }
-      drawText(dc, L"拖块移动，拖右下角改大小；点物理尺寸可改",
-               {16, c.bottom - 52, 460, c.bottom - 14}, kMuted, 12);
+      paintScreenDlg(hwnd, dc);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -4853,18 +4858,38 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
+static void registerScreenDlgClass() {
+  static bool registered = false;
+  if (registered) return;
+  WNDCLASSW wc{}; wc.style = CS_DBLCLKS;
+  wc.lpfnWndProc = screenDlgProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"AdouPlayScreenMgmt";
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  RegisterClassW(&wc);
+  registered = true;
+}
+// Demo state for --screenshot-screen (CI capture only, no real displays):
+// two displays, two screens, mapping and stage sizes differ on screen 2
+// to show they are edited independently.
+static ScreenDlgState demoScreenState() {
+  ScreenDlgState st;
+  DisplayCfg d1; d1.name = L"显示器 1"; d1.primary = true;
+  d1.rc = {0, 0, 1920, 1080}; d1.physW = 1920; d1.physH = 1080;
+  DisplayCfg d2; d2.name = L"显示器 2"; d2.primary = false;
+  d2.rc = {1920, 0, 5760, 2160}; d2.physW = 3840; d2.physH = 2160;
+  st.displays = {d1, d2};
+  ScreenCfg s1; s1.name = L"屏幕 1"; s1.displayIdx = 1;
+  s1.mapRect = {0, 0, 3840, 2160}; s1.stageRect = {0, 0, 1920, 1080};
+  ScreenCfg s2; s2.name = L"屏幕 2"; s2.displayIdx = 0;
+  s2.mapRect = {0, 0, 1920, 1080}; s2.stageRect = {1920, 0, 1920, 1080};
+  st.screens = {s1, s2};
+  st.selDisplay = 1; st.selScreen = 0;
+  return st;
+}
 static void openScreenMgmt() {
   initScreenModel();
-  static bool registered = false;
-  if (!registered) {
-    WNDCLASSW wc{}; wc.style = CS_DBLCLKS;
-    wc.lpfnWndProc = screenDlgProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"AdouPlayScreenMgmt";
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassW(&wc);
-    registered = true;
-  }
+  registerScreenDlgClass();
   ScreenDlgState st;
   st.displays = g_displays;
   st.screens = g_screens;
@@ -5049,14 +5074,15 @@ static int runSelftest() {
 }
 
 // ---------- screenshot mode (CI UI capture, demo content only) ----------
-static bool saveBmp(HWND hwnd, const std::wstring& file) {
+static bool saveBmp(HWND hwnd, const std::wstring& file,
+                    void (*paint)(HWND, HDC) = paintMain) {
   RECT c;
   GetClientRect(hwnd, &c);
   HDC dc = GetDC(hwnd);
   HDC mem = CreateCompatibleDC(dc);
   HBITMAP bmp = CreateCompatibleBitmap(dc, c.right, c.bottom);
   HGDIOBJ old = SelectObject(mem, bmp);
-  paintMain(hwnd, mem);
+  paint(hwnd, mem);
   BITMAPINFOHEADER bi{};
   bi.biSize = sizeof bi;
   bi.biWidth = c.right;
@@ -5086,6 +5112,28 @@ static bool saveBmp(HWND hwnd, const std::wstring& file) {
   DeleteObject(bmp);
   DeleteDC(mem);
   ReleaseDC(hwnd, dc);
+  return ok;
+}
+
+// Open the real screen-management window with demo data and capture it.
+static bool saveScreenScreenshot(const std::wstring& file) {
+  registerScreenDlgClass();
+  ScreenDlgState st = demoScreenState();
+  g_sdlg = &st;
+  HWND dlg = CreateWindowExW(0, L"AdouPlayScreenMgmt", L"屏幕管理",
+      WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 1180, 720, g_main,
+      nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!dlg) { g_sdlg = nullptr; return false; }
+  UpdateWindow(dlg);
+  Sleep(400);
+  MSG m;
+  while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+    TranslateMessage(&m);
+    DispatchMessageW(&m);
+  }
+  bool ok = saveBmp(dlg, file, paintScreenDlg);
+  DestroyWindow(dlg);
+  g_sdlg = nullptr;
   return ok;
 }
 
@@ -5145,7 +5193,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     Gdiplus::GdiplusShutdown(gdiToken);
     return rc;
   }
-  g_screenshotMode = args.find(L"--screenshot") != std::wstring::npos;
+  bool screenShotOnly =
+      args.find(L"--screenshot-screen") != std::wstring::npos;
+  g_screenshotMode = screenShotOnly ||
+                     args.find(L"--screenshot") != std::wstring::npos;
 
   g_main = CreateWindowExW(0, kMainClass, L"AdouPlay",
       WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
@@ -5163,6 +5214,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
               L"（拖入自动输出到扩展屏）");
   }
 
+  if (screenShotOnly) {
+    bool ok = saveScreenScreenshot(exeDir() + L"\\screenshot-screen.bmp");
+    DestroyWindow(g_main);
+    Gdiplus::GdiplusShutdown(gdiToken);
+    return ok ? 0 : 2;
+  }
   if (g_screenshotMode) {
     // demo content for CI screenshot only (no real media), shaped like
     // the v0.20.13 reference: two videos, a white image, 5 presets.
@@ -5216,6 +5273,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
     std::wstring out = exeDir() + L"\\screenshot.bmp";
     bool ok = saveBmp(g_main, out);
+    ok = saveScreenScreenshot(exeDir() + L"\\screenshot-screen.bmp") && ok;
     DestroyWindow(g_main);
     Gdiplus::GdiplusShutdown(gdiToken);
     return ok ? 0 : 2;
