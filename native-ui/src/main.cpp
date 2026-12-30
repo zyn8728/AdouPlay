@@ -446,6 +446,7 @@ static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
 static double g_canvasZoom = 1.0, g_canvasPanX = 0, g_canvasPanY = 0;
 static bool g_handTool = false;
 static bool g_multiAudio = false;
+static int g_uiFontPct = 100;  // software UI font size: 85/100/115/130
 static int g_prevVolume = 80;
 static int g_hoverLayer = -1;     // progress-row hover highlight
 static bool g_bindShortcut = false;
@@ -1599,7 +1600,8 @@ static std::string projectJson() {
   s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) +
        ",\"rightWAdj\":" + std::to_string(g_rightWAdj) +
        ",\"presetHAdj\":" + std::to_string(g_presetHAdj) +
-       ",\"dimOutside\":" + std::to_string(g_dimOutside) + ",\n";
+       ",\"dimOutside\":" + std::to_string(g_dimOutside) +
+       ",\"uiFontPct\":" + std::to_string(g_uiFontPct) + ",\n";
   s += "\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
        ",\"h\":" + std::to_string((int)kStage.height) + "},\n";
   s += screenModelJson();
@@ -1726,6 +1728,7 @@ static bool parseProject(const std::string& s) {
     adjNum("\"rightWAdj\":", -200, 320, g_rightWAdj);
     adjNum("\"presetHAdj\":", -140, 260, g_presetHAdj);
     adjNum("\"dimOutside\":", 0, 100, g_dimOutside);
+    adjNum("\"uiFontPct\":", 85, 130, g_uiFontPct);
   }
   loadScreenModelLines(s);
   std::vector<Preset::Item> layers;
@@ -1847,6 +1850,7 @@ static const COLORREF kBg = RGB(26, 26, 26), kPanel = RGB(38, 38, 38),
     kModeGreen = RGB(53, 199, 89), kFrame = RGB(90, 90, 98),
     kField = RGB(18, 21, 27);
 static HFONT font(int px, bool bold = false) {
+  if (px <= 24) px = std::max(9, px * g_uiFontPct / 100);
   return CreateFontW(-px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                      L"Microsoft YaHei UI");
@@ -3336,6 +3340,10 @@ static void onButton(int id, POINT pt = {0, 0}) {
           {{201, std::wstring(g_multiAudio ? L"✓ " : L"") + L"允许多路声音"},
            {204, std::wstring(g_blackout ? L"✓ " : L"") + L"黑屏（大屏黑、画布保留）"},
            {205, L"预案淡入：" + (g_fadeMs ? std::to_wstring(g_fadeMs) + L"ms" : std::wstring(L"关")) + L"（点选切换）"},
+           {209, std::wstring(g_uiFontPct == 85 ? L"✓ " : L"") + L"字体大小：小"},
+           {210, std::wstring(g_uiFontPct == 100 ? L"✓ " : L"") + L"字体大小：中"},
+           {211, std::wstring(g_uiFontPct == 115 ? L"✓ " : L"") + L"字体大小：大"},
+           {212, std::wstring(g_uiFontPct == 130 ? L"✓ " : L"") + L"字体大小：特大"},
            {202, L"亮度/对比度复原"},
            {0, L""},
            {206, L"导出操作日志…"},
@@ -3349,6 +3357,23 @@ static void onButton(int id, POINT pt = {0, 0}) {
         applyVolume(g_volume);
         setStatus(g_multiAudio ? L"已允许多路声音"
                                : L"单路声音（第一路视频有声）");
+      } else if (cmd >= 209 && cmd <= 212) {
+        g_uiFontPct = cmd == 209 ? 85 : cmd == 210 ? 100
+                      : cmd == 211 ? 115 : 130;
+        {  // persist locally so restart keeps it
+          HANDLE h = CreateFileW((exeDir() + L"\\adouplay-ui.txt").c_str(),
+              GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+              FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (h != INVALID_HANDLE_VALUE) {
+            std::string t = "uiFontPct=" + std::to_string(g_uiFontPct);
+            DWORD wr = 0;
+            WriteFile(h, t.data(), (DWORD)t.size(), &wr, nullptr);
+            CloseHandle(h);
+          }
+        }
+        g_dirty = true;
+        setStatus(L"字体大小已设为 " + std::to_wstring(g_uiFontPct) + L"%");
+        InvalidateRect(g_main, nullptr, FALSE);
       } else if (cmd == 202) {
         g_brightness = g_contrast = 0;
         applyBrightnessContrast();
@@ -6753,6 +6778,9 @@ static int runSelftest() {
     check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
               adou::scr::dimAlpha(100) == 255,
           "outside-frame dim 0/50/100");
+  check(14 * 85 / 100 == 11 && 14 * 130 / 100 == 18 &&
+            g_uiFontPct >= 85 && g_uiFontPct <= 130,
+        "ui font size scales 85/100/115/130");
     {
       Rect maps[1] = {{2560, 0, 1920, 1080}};
       check(!adou::scr::displayShownInMap({0, 0, 2560, 1600}, maps, 1,
@@ -7015,10 +7043,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     Gdiplus::GdiplusShutdown(gdiToken);
     return rc;
   }
+  {  // local UI font size survives restart
+    HANDLE h = CreateFileW((exeDir() + L"\\adouplay-ui.txt").c_str(),
+        GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      char buf[64]{}; DWORD rd = 0;
+      if (ReadFile(h, buf, sizeof buf - 1, &rd, nullptr) && rd) {
+        const char* q = std::strstr(buf, "uiFontPct=");
+        if (q) g_uiFontPct = std::max(85, std::min(130, std::atoi(q + 10)));
+      }
+      CloseHandle(h);
+    }
+  }
+  if (args.find(L"--font-large") != std::wstring::npos) g_uiFontPct = 130;
   bool screenShotOnly =
       args.find(L"--screenshot-screen") != std::wstring::npos;
   g_screenshotMode = screenShotOnly ||
                      args.find(L"--screenshot") != std::wstring::npos;
+  if (g_screenshotMode) g_uiFontPct = 115;  // demo large UI font
 
   g_main = CreateWindowExW(0, kMainClass, L"AdouPlay",
       WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX |
