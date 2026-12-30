@@ -3359,6 +3359,7 @@ static void dragMove(POINT pt) {
     double frac = (double)(pt.x - sr.left) /
                   std::max(1L, sr.right - sr.left);
     int nd = (int)std::round(std::max(0.0, std::min(1.0, frac)) * 100);
+    for (int t : {0, 50, 100}) if (std::abs(nd - t) <= 4) nd = t;
     bool cross = (nd == 0) != (g_dimOutside == 0) ||
                  (nd == 100) != (g_dimOutside == 100);
     g_dimOutside = nd;
@@ -3611,6 +3612,8 @@ static bool fieldClick(POINT pt) {
                     std::max(1L, f.rc.right - f.rc.left);
       l->rotation = (int)std::round(
           std::max(-180.0, std::min(180.0, frac * 360 - 180)));
+      for (int t : {0, 90, -90, 180, -180})
+        if (std::abs(l->rotation - t) <= 4) l->rotation = t;
       beginDrag(-1, "rotslider", pt);
     }
     else if (id == "trimreset") { l->trimIn = 0; l->trimOut = 0; }
@@ -3626,6 +3629,7 @@ static bool fieldClick(POINT pt) {
                     std::max(1L, f.rc.right - f.rc.left);
       l->adj[g_selAdj] = std::round(
           std::max(-100.0, std::min(100.0, frac * 200 - 100)));
+      if (std::abs(l->adj[g_selAdj]) <= 4) l->adj[g_selAdj] = 0;
       beginDrag(-1, "adjruler", pt);
     }
     else if (id == "trimstrip") {
@@ -3634,6 +3638,10 @@ static bool fieldClick(POINT pt) {
         double t = dur * (double)(pt.x - f.rc.left) /
                    std::max(1L, f.rc.right - f.rc.left);
         double out = l->trimOut > 0 ? l->trimOut : dur;
+        // trim handles snap to playhead and both ends
+        double play = l->mpv ? l->mpv->timePos.load() : -1;
+        for (double t2 : {0.0, dur, play})
+          if (t2 >= 0 && std::abs(t - t2) <= 0.15) t = t2;
         if (std::abs(t - l->trimIn) <= std::abs(t - out)) {
           l->trimIn = std::max(0.0, std::min(t, out - 0.1));
           beginDrag(-1, "trimin", pt);
@@ -5342,6 +5350,8 @@ struct ScreenDlgState {
   std::string dragMode;      // move / resize-e ...
   POINT dragStart{}; Rect dragOrig{}; double dragScale = 1;
   bool rotating = false;
+  // snapping (all boxes): guides in plane/stage coords, zone 1=map 2=stage
+  SnapResult snap; int snapZone = 0;
   // inline numeric editing (params + 物理尺寸 in the list)
   int editField = -1; std::wstring editBuf;
   std::wstring toast;
@@ -5756,6 +5766,23 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
       Ellipse(dc, kr.left, kr.top, kr.right, kr.bottom);
       SelectObject(dc, o2); DeleteObject(kb);
     }
+  }
+  // snap guides (orange, same as canvas) in the dragged zone
+  if (st->dragKind && (st->snap.hasGuideX || st->snap.hasGuideY)) {
+    bool stage = st->snapZone == 2;
+    const ZoneView& v = stage ? sv : mv;
+    const RECT& z = stage ? L.stageZone : L.mapZone;
+    HPEN pen = CreatePen(PS_SOLID, 1, kOrange);
+    HGDIOBJ old = SelectObject(dc, pen);
+    if (st->snap.hasGuideX) {
+      int gx = (int)std::lround(v.ox + (st->snap.guideX - v.bounds.x) * v.scale);
+      MoveToEx(dc, gx, z.top, nullptr); LineTo(dc, gx, z.bottom);
+    }
+    if (st->snap.hasGuideY) {
+      int gy = (int)std::lround(v.oy + (st->snap.guideY - v.bounds.y) * v.scale);
+      MoveToEx(dc, z.left, gy, nullptr); LineTo(dc, z.right, gy);
+    }
+    SelectObject(dc, old); DeleteObject(pen);
   }
   // params: left follows selection, right always actual stage
   roundRect(dc, L.mapParams, 8, kPanel, RGB(60, 60, 66), 1);
@@ -6194,7 +6221,10 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         double cx = (r.left + r.right) / 2.0, cy = (r.top + r.bottom) / 2.0;
         double ang = std::atan2(pt.x - cx, -(pt.y - cy)) * 180.0 /
                      3.141592653589793;
-        st->screens[st->selScreen].rotation = std::lround(ang);
+        double ra = std::lround(ang);
+        for (double t : {0.0, 90.0, -90.0, 180.0, -180.0})
+          if (std::abs(ra - t) <= 4) ra = t;  // rotation snap
+        st->screens[st->selScreen].rotation = ra;
         redraw(); return 0;
       }
       if (!st->dragKind || st->dragIdx < 0) return 0;
@@ -6203,6 +6233,35 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       Rect nr = adou::geo::dragLayerRect(st->dragOrig, st->dragMode, dx, dy);
       nr.width = std::max(16.0, nr.width);
       nr.height = std::max(16.0, nr.height);
+      // All boxes snap: mapping block <-> other screens + display
+      // frames; stage block <-> other stage blocks; display frame
+      // <-> other displays + screen blocks. Edge/centre, guides.
+      {
+        std::vector<Rect> refs;
+        if (st->dragKind == 1) {
+          for (size_t i = 0; i < st->screens.size(); ++i)
+            if ((int)i != st->dragIdx) refs.push_back(st->screens[i].mapRect);
+          for (auto& d : st->displays)
+            if (d.visible) refs.push_back(displayPlaneRect(d));
+        } else if (st->dragKind == 2) {
+          for (size_t i = 0; i < st->screens.size(); ++i)
+            if ((int)i != st->dragIdx) refs.push_back(st->screens[i].stageRect);
+        } else if (st->dragKind == 3) {
+          for (size_t i = 0; i < st->displays.size(); ++i)
+            if ((int)i != st->dragIdx && st->displays[i].visible)
+              refs.push_back(displayPlaneRect(st->displays[i]));
+          for (auto& sc : st->screens) refs.push_back(sc.mapRect);
+        }
+        // same screen-feel as canvas (12 units at canvas scale):
+        // ~7 screen px in this zone, clamped so it never sticks hard
+        double thr = std::max(12.0, std::min(96.0,
+            7.0 / std::max(0.01, st->dragScale)));
+        st->snap = adou::geo::snapLayerRect(nr, st->dragMode, refs, {}, thr);
+        st->snapZone = st->dragKind == 2 ? 2 : 1;
+        nr = st->snap.rect;
+        nr.width = std::max(16.0, nr.width);
+        nr.height = std::max(16.0, nr.height);
+      }
       if (st->dragKind == 1 &&
           st->dragIdx < (int)st->screens.size())
         st->screens[st->dragIdx].mapRect = nr;
@@ -6221,6 +6280,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     case WM_LBUTTONUP:
       st->dragKind = 0; st->dragIdx = -1; st->rotating = false;
+      st->snap = SnapResult{}; st->snapZone = 0;
       ReleaseCapture();
       return 0;
     case WM_CLOSE:
@@ -6259,6 +6319,11 @@ static ScreenDlgState demoScreenState() {
   s2.mapRect = {960, 0, 960, 1080}; s2.stageRect = {1920, 0, 960, 1080};
   st.screens = {s1, s2};
   st.selDisplay = 0; st.selScreen = 1; st.focusScreen = true;
+  // demo snap guides for screenshot: screen 2 left edge snapped to
+  // screen 1 right edge / display centre line x=960, centre y=540
+  st.dragKind = 1; st.dragIdx = 1; st.snapZone = 1;
+  st.snap.hasGuideX = true; st.snap.guideX = 960;
+  st.snap.hasGuideY = true; st.snap.guideY = 540;
   return st;
 }
 static void openScreenMgmt() {
@@ -6469,6 +6534,26 @@ static int runSelftest() {
     check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
               adou::scr::dimAlpha(100) == 255,
           "outside-frame dim 0/50/100");
+    // screen-management snapping: map block to display edge,
+    // stage block to other stage block, display frame to screen
+    {
+      auto a = adou::geo::snapLayerRect({970, 10, 960, 1080}, "move",
+          {{0, 0, 960, 1080}}, {{0, 0, 1920, 1080}}, 48);
+      check(a.rect.x == 960 && a.hasGuideX,
+            "screen map block snaps to screen/display edge");
+      auto b = adou::geo::snapLayerRect({1930, 0, 960, 1080}, "move",
+          {{0, 0, 1920, 1080}}, {}, 48);
+      check(b.rect.x == 1920 && b.hasGuideX,
+            "stage block snaps to other stage block");
+      auto c2 = adou::geo::snapLayerRect({0, 0, 1910, 1080}, "resize-e",
+          {{0, 0, 1920, 1080}}, {}, 48);
+      check(c2.rect.width == 1920 && c2.hasGuideX,
+            "display frame resize snaps to screen edge");
+      auto d2 = adou::geo::snapLayerRect({1200, 300, 960, 1080}, "move",
+          {{0, 0, 960, 1080}}, {}, 48);
+      check(d2.rect.x == 1200 && !d2.hasGuideX,
+            "screen block no snap beyond threshold");
+    }
   }
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {

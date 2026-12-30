@@ -49,6 +49,26 @@ int main() {
     check(s.rect.width == 500 && s.hasGuideX && s.guideX == 500,
           "snap resize edge");
   }
+  // screen-management boxes snap (map/stage/display)
+  {
+    auto a = snapLayerRect({970, 10, 960, 1080}, "move",
+        {{0, 0, 960, 1080}}, {{0, 0, 1920, 1080}}, 48);
+    check(a.rect.x == 960 && a.hasGuideX, "map block snaps edge");
+    auto b = snapLayerRect({1930, 0, 960, 1080}, "move",
+        {{0, 0, 1920, 1080}}, {}, 48);
+    check(b.rect.x == 1920 && b.hasGuideX, "stage block snaps edge");
+    auto c = snapLayerRect({0, 0, 1910, 1080}, "resize-e",
+        {{0, 0, 1920, 1080}}, {}, 48);
+    check(c.rect.width == 1920 && c.hasGuideX, "display frame resize snaps");
+    auto d = snapLayerRect({1200, 300, 960, 1080}, "move",
+        {{0, 0, 960, 1080}}, {}, 48);
+    check(d.rect.x == 1200 && !d.hasGuideX, "screen block beyond threshold");
+    // centre snap: block centre to display centre
+    auto e = snapLayerRect({500, 0, 960, 1080}, "move",
+        {{0, 0, 1920, 1080}}, {}, 48);
+    check(e.rect.x == 480 && e.hasGuideX && e.guideX == 960,
+          "map block centre snaps to display centre");
+  }
   // drop inside screen frame fills screen
   {
     auto d = rectForNewMedia({0, 0, 1920, 1080}, {{0, 0, 1920, 1080}}, {},
