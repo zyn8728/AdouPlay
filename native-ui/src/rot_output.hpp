@@ -7,9 +7,6 @@
 // picture visible with black corners. Falls back to the plain DWM
 // mirror (unrotated) when capture is unavailable -- never black.
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #include <memory>
 
