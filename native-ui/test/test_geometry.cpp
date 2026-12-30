@@ -155,6 +155,22 @@ int main() {
               adou::scr::dimAlpha(100) == 255,
           "outside-frame dim 0/50/100");
   }
+  {
+    Rect maps[1] = {{2560, 0, 1920, 1080}};
+    check(!adou::scr::displayShownInMap({0,0,2560,1600}, maps, 1, true, false),
+          "empty display frame hidden by default");
+    check(adou::scr::displayShownInMap({2560,0,1920,1080}, maps, 1, true, false),
+          "mapped display shown");
+    check(adou::scr::displayShownInMap({0,0,2560,1600}, maps, 1, true, true),
+          "eye force-show empty display");
+    check(!adou::scr::displayShownInMap({2560,0,1920,1080}, maps, 1, false, true),
+          "eye off hides even mapped display");
+    Rect stg[2] = {{-480,25,1920,1080},{1440,25,960,1080}};
+    auto sh = adou::scr::stageOriginShift(stg, 2);
+    check(sh.x == 480 && sh.y == -25 && stg[0].x + sh.x == 0 &&
+              stg[1].x + sh.x == 1920,
+          "stage origin normalized to 0, relative layout kept");
+  }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }

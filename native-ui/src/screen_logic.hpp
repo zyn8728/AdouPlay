@@ -80,6 +80,33 @@ inline int dimAlpha(int dim) {
   return dim * 255 / 100;
 }
 
+// A display frame is drawn in the mapping zone only when a screen
+// block overlaps it, or the user forced it on with the eye toggle.
+// Empty displays (no screen mapped) stay hidden by default
+// (Zhang 2026-12-30: 显示器1空框可以不显示).
+inline bool displayShownInMap(const Rect& plane, const Rect* screens,
+                              int count, bool visible, bool forceShow) {
+  if (!visible) return false;
+  if (forceShow) return true;
+  for (int i = 0; i < count; ++i) {
+    Rect in = intersectRect(plane, screens[i]);
+    if (in.width > 0 && in.height > 0) return true;
+  }
+  return false;
+}
+// Stage origin is always 0,0: shift every stage rect so the union
+// starts at the origin, preserving relative layout. Fixes the
+// -480 origin (stage dragged/loaded with a negative offset made
+// canvas layers sit at negative X). Returns the shift applied;
+// callers shift layers/preset items by the same amount.
+struct Shift { double x = 0, y = 0; };
+inline Shift stageOriginShift(const Rect* rects, int count) {
+  Rect u{0, 0, 0, 0};
+  for (int i = 0; i < count; ++i) u = unionRect(u, rects[i]);
+  if (u.width <= 0 || u.height <= 0) return {};
+  return {-u.x, -u.y};
+}
+
 // Rotated footprint (bounding box) of a stage rect, as the original
 // shows in 实际舞台参数.
 inline Rect footprint(const Rect& r, double rotationDeg) {

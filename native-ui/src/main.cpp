@@ -475,7 +475,8 @@ static std::vector<std::pair<std::wstring,double>> g_savedPos;
 static Rect g_clipRect{0,0,0,0};
 
 // stage (actual screen frame on canvas), prototype single screen
-static Rect kStage{0, 0, 1920, 1080};  // actual stage, screen-mgmt editable
+static Rect kStage{0, 0, 1920, 1080};
+static double g_stageShiftX = 0, g_stageShiftY = 0;  // pending origin fix  // actual stage, screen-mgmt editable
 
 static std::vector<MonitorInfo> enumMonitors() {
   std::vector<MonitorInfo> out;
@@ -602,11 +603,11 @@ static Layout layoutOf(HWND hwnd) {
   double base = std::min(aw / kStage.width, ah / kStage.height);
   L.scale = base * g_canvasZoom;
   L.ox = L.canvasPic.left +
-         (L.canvasPic.right - L.canvasPic.left - kStage.width * L.scale) / 2 +
-         g_canvasPanX;
+         (L.canvasPic.right - L.canvasPic.left - kStage.width * L.scale) / 2 -
+         kStage.x * L.scale + g_canvasPanX;
   L.oy = L.canvasPic.top +
-         (L.canvasPic.bottom - L.canvasPic.top - kStage.height * L.scale) / 2 +
-         g_canvasPanY;
+         (L.canvasPic.bottom - L.canvasPic.top - kStage.height * L.scale) / 2 -
+         kStage.y * L.scale + g_canvasPanY;
   return L;
 }
 // 框外变暗 slider at canvas top-right (default 50)
@@ -1657,6 +1658,12 @@ static bool parseProject(const std::string& s) {
       else layers.push_back(it);
     }
   }
+  // existing project with negative stage origin (-480): content
+  // shifts with the stage so picture stays in the frame
+  for (auto& it : layers) { it.rect.x += g_stageShiftX; it.rect.y += g_stageShiftY; }
+  for (auto& pr : presets)
+    for (auto& it : pr.items) { it.rect.x += g_stageShiftX; it.rect.y += g_stageShiftY; }
+  g_stageShiftX = g_stageShiftY = 0;
   g_presets = std::move(presets);
   g_selectedPreset = g_presets.empty() ? -1 : 0;
   g_playingPreset = -1;
@@ -5148,6 +5155,7 @@ struct DisplayCfg {
   int physW = 1920, physH = 1080;      // 物理尺寸 (editable)
   double planeX = 0, planeY = 0;       // position on mapping plane
   bool visible = true;                 // eye toggle
+  bool forceShow = false;              // eye forced empty frame on
   bool bound = true;                   // bound to a GPU output (rc)
 };
 struct ScreenCfg {
@@ -5166,6 +5174,23 @@ static Rect stageUnion(const std::vector<ScreenCfg>& screens) {
   Rect u{0, 0, 0, 0};
   for (auto& s : screens) u = adou::scr::unionRect(u, s.stageRect);
   return (u.width > 0 && u.height > 0) ? u : Rect{0, 0, 1920, 1080};
+}
+// Shift screens (+layers/presets when asked) so stage union starts
+// at 0,0. Stage position never shows negative origin (-480 bug).
+static void normalizeStageOrigin(bool shiftContent) {
+  if (g_screens.empty()) return;
+  std::vector<Rect> rects;
+  for (auto& sc : g_screens) rects.push_back(sc.stageRect);
+  auto sh = adou::scr::stageOriginShift(rects.data(), (int)rects.size());
+  g_stageShiftX = sh.x; g_stageShiftY = sh.y;
+  if (sh.x == 0 && sh.y == 0) { kStage = stageUnion(g_screens); return; }
+  for (auto& sc : g_screens) { sc.stageRect.x += sh.x; sc.stageRect.y += sh.y; }
+  if (shiftContent) {
+    for (auto& l : g_layers) { l->rect.x += sh.x; l->rect.y += sh.y; }
+    for (auto& pr : g_presets)
+      for (auto& it : pr.items) { it.rect.x += sh.x; it.rect.y += sh.y; }
+  }
+  kStage = stageUnion(g_screens);
 }
 static void initScreenModel() {
   if (!g_displays.empty()) return;
@@ -5245,10 +5270,11 @@ static std::string screenModelJson() {
     std::snprintf(b, sizeof b,
         "\"displayCfg\":{\"name\":\"%s\",\"rc\":[%ld,%ld,%ld,%ld],"
         "\"primary\":%d,\"physW\":%d,\"physH\":%d,\"planeX\":%.0f,"
-        "\"planeY\":%.0f,\"visible\":%d,\"bound\":%d},\n",
+        "\"planeY\":%.0f,\"visible\":%d,\"bound\":%d,\"forceShow\":%d},\n",
         jsonEscape(toUtf8(d.name)).c_str(), d.rc.left, d.rc.top,
         d.rc.right, d.rc.bottom, d.primary ? 1 : 0, d.physW, d.physH,
-        d.planeX, d.planeY, d.visible ? 1 : 0, d.bound ? 1 : 0);
+        d.planeX, d.planeY, d.visible ? 1 : 0, d.bound ? 1 : 0,
+        d.forceShow ? 1 : 0);
     s += b;
   }
   for (auto& sc : g_screens) {
@@ -5312,6 +5338,7 @@ static void loadScreenModelLines(const std::string& buf) {
       d.planeY = numAfter(line, "\"planeY\":");
       d.visible = numAfter(line, "\"visible\":") != 0;
       d.bound = numAfter(line, "\"bound\":") != 0;
+      d.forceShow = numAfter(line, "\"forceShow\":") != 0;
       displays.push_back(d);
     } else if (line.find("\"screenCfg\"") != std::string::npos) {
       ScreenCfg sc;
@@ -5328,7 +5355,7 @@ static void loadScreenModelLines(const std::string& buf) {
   if (!screens.empty()) {
     g_displays = displays;
     g_screens = screens;
-    kStage = stageUnion(g_screens);
+    normalizeStageOrigin(false);
   }
 }
 static bool screenStageRectFwd(int i, Rect& r) {
@@ -5354,6 +5381,7 @@ struct ScreenDlgState {
   SnapResult snap; int snapZone = 0;
   // inline numeric editing (params + 物理尺寸 in the list)
   int editField = -1; std::wstring editBuf;
+  bool editSelectAll = false; bool caretOn = true;
   std::wstring toast;
   bool done = false;
 };
@@ -5403,10 +5431,19 @@ static RECT zoneRect(const ZoneView& v, const Rect& r) {
           (LONG)std::lround(v.ox + (r.x + r.width - v.bounds.x) * v.scale),
           (LONG)std::lround(v.oy + (r.y + r.height - v.bounds.y) * v.scale)};
 }
+static bool displayShown(const ScreenDlgState& st, int i) {
+  std::vector<Rect> maps;
+  for (auto& sc : st.screens) maps.push_back(sc.mapRect);
+  auto& d = st.displays[i];
+  return adou::scr::displayShownInMap(displayPlaneRect(d), maps.data(),
+                                      (int)maps.size(), d.visible,
+                                      d.forceShow);
+}
 static Rect mapBounds(const ScreenDlgState& st) {
   Rect u{0, 0, 0, 0};
-  for (auto& d : st.displays)
-    if (d.visible) u = adou::scr::unionRect(u, displayPlaneRect(d));
+  for (size_t i = 0; i < st.displays.size(); ++i)
+    if (displayShown(st, (int)i))
+      u = adou::scr::unionRect(u, displayPlaneRect(st.displays[i]));
   for (auto& s : st.screens) u = adou::scr::unionRect(u, s.mapRect);
   return (u.width > 0) ? u : Rect{0, 0, 1920, 1080};
 }
@@ -5427,7 +5464,7 @@ static void applyScreenModel(const ScreenDlgState& st) {
     }
     (void)r; (void)t;
   }
-  kStage = stageUnion(g_screens);  // canvas covers the actual stage
+  normalizeStageOrigin(true);  // origin 0,0; layers shift with stage
   logOutput("screen model applied screens=" +
             std::to_string(g_screens.size()) + " displays=" +
             std::to_string(g_displays.size()));
@@ -5550,9 +5587,30 @@ static void sfieldSet(ScreenDlgState* st, int id, double v) {
 static void drawSField(HDC dc, ScreenDlgState* st, RECT rc, int id) {
   g_sfields.push_back({rc, id});
   bool editing = st->editField == id;
-  roundRect(dc, rc, 5, kField, editing ? kOrange : RGB(70, 70, 78), 1);
-  drawText(dc, editing ? st->editBuf : fmtNum(sfieldValue(st, id)),
-           {rc.left + 6, rc.top, rc.right - 3, rc.bottom}, kText, 13);
+  roundRect(dc, rc, 5, kField, editing ? kOrange : RGB(70, 70, 78),
+            editing ? 2 : 1);
+  std::wstring text = editing ? st->editBuf : fmtNum(sfieldValue(st, id));
+  if (editing && st->editSelectAll && !text.empty()) {
+    SIZE sz{}; HFONT f = font(13, false);
+    HGDIOBJ of = SelectObject(dc, f);
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    SelectObject(dc, of); DeleteObject(f);
+    int hw = std::min((long)sz.cx + 6, rc.right - rc.left - 6);
+    roundRect(dc, {rc.left + 3, rc.top + 3, rc.left + 3 + hw,
+                   rc.bottom - 3}, 4, RGB(120, 72, 10),
+              RGB(120, 72, 10), 1);
+  }
+  drawText(dc, text, {rc.left + 6, rc.top, rc.right - 3, rc.bottom},
+           kText, 13);
+  if (editing && st->caretOn) {
+    SIZE sz{}; HFONT f = font(13, false);
+    HGDIOBJ of = SelectObject(dc, f);
+    GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+    SelectObject(dc, of); DeleteObject(f);
+    int cx = std::min(rc.right - 4, rc.left + 7 + (int)sz.cx);
+    fillRect(dc, {cx, rc.top + 4, cx + 2, rc.bottom - 4},
+             RGB(255, 255, 255));
+  }
 }
 static void drawParamRow(HDC dc, ScreenDlgState* st, int x, int y, int w,
                          const wchar_t* l1, int f1, const wchar_t* l2,
@@ -5631,8 +5689,9 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
     bool sel = (int)i == st->selDisplay && !st->focusScreen;
     roundRect(dc, r, 6, sel ? RGB(74, 56, 30) : kPanel,
               sel ? kOrange : RGB(60, 60, 66), 1);
-    drawText(dc, d.visible ? L"◉" : L"○", {r.left + 6, r.top + 4,
-             r.left + 30, r.top + 28}, d.visible ? kText : kMuted, 13,
+    drawText(dc, displayShown(*st, (int)i) ? L"◉" : L"○",
+             {r.left + 6, r.top + 4, r.left + 30, r.top + 28},
+             displayShown(*st, (int)i) ? kText : kMuted, 13,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     drawText(dc, d.name, {r.left + 32, r.top + 2, r.right - 30, r.top + 28},
              kText, 13, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
@@ -5700,7 +5759,7 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
   ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
   for (size_t i = 0; i < st->displays.size(); ++i) {
     auto& d = st->displays[i];
-    if (!d.visible) continue;
+    if (!displayShown(*st, (int)i)) continue;  // empty frame hidden
     RECT r = zoneRect(mv, displayPlaneRect(d));
     bool sel = (int)i == st->selDisplay && !st->focusScreen;
     frameRect(dc, r, sel ? kOrange : RGB(120, 110, 200), sel ? 2 : 1);
@@ -5882,6 +5941,7 @@ static void sdlgCommitEdit(ScreenDlgState* st) {
     sfieldSet(st, st->editField, v);
   st->editField = -1;
   st->editBuf.clear();
+  st->editSelectAll = false;
 }
 static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
                                       LPARAM lp) {
@@ -5897,6 +5957,9 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
     }
     case WM_ERASEBKGND: return 1;
     case WM_SIZE: redraw(); return 0;
+    case WM_TIMER:
+      if (st->editField >= 0) { st->caretOn = !st->caretOn; redraw(); }
+      return 0;
     case WM_MOUSEWHEEL: {
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       ScreenToClient(hwnd, &pt);
@@ -5915,12 +5978,15 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       if (st->editField < 0) return 0;
       wchar_t ch = (wchar_t)wp;
       if (ch == L'\r') { sdlgCommitEdit(st); redraw(); }
-      else if (ch == 27) { st->editField = -1; st->editBuf.clear(); redraw(); }
+      else if (ch == 27) { st->editField = -1; st->editBuf.clear(); st->editSelectAll = false; redraw(); }
       else if (ch == L'\b') {
-        if (!st->editBuf.empty()) st->editBuf.pop_back();
+        if (st->editSelectAll) { st->editBuf.clear(); st->editSelectAll = false; }
+        else if (!st->editBuf.empty()) st->editBuf.pop_back();
         redraw();
       } else if ((ch >= L'0' && ch <= L'9') || ch == L'-') {
+        if (st->editSelectAll) { st->editBuf.clear(); st->editSelectAll = false; }
         if (st->editBuf.size() < 10) st->editBuf += ch;
+        st->caretOn = true;
         redraw();
       }
       return 0;
@@ -5999,6 +6065,8 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         st->editField = f.id;
         st->editBuf = fmtNum(sfieldValue(st, f.id));
+        st->editSelectAll = true;  // click: select all + caret
+        st->caretOn = true;
         SetFocus(hwnd);
         redraw(); return 0;
       }
@@ -6052,7 +6120,13 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
           st->selDisplay = std::max(
               0, std::min(st->selDisplay, (int)st->displays.size() - 1));
         } else if (pt.x < r.left + 32 && pt.y < r.top + 30) {
-          st->displays[i].visible = !st->displays[i].visible;
+          if (displayShown(*st, (int)i)) {
+            st->displays[i].visible = false;
+            st->displays[i].forceShow = false;
+          } else {
+            st->displays[i].visible = true;
+            st->displays[i].forceShow = true;  // eye brings empty frame
+          }
           st->selDisplay = (int)i; st->focusScreen = false;
         } else {
           st->selDisplay = (int)i; st->focusScreen = false;
@@ -6193,7 +6267,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       }
       for (int i = (int)st->displays.size() - 1; i >= 0; --i) {
         auto& d = st->displays[i];
-        if (!d.visible) continue;
+        if (!displayShown(*st, i)) continue;
         RECT r = zoneRect(mv, displayPlaneRect(d));
         std::string hm = (i == st->selDisplay && !st->focusScreen)
                              ? handleMode(r, pt) : "";
@@ -6241,14 +6315,15 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         if (st->dragKind == 1) {
           for (size_t i = 0; i < st->screens.size(); ++i)
             if ((int)i != st->dragIdx) refs.push_back(st->screens[i].mapRect);
-          for (auto& d : st->displays)
-            if (d.visible) refs.push_back(displayPlaneRect(d));
+          for (size_t i2 = 0; i2 < st->displays.size(); ++i2)
+            if (displayShown(*st, (int)i2))
+              refs.push_back(displayPlaneRect(st->displays[i2]));
         } else if (st->dragKind == 2) {
           for (size_t i = 0; i < st->screens.size(); ++i)
             if ((int)i != st->dragIdx) refs.push_back(st->screens[i].stageRect);
         } else if (st->dragKind == 3) {
           for (size_t i = 0; i < st->displays.size(); ++i)
-            if ((int)i != st->dragIdx && st->displays[i].visible)
+            if ((int)i != st->dragIdx && displayShown(*st, (int)i))
               refs.push_back(displayPlaneRect(st->displays[i]));
           for (auto& sc : st->screens) refs.push_back(sc.mapRect);
         }
@@ -6319,6 +6394,8 @@ static ScreenDlgState demoScreenState() {
   s2.mapRect = {960, 0, 960, 1080}; s2.stageRect = {1920, 0, 960, 1080};
   st.screens = {s1, s2};
   st.selDisplay = 0; st.selScreen = 1; st.focusScreen = true;
+  st.editField = SF_STAGE_X; st.editBuf = L"1920";
+  st.editSelectAll = true; st.caretOn = true;
   // demo snap guides for screenshot: screen 2 left edge snapped to
   // screen 1 right edge / display centre line x=960, centre y=540
   st.dragKind = 1; st.dragIdx = 1; st.snapZone = 1;
@@ -6339,6 +6416,7 @@ static void openScreenMgmt() {
       WS_OVERLAPPEDWINDOW | WS_VISIBLE, rc.left + 40, rc.top + 40,
       1400, 860, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!dlg) { g_sdlg = nullptr; return; }
+  SetTimer(dlg, 7, 500, nullptr);  // caret blink
   EnableWindow(g_main, FALSE);
   MSG m;
   while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -6534,6 +6612,22 @@ static int runSelftest() {
     check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
               adou::scr::dimAlpha(100) == 255,
           "outside-frame dim 0/50/100");
+    {
+      Rect maps[1] = {{2560, 0, 1920, 1080}};
+      check(!adou::scr::displayShownInMap({0, 0, 2560, 1600}, maps, 1,
+                                          true, false),
+            "empty display frame hidden in mapping zone");
+      check(adou::scr::displayShownInMap({2560, 0, 1920, 1080}, maps, 1,
+                                         true, false),
+            "display with screen mapped is shown");
+      check(adou::scr::displayShownInMap({0, 0, 2560, 1600}, maps, 1,
+                                         true, true),
+            "eye toggle brings empty display frame back");
+      Rect stg[1] = {{-480, 25, 1920, 1080}};
+      auto sh = adou::scr::stageOriginShift(stg, 1);
+      check(sh.x == 480 && sh.y == -25,
+            "stage origin shift fixes -480 to 0");
+    }
     // screen-management snapping: map block to display edge,
     // stage block to other stage block, display frame to screen
     {
