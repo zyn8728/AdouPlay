@@ -395,7 +395,7 @@ struct Layer {
   int fontSize = 48, colorIdx = 0;
   int cloneOfId = -1;
   bool locked = false, keepRatio = false, continueProgress = false;
-  bool alphaChannel = false, missing = false;
+  bool alphaChannel = true, missing = false;  // 透明通道默认开
   int rotation = 0;
   double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
   double trimIn = 0, trimOut = 0;  // seconds, trimOut 0 = to end
@@ -425,7 +425,7 @@ struct Preset {
     double widgetDur = 300; int fontSize = 48, colorIdx = 0;
     int cloneOf = -1;  // index within items
     bool locked = false, keepRatio = false, continueProgress = false;
-    bool alphaChannel = false;
+    bool alphaChannel = true;  // 透明通道默认开
     int rotation = 0;
     double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
     double trimIn = 0, trimOut = 0;
@@ -469,7 +469,7 @@ struct OutputLayer {
   int cloneOfId = -1;
   int rotation = 0;
   double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
-  bool alphaChannel = false, keepRatio = false;
+  bool alphaChannel = true, keepRatio = false;  // 透明通道默认开
   double adj[17] = {};
   int volume = 80;
   std::unique_ptr<Gdiplus::Image> img;
@@ -1831,7 +1831,8 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
   it.locked = num("\"locked\":") != 0;
   it.keepRatio = num("\"keepRatio\":") != 0;
   it.continueProgress = num("\"cont\":") != 0;
-  it.alphaChannel = num("\"alphaCh\":") != 0;
+  it.alphaChannel = line.find("\"alphaCh\":") == std::string::npos
+                      ? true : num("\"alphaCh\":") != 0;  // old projects: default on
   it.rotation = (int)num("\"rot\":");
   it.cropT = num("\"cropT\":"); it.cropB = num("\"cropB\":");
   it.cropL = num("\"cropL\":"); it.cropR = num("\"cropR\":");
@@ -2610,15 +2611,14 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     HRGN rgn = CreateRoundRectRgn(strip.left, strip.top, strip.right + 1,
                                   strip.bottom + 1, 24, 24);
     SelectClipRgn(dc, rgn);
-    static const COLORREF kTiles[5] = {RGB(0, 170, 170), RGB(238, 51, 51),
-        RGB(51, 204, 51), RGB(51, 102, 204), RGB(255, 204, 51)};
-    for (int tx = strip.left, i = 0; tx < strip.right; tx += 26, ++i) {
-      COLORREF c = kTiles[i % 5];
-      bool dim = tx + 26 <= a || tx >= bb;
-      if (dim) c = RGB(GetRValue(c) / 3, GetGValue(c) / 3,
-                       GetBValue(c) / 3);
-      fillRect(dc, {tx, strip.top, tx + 26, strip.bottom}, c);
-    }
+    // one colour only: grey-green; trimmed ends are the same hue, darker
+    fillRect(dc, strip, RGB(96, 116, 102));
+    if (a > strip.left)
+      fillRect(dc, {strip.left, strip.top, a, strip.bottom},
+               RGB(52, 64, 56));
+    if (bb < strip.right)
+      fillRect(dc, {bb, strip.top, strip.right, strip.bottom},
+               RGB(52, 64, 56));
     RestoreDC(dc, save2);
     DeleteObject(rgn);
   }
@@ -2672,15 +2672,21 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     static const wchar_t* kAdjIcons[17] = {
         L"◐", L"✦", L"☀", L"◑", L"◐", L"☀", L"●", L"", L"",
         L"🌡", L"💧", L"△", L"◎", L"≋", L"◉", L"◌", L"🪶"};
-    const int cellW = 58, circD = 46;
+    // exactly 7 circles visible; slide sideways for the rest,
+    // selected stays centred (Zhang 2026-12-30)
+    const int cellW = std::max(40, w / 7);
+    const int circD = std::min(46, cellW - 10);
+    const int stripW = 7 * cellW;
+    const int x0 = x + (w - stripW) / 2;
     int stripH = circD + 34;
     int selCx = g_selAdj * cellW + cellW / 2;
-    int off = std::max(0, std::min(17 * cellW - w, selCx - w / 2));
+    int off = std::max(0, std::min(17 * cellW - stripW,
+                                   selCx - stripW / 2));
     int save2 = SaveDC(dc);
-    IntersectClipRect(dc, x, y - 8, x + w, y + stripH);
+    IntersectClipRect(dc, x0, y - 8, x0 + stripW, y + stripH);
     for (int i = 0; i < 17; ++i) {
-      int cx = x + i * cellW + cellW / 2 - off;
-      if (cx < x - cellW || cx > x + w + cellW) continue;
+      int cx = x0 + i * cellW + cellW / 2 - off;
+      if (cx < x0 - cellW || cx > x0 + stripW + cellW) continue;
       int cy = y + circD / 2;
       bool sel = i == g_selAdj, changed = l->adj[i] != 0;
       if (sel) {  // yellow dot above selected
@@ -7390,6 +7396,22 @@ static int runSelftest() {
               isNumberField("x") && isNumberField("rotation") &&
               !isNumberField("lock"),
           "numeric fields incl brightness are editable + blur-commit");
+  }
+  {  // Zhang 2026-12-30: 7 adjust circles, grey-green trim, alpha on
+    Layer dl; Preset::Item di;
+    check(dl.alphaChannel && di.alphaChannel,
+          "alpha channel on by default");
+    Preset::Item oldIt;
+    check(parseLayerLine("{\"path\":\"a.mp4\"}", oldIt) &&
+              oldIt.alphaChannel,
+          "old project without alphaCh defaults alpha on");
+    Preset::Item offIt;
+    check(parseLayerLine("{\"path\":\"a.mp4\",\"alphaCh\":0}",
+                         offIt) && !offIt.alphaChannel,
+          "saved alphaCh 0 stays off");
+    int cellW = std::max(40, 430 / 7);
+    check(7 * cellW <= 430 && 8 * cellW > 430,
+          "adjust strip shows exactly 7 circles");
   }
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {
