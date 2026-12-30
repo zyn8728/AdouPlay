@@ -413,6 +413,15 @@ static int g_selAdj = 0;
 static std::string g_editId;
 static std::wstring g_editBuf;
 static int g_paramScroll = 0;
+static int g_paramContentH = 0;   // for scrollbar thumb
+static int g_presetScroll = 0;
+static int g_presetSlotW = 208;   // 调整大小 80..600, persisted in project
+static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
+static double g_canvasZoom = 1.0, g_canvasPanX = 0, g_canvasPanY = 0;
+static bool g_handTool = false;
+static bool g_multiAudio = false;
+static int g_prevVolume = 80;
+static int g_hoverLayer = -1;     // progress-row hover highlight
 static bool g_bindShortcut = false;
 static bool g_locked = false;
 static HWND g_lockWnd = nullptr;
@@ -505,38 +514,71 @@ static std::wstring displayInfoText() {
          std::to_wstring(m.rc.bottom - m.rc.top);
 }
 
-// layout rects (client coords)
+// layout rects (client coords) — proportions follow v0.20.13
+// (ui-real-0213.png): canvas module top-left (~69% wide, progress
+// rows inside its bottom), right column 回看 + mini progress +
+// 参数设置， presets one full row across the bottom, status last.
 struct Layout {
-  RECT top, canvas, monitor, progress, volume, params, presets, status;
+  RECT top, canvas, canvasPic, transport, monitor, monitorPic,
+       miniProgress, params, presets, presetSlots, status;
+  RECT progress{}, volume{};  // first transport row bar / volume pill
   double scale = 1, ox = 0, oy = 0;  // canvas logical -> client
 };
+static int videoLayerCount() {
+  int n = 0;
+  for (auto& l : g_layers) if (l->video && l->cloneOfId < 0) ++n;
+  return n;
+}
 static Layout layoutOf(HWND hwnd) {
   RECT c;
   GetClientRect(hwnd, &c);
   Layout L;
   int W = c.right, H = c.bottom;
-  L.top = {0, 0, W, 44};
-  L.status = {0, H - 26, W, H};
-  int presetH = 150;
-  L.presets = {0, H - 26 - presetH, W, H - 26};
-  int midY = 44, midH = H - 26 - presetH - 44;
-  int canvasW = (int)(W * 0.52);
-  L.canvas = {8, midY + 8, canvasW - 4, midY + midH - 8};
-  int rx = canvasW + 4;
-  int monH = (int)((W - rx - 8) * 9.0 / 16.0) + 28;
-  monH = std::min(monH, midH - 110);
-  L.monitor = {rx, midY + 8, W - 8, midY + 8 + monH};
-  L.progress = {rx, L.monitor.bottom + 10, W - 8, L.monitor.bottom + 42};
-  L.volume = {rx, L.progress.bottom + 10, W - 8, L.progress.bottom + 36};
-  L.params = {rx, L.volume.bottom + 8, W - 8, midY + midH - 8};
-  // fit stage into canvas area
-  double aw = L.canvas.right - L.canvas.left - 24;
-  double ah = L.canvas.bottom - L.canvas.top - 24;
-  L.scale = std::min(aw / kStage.width, ah / kStage.height);
-  L.ox = L.canvas.left + (L.canvas.right - L.canvas.left -
-                          kStage.width * L.scale) / 2;
-  L.oy = L.canvas.top + (L.canvas.bottom - L.canvas.top -
-                         kStage.height * L.scale) / 2;
+  L.top = {0, 0, W, 36};
+  L.status = {0, H - 24, W, H};
+  int presetH = std::max(220, std::min(340, (int)(H * 0.36)));
+  L.presets = {0, H - 24 - presetH, W, H - 24};
+  L.presetSlots = {0, L.presets.top + 30, W, L.presets.bottom};
+  int midY = 36, midH = L.presets.top - midY;
+  int rightW = std::max(400, std::min(520, (int)(W * 0.305)));
+  int leftW = W - rightW - 16;
+  L.canvas = {8, midY + 6, 8 + leftW, midY + midH - 6};
+  int rows = std::min(videoLayerCount(), 4);
+  int transportH = rows ? rows * 46 + 10 : 0;
+  L.transport = {L.canvas.left + 8, L.canvas.bottom - transportH,
+                 L.canvas.right - 8, L.canvas.bottom - 6};
+  L.canvasPic = {L.canvas.left + 8, L.canvas.top + 30,
+                 L.canvas.right - 8, L.transport.top - 4};
+  int rx = L.canvas.right + 8;
+  L.monitor = {rx, midY + 6, W - 8, 0};
+  int picW = W - 8 - rx - 20;
+  int picH = picW * 9 / 16;
+  L.monitorPic = {rx + 10, L.monitor.top + 28, rx + 10 + picW,
+                  L.monitor.top + 28 + picH};
+  L.monitor.bottom = L.monitorPic.bottom + 8;
+  int miniH = rows ? rows * 20 + 6 : 0;
+  L.miniProgress = {rx, L.monitor.bottom + 4, W - 8,
+                    L.monitor.bottom + 4 + miniH};
+  L.params = {rx, L.miniProgress.bottom + 6, W - 8, midY + midH - 6};
+  if (rows) {
+    // first transport row: pause btn + bar + time + volume pill
+    RECT row{L.transport.left, L.transport.top + 4, L.transport.right,
+             L.transport.top + 44};
+    L.progress = {row.left + 44, row.top + 4, row.right - 300,
+                  row.bottom - 4};
+    L.volume = {row.right - 190, row.top + 4, row.right, row.bottom - 4};
+  }
+  // fit stage into canvas picture area (manual zoom/pan on top)
+  double aw = L.canvasPic.right - L.canvasPic.left - 16;
+  double ah = L.canvasPic.bottom - L.canvasPic.top - 16;
+  double base = std::min(aw / kStage.width, ah / kStage.height);
+  L.scale = base * g_canvasZoom;
+  L.ox = L.canvasPic.left +
+         (L.canvasPic.right - L.canvasPic.left - kStage.width * L.scale) / 2 +
+         g_canvasPanX;
+  L.oy = L.canvasPic.top +
+         (L.canvasPic.bottom - L.canvasPic.top - kStage.height * L.scale) / 2 +
+         g_canvasPanY;
   return L;
 }
 static POINT toClient(const Layout& L, double x, double y) {
@@ -805,8 +847,8 @@ static void refreshOutputMirror() {
                   L"（详情见软件目录 output.log）");
       else if (g_paused) o->mpv->setPaused(true);
       if (ok) {
-        o->mpv->setPropNum("brightness", std::max(-100.0, std::min(100.0, l->adj[0]*0.6 + l->adj[5]*0.6)));
-        o->mpv->setPropNum("contrast", l->adj[4]);
+        o->mpv->setPropNum("brightness", std::max(-100.0, std::min(100.0, l->adj[0]*0.6 + l->adj[5]*0.6 + g_brightness)));
+        o->mpv->setPropNum("contrast", std::max(-100.0, std::min(100.0, l->adj[4] + g_contrast)));
         o->mpv->setPropNum("saturation", std::max(-100.0, std::min(100.0, l->adj[7] + l->adj[8]*0.5)));
         o->mpv->setPropNum("video-rotate", l->rotation);
         o->mpv->setPropStr("vf", vfForLayer(l.get()));
@@ -956,8 +998,8 @@ static void applyLayerParams(Layer* l) {
     }
   }
   if (!l->mpv) return;
-  l->mpv->setPropNum("brightness", std::max(-100.0, std::min(100.0, l->adj[0] * 0.6 + l->adj[5] * 0.6)));
-  l->mpv->setPropNum("contrast", std::max(-100.0, std::min(100.0, l->adj[4])));
+  l->mpv->setPropNum("brightness", std::max(-100.0, std::min(100.0, l->adj[0] * 0.6 + l->adj[5] * 0.6 + g_brightness)));
+  l->mpv->setPropNum("contrast", std::max(-100.0, std::min(100.0, l->adj[4] + g_contrast)));
   l->mpv->setPropNum("saturation", std::max(-100.0, std::min(100.0, l->adj[7] + l->adj[8] * 0.5 + l->adj[1] * 0.3)));
   l->mpv->setPropNum("gamma", std::max(-100.0, std::min(100.0, l->adj[1] * 0.4)));
   l->mpv->setPropNum("video-rotate", l->rotation);
@@ -1131,7 +1173,8 @@ static bool saveProject(const std::wstring& file) {
     if (i) s += ",";
     s += "\"" + jsonEscape(toUtf8(g_groups[i])) + "\"";
   }
-  s += "],\n\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
+  s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) + ",\n";
+  s += "\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
        ",\"h\":" + std::to_string((int)kStage.height) + "},\n";
   s += "\"layers\":[\n";
   for (size_t i = 0; i < g_layers.size(); ++i) {
@@ -1235,6 +1278,23 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
   return true;
 }
 static bool openProject(const std::wstring& file) {
+  {
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      DWORD sz = GetFileSize(h, nullptr);
+      std::string buf(sz, '\0');
+      DWORD got = 0;
+      ReadFile(h, buf.data(), sz, &got, nullptr);
+      CloseHandle(h);
+      size_t pos = buf.find("\"presetSlotW\":");
+      if (pos != std::string::npos) {
+        int v = std::atoi(buf.c_str() + pos + 14);
+        if (v >= 80 && v <= 600) g_presetSlotW = v;
+      }
+    }
+  }
   HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
@@ -1298,10 +1358,12 @@ static bool openProject(const std::wstring& file) {
 }
 
 // ---------- painting ----------
-static const COLORREF kBg = RGB(32, 32, 34), kPanel = RGB(44, 44, 48),
-    kText = RGB(235, 235, 238), kMuted = RGB(160, 160, 168),
-    kOrange = RGB(255, 140, 0), kGreen = RGB(60, 200, 110),
-    kFrame = RGB(90, 90, 98);
+static const COLORREF kBg = RGB(26, 26, 26), kPanel = RGB(38, 38, 38),
+    kPanel2 = RGB(46, 46, 46), kLine = RGB(21, 21, 21),
+    kText = RGB(221, 221, 221), kMuted = RGB(154, 154, 154),
+    kOrange = RGB(240, 140, 26), kGreen = RGB(88, 168, 50),
+    kModeGreen = RGB(53, 199, 89), kFrame = RGB(90, 90, 98),
+    kField = RGB(18, 21, 27);
 static HFONT font(int px, bool bold = false) {
   return CreateFontW(-px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,
                      DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
@@ -1321,6 +1383,118 @@ static void frameRect(HDC dc, const RECT& r, COLORREF c, int w) {
   SelectObject(dc, oldBrush);
   DeleteObject(pen);
 }
+static void roundRect(HDC dc, const RECT& r, int rad, COLORREF fill,
+                      COLORREF border, int bw = 1) {
+  HBRUSH br = CreateSolidBrush(fill);
+  HPEN pen = CreatePen(PS_SOLID, bw, border);
+  HGDIOBJ ob = SelectObject(dc, br);
+  HGDIOBJ op = SelectObject(dc, pen);
+  RoundRect(dc, r.left, r.top, r.right, r.bottom, rad * 2, rad * 2);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(br);
+  DeleteObject(pen);
+}
+static void pill(HDC dc, const RECT& r, COLORREF fill) {
+  int rad = (r.bottom - r.top) / 2;
+  roundRect(dc, r, rad, fill, fill, 1);
+}
+static void line(HDC dc, int x1, int y1, int x2, int y2, COLORREF c,
+                 int w = 1) {
+  HPEN pen = CreatePen(PS_SOLID, w, c);
+  HGDIOBJ op = SelectObject(dc, pen);
+  MoveToEx(dc, x1, y1, nullptr);
+  LineTo(dc, x2, y2);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+}
+// One set of line icons (v0.20.13 top bar), drawn in a 16x16 box.
+enum Icon { IC_NONE, IC_FOLDER, IC_GEAR, IC_LAYOUT, IC_MONITOR, IC_OUTPUT,
+            IC_SUN, IC_CONTRAST, IC_LOCK, IC_HAND, IC_FIT, IC_PLUS,
+            IC_MINUS, IC_PLAY, IC_PAUSE, IC_SPEAKER, IC_MUTE, IC_GRID,
+            IC_SCISSORS, IC_ADJUST, IC_CHEVRON };
+static void drawIcon(HDC dc, Icon ic, int cx, int cy, COLORREF c) {
+  int x = cx - 8, y = cy - 8;
+  HPEN pen = CreatePen(PS_SOLID, 1, c);
+  HGDIOBJ op = SelectObject(dc, pen);
+  HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+  auto R = [&](int a, int b, int d, int e) {
+    Rectangle(dc, x + a, y + b, x + d, y + e);
+  };
+  auto Ln = [&](int a, int b, int d, int e) {
+    MoveToEx(dc, x + a, y + b, nullptr);
+    LineTo(dc, x + d, y + e);
+  };
+  switch (ic) {
+    case IC_FOLDER: R(1, 4, 15, 13); Ln(1, 4, 6, 4); Ln(6, 4, 8, 6); break;
+    case IC_GEAR:
+      Ellipse(dc, x + 4, y + 4, x + 12, y + 12);
+      Ellipse(dc, x + 7, y + 7, x + 9, y + 9);
+      Ln(8, 1, 8, 4); Ln(8, 12, 8, 15); Ln(1, 8, 4, 8); Ln(12, 8, 15, 8);
+      Ln(3, 3, 5, 5); Ln(11, 11, 13, 13); Ln(13, 3, 11, 5); Ln(5, 11, 3, 13);
+      break;
+    case IC_LAYOUT: R(1, 2, 15, 14); Ln(6, 2, 6, 14); Ln(6, 8, 15, 8); break;
+    case IC_MONITOR: case IC_OUTPUT:
+      R(1, 3, 15, 12); Ln(5, 15, 11, 15); Ln(8, 12, 8, 15);
+      if (ic == IC_OUTPUT) { Ln(6, 6, 10, 7); Ln(6, 10, 10, 7); }
+      break;
+    case IC_SUN:
+      Ellipse(dc, x + 5, y + 5, x + 11, y + 11);
+      Ln(8, 1, 8, 3); Ln(8, 13, 8, 15); Ln(1, 8, 3, 8); Ln(13, 8, 15, 8);
+      Ln(3, 3, 4, 4); Ln(12, 12, 13, 13); Ln(13, 3, 12, 4); Ln(4, 12, 3, 13);
+      break;
+    case IC_CONTRAST: {
+      Ellipse(dc, x + 2, y + 2, x + 14, y + 14);
+      HBRUSH br = CreateSolidBrush(c);
+      HGDIOBJ b2 = SelectObject(dc, br);
+      Pie(dc, x + 2, y + 2, x + 14, y + 14, x + 8, y + 2, x + 8, y + 14);
+      SelectObject(dc, b2);
+      DeleteObject(br);
+      break;
+    }
+    case IC_LOCK:
+      R(3, 7, 13, 14);
+      Arc(dc, x + 4, y + 1, x + 12, y + 10, x + 4, y + 6, x + 12, y + 6);
+      break;
+    case IC_HAND:
+      Ln(5, 14, 5, 6); Ln(8, 14, 8, 4); Ln(11, 14, 11, 6);
+      Ln(5, 14, 12, 14); Ln(12, 14, 13, 9);
+      break;
+    case IC_FIT:
+      Ln(1, 5, 1, 1); Ln(1, 1, 5, 1); Ln(11, 1, 15, 1); Ln(15, 1, 15, 5);
+      Ln(15, 11, 15, 15); Ln(15, 15, 11, 15); Ln(5, 15, 1, 15);
+      Ln(1, 15, 1, 11);
+      break;
+    case IC_PLUS: Ln(8, 3, 8, 13); Ln(3, 8, 13, 8); break;
+    case IC_MINUS: Ln(3, 8, 13, 8); break;
+    case IC_PLAY: Ln(5, 3, 12, 8); Ln(12, 8, 5, 13); Ln(5, 13, 5, 3); break;
+    case IC_PAUSE: Ln(5, 3, 5, 13); Ln(11, 3, 11, 13); break;
+    case IC_SPEAKER: case IC_MUTE:
+      Ln(2, 6, 5, 6); Ln(5, 6, 9, 3); Ln(9, 3, 9, 13); Ln(9, 13, 5, 10);
+      Ln(5, 10, 2, 10); Ln(2, 10, 2, 6);
+      if (ic == IC_SPEAKER) {
+        Arc(dc, x + 8, y + 4, x + 14, y + 12, x + 12, y + 4, x + 12, y + 12);
+      } else {
+        Ln(11, 6, 14, 10); Ln(14, 6, 11, 10);
+      }
+      break;
+    case IC_GRID: R(1, 1, 15, 15); Ln(8, 1, 8, 15); Ln(1, 8, 15, 8); break;
+    case IC_SCISSORS:
+      Ellipse(dc, x + 1, y + 10, x + 6, y + 15);
+      Ellipse(dc, x + 10, y + 10, x + 15, y + 15);
+      Ln(4, 10, 13, 2); Ln(12, 10, 3, 2);
+      break;
+    case IC_ADJUST:
+      Ellipse(dc, x + 2, y + 2, x + 14, y + 14);
+      Ln(8, 2, 8, 14); Ln(2, 8, 14, 8);
+      break;
+    case IC_CHEVRON: Ln(4, 6, 8, 10); Ln(8, 10, 12, 6); break;
+    default: break;
+  }
+  SelectObject(dc, op);
+  SelectObject(dc, ob);
+  DeleteObject(pen);
+}
 static void drawText(HDC dc, const std::wstring& s, RECT r, COLORREF c,
                      int px = 14, UINT flags = DT_LEFT | DT_VCENTER |
                                                 DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1333,31 +1507,55 @@ static void drawText(HDC dc, const std::wstring& s, RECT r, COLORREF c,
   SelectObject(dc, old);
   DeleteObject(f);
 }
-struct Button { RECT rc; const wchar_t* label; int id; };
+struct Button { RECT rc; const wchar_t* label; int id; Icon icon; };
 static std::vector<Button> topButtons(const Layout& L) {
   std::vector<Button> bs;
-  const wchar_t* labels[] = {L"添加素材", L"保存预案", L"打开工程",
-                             L"保存工程", L"屏幕管理"};
-  int x = 12;
-  for (int i = 0; i < 5; ++i) {
-    int id = i < 4 ? i : 6;
-    bs.push_back({{x, 8, x + 92, 36}, labels[i], id});
-    x += 100;
+  int W = L.top.right;
+  // left group: 文件 设置 布局 | 屏幕管理 输出 | 亮度 0 对比度 0
+  // (no capsules/boxes, 14px, line icons, thin separators drawn apart)
+  struct Item { const wchar_t* label; int id; Icon icon; int w; };
+  Item items[] = {{L"文件", 10, IC_FOLDER, 62},
+                  {L"设置", 11, IC_GEAR, 62},
+                  {L"布局", 12, IC_LAYOUT, 62},
+                  {L"屏幕管理", 6, IC_MONITOR, 92},
+                  {L"输出", 4, IC_OUTPUT, 62}};
+  int x = 96;
+  for (auto& it : items) {
+    bs.push_back({{x, 4, x + it.w, 32}, it.label, it.id, it.icon});
+    x += it.w + 6;
   }
-  int cx = L.top.right / 2 - 90;
-  bs.push_back({{cx, 8, cx + 86, 36}, L"实时模式", 7});
-  bs.push_back({{cx + 94, 8, cx + 180, 36}, L"预编模式", 8});
-  bs.push_back({{L.top.right - 288, 8, L.top.right - 196, 36},
-                g_outputOn ? L"关闭输出" : L"打开输出", 4});
-  bs.push_back({{L.top.right - 188, 8, L.top.right - 100, 36},
-                g_paused ? L"▶ 播放" : L"❚❚ 暂停", 5});
-  bs.push_back({{L.top.right - 92, 8, L.top.right - 12, 36}, L"🔒 锁屏", 9});
+  // brightness / contrast numeric fields (ids 20/21)
+  bs.push_back({{x + 4, 4, x + 118, 32}, L"亮度", 20, IC_SUN});
+  x += 126;
+  bs.push_back({{x, 4, x + 118, 32}, L"对比度", 21, IC_CONTRAST});
+  // right: lock + window controls (frameless top bar)
+  bs.push_back({{W - 148, 4, W - 116, 32}, L"", 9, IC_LOCK});
+  bs.push_back({{W - 108, 4, W - 76, 32}, L"—", 30, IC_NONE});
+  bs.push_back({{W - 72, 4, W - 40, 32}, L"▢", 31, IC_NONE});
+  bs.push_back({{W - 36, 4, W - 4, 32}, L"✕", 32, IC_NONE});
   return bs;
 }
+static RECT modeTabRect(const Layout& L, bool realtime) {
+  int cx = (L.canvas.left + L.canvas.right) / 2;
+  return realtime ? RECT{cx - 92, L.canvas.top + 2, cx, L.canvas.top + 28}
+                  : RECT{cx, L.canvas.top + 2, cx + 92, L.canvas.top + 28};
+}
+static RECT canvasToolRect(const Layout& L, int idx) {
+  int x = L.canvasPic.right - 40;
+  int y = L.canvasPic.bottom - 150 + idx * 38;
+  return {x, y, x + 32, y + 32};
+}
+static int presetCols(const Layout& L) {
+  int w = g_presetSlotW + 10;
+  return std::max(1, (int)(L.presetSlots.right - 16) / w);
+}
 static RECT presetSlotRect(const Layout& L, int idx) {
-  int slotW = 176, slotH = 118, gap = 10;
-  int x = L.presets.left + 12 + idx * (slotW + gap);
-  int y = L.presets.top + 24;
+  int slotW = g_presetSlotW;
+  int slotH = slotW * 9 / 16 + 28;
+  int cols = presetCols(L);
+  int col = idx % cols, row = idx / cols;
+  int x = L.presetSlots.left + 12 + col * (slotW + 10);
+  int y = L.presetSlots.top + 6 + row * (slotH + 10) - g_presetScroll;
   return {x, y, x + slotW, y + slotH};
 }
 static SnapResult g_snap;
@@ -1377,159 +1575,248 @@ static Layer* selLayer() {
 }
 static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   g_fields.clear();
-  fillRect(dc, L.params, kPanel);
-  int x = L.params.left + 10, w = L.params.right - L.params.left - 20;
-  int y = L.params.top + 6 - g_paramScroll;
+  roundRect(dc, L.params, 8, kPanel, kLine, 1);
+  // clip: rows never half-drawn over the preset row (v0.20.13 scrolls)
+  int saved = SaveDC(dc);
+  RECT clip{L.params.left + 2, L.params.top + 2, L.params.right - 12,
+            L.params.bottom - 2};
+  IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+  int x = L.params.left + 12, w = L.params.right - L.params.left - 34;
+  int y0 = L.params.top + 8;
+  int y = y0 - g_paramScroll;
   auto line = [&](int yy) {
-    fillRect(dc, {L.params.left + 8, yy, L.params.right - 8, yy + 1},
-             RGB(70, 70, 78));
+    fillRect(dc, {L.params.left + 10, yy, L.params.right - 14, yy + 1},
+             RGB(58, 58, 58));
   };
+  drawText(dc, L"参数设置", {x, y, x + w, y + 20}, kOrange, 14,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  y += 24;
   Layer* l = selLayer();
-  if (!l) {
-    drawText(dc, L"参数设置", {x, y, x + w, y + 22}, kText, 14,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-    drawText(dc, g_selectedPreset >= 0 &&
-                         g_selectedPreset < (int)g_presets.size()
-                     ? (L"预案：" + g_presets[g_selectedPreset].name +
-                        (g_presets[g_selectedPreset].shortcut
-                             ? L"  快捷键 " +
-                                   std::wstring(1, g_presets[g_selectedPreset].shortcut)
-                             : L""))
-                     : L"点选图层显示参数",
-             {x, y + 26, x + w, y + 50}, kMuted, 13);
-    return;
-  }
-  drawText(dc, l->widget ? L"小工具" : fileNameOf(l->path),
-           {x, y, x + w - 70, y + 22}, l->missing ? RGB(255,90,90) : kText,
-           14, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  if (l->missing)
-    drawText(dc, L"素材缺失", {x + w - 70, y, x + w, y + 22},
-             RGB(255, 90, 90), 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  y += 26; line(y); y += 6;
-  // field helpers
   auto numField = [&](const std::string& id, const wchar_t* label,
                       double v, int fx, int fw, int dec = 0) {
-    drawText(dc, label, {fx, y, fx + 34, y + 24}, kMuted, 12);
-    RECT rc{fx + 34, y, fx + fw, y + 24};
+    int lw = label[0] && !label[1] ? 16 : 30;
+    drawText(dc, label, {fx, y, fx + lw, y + 22}, kMuted, 12);
+    RECT rc{fx + lw, y, fx + fw, y + 22};
     bool editing = g_editId == id;
-    fillRect(dc, rc, editing ? RGB(70, 60, 30) : RGB(38, 38, 42));
-    frameRect(dc, rc, editing ? kOrange : kFrame, 1);
+    roundRect(dc, rc, 5, editing ? RGB(70, 60, 30) : kField,
+              editing ? kOrange : kLine, 1);
     drawText(dc, editing ? g_editBuf : fmtNum(v, dec),
-             {rc.left + 4, rc.top, rc.right - 2, rc.bottom}, kText, 13);
+             {rc.left + 5, rc.top, rc.right - 3, rc.bottom}, kText, 13);
     g_fields.push_back({rc, id});
   };
   auto toggle = [&](const std::string& id, const wchar_t* label, bool on,
                     int fx, int fw) {
-    drawText(dc, label, {fx, y, fx + fw - 40, y + 24}, kMuted, 12);
-    RECT rc{fx + fw - 38, y + 3, fx + fw - 2, y + 21};
-    fillRect(dc, rc, on ? kGreen : RGB(80, 80, 88));
+    drawText(dc, label, {fx, y, fx + fw - 46, y + 22}, kMuted, 12);
+    RECT rc{fx + fw - 40, y + 2, fx + fw - 4, y + 20};
+    pill(dc, rc, on ? kModeGreen : RGB(80, 80, 88));
     int cx = on ? rc.right - 9 : rc.left + 9;
-    HBRUSH br = CreateSolidBrush(RGB(255,255,255));
+    HBRUSH br = CreateSolidBrush(RGB(255, 255, 255));
     HGDIOBJ old = SelectObject(dc, br);
-    Ellipse(dc, cx - 7, y + 5, cx + 7, y + 19);
-    SelectObject(dc, old); DeleteObject(br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, cx - 7, y + 4, cx + 7, y + 18);
+    SelectObject(dc, old);
+    SelectObject(dc, op);
+    DeleteObject(br);
     g_fields.push_back({rc, id});
   };
   auto cycle = [&](const std::string& id, const wchar_t* label,
                    const std::wstring& val, int fx, int fw) {
-    drawText(dc, label, {fx, y, fx + 62, y + 24}, kMuted, 12);
-    RECT rc{fx + 62, y, fx + fw, y + 24};
-    fillRect(dc, rc, RGB(38, 38, 42));
-    frameRect(dc, rc, kFrame, 1);
-    drawText(dc, val, {rc.left + 4, rc.top, rc.right - 2, rc.bottom},
+    int lw = 56;
+    drawText(dc, label, {fx, y, fx + lw, y + 22}, kMuted, 12);
+    RECT rc{fx + lw, y, fx + fw, y + 22};
+    roundRect(dc, rc, 5, kField, kLine, 1);
+    drawText(dc, val, {rc.left + 6, rc.top, rc.right - 18, rc.bottom},
              kText, 13);
+    drawIcon(dc, IC_CHEVRON, rc.right - 10, y + 11, kMuted);
     g_fields.push_back({rc, id});
   };
-  drawText(dc, L"基础参数", {x, y, x + 90, y + 24}, kText, 14,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  RECT lockRc{x + w - 34, y, x + w, y + 24};
-  drawText(dc, l->locked ? L"🔒" : L"🔓", lockRc, kOrange, 15,
-           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  g_fields.push_back({lockRc, "lock"});
-  y += 28;
-  int half = w / 2;
-  toggle("continue", L"延续进度", l->continueProgress, x, half);
-  toggle("alpha", L"透明通道", l->alphaChannel, x + half, half);
-  y += 28;
-  static const wchar_t* kPlayModes[] = {L"正常", L"循环", L"播完定格"};
-  cycle("playmode", L"播放模式", kPlayModes[l->playMode % 3], x, half);
-  cycle("rotation", L"旋转", std::to_wstring(l->rotation) + L"°",
-        x + half, half);
-  y += 28;
-  int q = w / 4;
-  numField("x", L"X", l->rect.x, x, q);
-  numField("y", L"Y", l->rect.y, x + q, q);
-  numField("w", L"W", l->rect.width, x + 2 * q, q);
-  numField("h", L"H", l->rect.height, x + 3 * q, q);
-  y += 28;
-  numField("cropT", L"上", l->cropT, x, q);
-  numField("cropB", L"下", l->cropB, x + q, q);
-  numField("cropL", L"左", l->cropL, x + 2 * q, q);
-  numField("cropR", L"右", l->cropR, x + 3 * q, q);
-  drawText(dc, L"裁剪", {x, y - 28, x + 40, y - 4}, kMuted, 11);
-  y += 28;
-  static const wchar_t* kEndNames[] = {L"循环", L"定格", L"切下一个预案",
-                                       L"跳指定预案"};
+  static const wchar_t* kEndNames[] = {L"↻ 循环", L"❚❚ 定格",
+                                       L"⏭ 切下一个预案", L"⤴ 跳指定预案"};
+  if (!l) {
+    // preset selected: only media name / shortcut / end action
+    const Preset* pr =
+        (g_selectedPreset >= 0 && g_selectedPreset < (int)g_presets.size())
+            ? &g_presets[g_selectedPreset] : nullptr;
+    drawText(dc, L"媒体名称", {x, y, x + 56, y + 22}, kMuted, 12);
+    RECT rc{x + 56, y, x + w, y + 22};
+    roundRect(dc, rc, 5, kField, kLine, 1);
+    drawText(dc, pr ? pr->name : L"点选图层显示参数",
+             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
+    y += 26;
+    drawText(dc, L"快捷键", {x, y, x + 56, y + 22}, kMuted, 12);
+    rc = {x + 56, y, x + w, y + 22};
+    roundRect(dc, rc, 5, kField, g_bindShortcut ? kOrange : kLine, 1);
+    drawText(dc, pr && pr->shortcut ? std::wstring(1, pr->shortcut)
+                                    : L"未设置",
+             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
+    g_fields.push_back({rc, "presetkey"});
+    y += 26;
+    drawText(dc, L"播完动作", {x, y, x + 56, y + 22}, kMuted, 12);
+    rc = {x + 56, y, x + w, y + 22};
+    roundRect(dc, rc, 5, kField, kLine, 1);
+    drawText(dc, pr && !pr->items.empty()
+                     ? kEndNames[pr->items[0].endAction % 4] : L"↻ 循环",
+             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
+    y += 30;
+    g_paramContentH = y + g_paramScroll - y0;
+    RestoreDC(dc, saved);
+    return;
+  }
+  // media name / shortcut / end action rows
+  drawText(dc, L"媒体名称", {x, y, x + 56, y + 22}, kMuted, 12);
+  RECT rc{x + 56, y, x + w, y + 22};
+  roundRect(dc, rc, 5, kField, kLine, 1);
+  drawText(dc, l->widget ? L"小工具" : fileNameOf(l->path),
+           {rc.left + 6, rc.top, rc.right - 64, rc.bottom},
+           l->missing ? RGB(255, 90, 90) : kText, 13);
+  if (l->missing)
+    drawText(dc, L"素材缺失", {rc.right - 62, rc.top, rc.right - 4, rc.bottom},
+             RGB(255, 90, 90), 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  y += 26;
+  drawText(dc, L"快捷键", {x, y, x + 56, y + 22}, kMuted, 12);
+  rc = {x + 56, y, x + w, y + 22};
+  roundRect(dc, rc, 5, kField, g_bindShortcut ? kOrange : kLine, 1);
+  {
+    std::wstring key = L"未设置";
+    if (g_playingPreset >= 0 && g_playingPreset < (int)g_presets.size() &&
+        g_presets[g_playingPreset].shortcut)
+      key = std::wstring(1, g_presets[g_playingPreset].shortcut);
+    drawText(dc, key, {rc.left + 6, rc.top, rc.right - 4, rc.bottom},
+             kText, 13);
+  }
+  g_fields.push_back({rc, "presetkey"});
+  y += 26;
   std::wstring endVal = kEndNames[l->endAction % 4];
   if (l->endAction == EA_JUMP && l->jumpPreset >= 0 &&
       l->jumpPreset < (int)g_presets.size())
     endVal += L" " + std::to_wstring(l->jumpPreset + 1) + L" " +
               g_presets[l->jumpPreset].name;
-  cycle("endaction", L"播完动作", endVal, x, half + 40);
-  if (l->image || l->widget)
-    numField("dwell", L"停留", l->dwellSec, x + half + 44, half - 44);
+  cycle("endaction", L"播完动作", endVal, x, w);
   y += 28;
+  line(y); y += 6;
+  drawText(dc, L"· 基础参数 ·", {x, y, x + 110, y + 22}, kText, 14,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  RECT lockRc{x + w - 26, y, x + w, y + 22};
+  drawIcon(dc, IC_LOCK, lockRc.left + 13, y + 11,
+           l->locked ? kOrange : kMuted);
+  g_fields.push_back({lockRc, "lock"});
+  y += 26;
+  int half = w / 2;
+  toggle("continue", L"延续进度", l->continueProgress, x, half);
+  drawText(dc, l->continueProgress ? L"开" : L"关",
+           {x + half - 44, y, x + half - 42, y + 22}, kMuted, 1);
+  toggle("alpha", L"透明通道", l->alphaChannel, x + half, half);
+  y += 26;
+  static const wchar_t* kPlayModes[] = {L"正常播放", L"循环播放",
+                                        L"播完定格"};
+  cycle("playmode", L"播放模式", kPlayModes[l->playMode % 3], x, w);
+  y += 26;
+  // volume pill (orange gradient approximated in bands)
+  drawText(dc, L"音量", {x, y, x + 56, y + 22}, kMuted, 12);
+  RECT vol{x + 56, y, x + w, y + 22};
+  pill(dc, vol, RGB(58, 58, 64));
+  int vw = (vol.right - vol.left) * g_volume / 100;
+  if (vw > 8) {
+    RECT vf{vol.left, vol.top, vol.left + vw, vol.bottom};
+    for (int i = 0; i < 8; ++i) {
+      RECT band{vf.left + (vf.right - vf.left) * i / 8, vf.top,
+                vf.left + (vf.right - vf.left) * (i + 1) / 8 + 1, vf.bottom};
+      fillRect(dc, band, RGB(240 - i * 4, 140 + i * 10, 26));
+    }
+    // round the left end again
+    pill(dc, {vf.left, vf.top, vf.left + 22, vf.bottom}, RGB(240, 140, 26));
+  }
+  drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 16, y + 11,
+           RGB(255, 255, 255));
+  drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
+           {vol.right - 44, vol.top, vol.right - 10, vol.bottom},
+           RGB(255, 255, 255), 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  g_fields.push_back({vol, "paramvolume"});
+  y += 26;
+  int q = w / 4;
+  drawText(dc, L"位置", {x, y, x + 30, y + 22}, kMuted, 12);
+  numField("x", L"X", l->rect.x, x + 28, q - 6);
+  numField("y", L"Y", l->rect.y, x + q + 20, q - 6);
+  drawText(dc, L"大小", {x + 2 * q + 12, y, x + 2 * q + 42, y + 22},
+           kMuted, 12);
+  numField("w", L"W", l->rect.width, x + 2 * q + 40, q - 18);
+  numField("h", L"H", l->rect.height, x + 3 * q + 20, q - 20);
+  y += 26;
+  cycle("rotation", L"旋转", std::to_wstring(l->rotation) + L"°", x, half);
+  if (l->image || l->widget)
+    numField("dwell", L"停留", l->dwellSec, x + half + 6, half - 6);
+  y += 26;
+  drawText(dc, L"裁剪", {x, y, x + 30, y + 22}, kMuted, 12);
+  numField("cropT", L"上", l->cropT, x + 28, q - 6);
+  numField("cropB", L"下", l->cropB, x + q + 20, q - 6);
+  numField("cropL", L"左", l->cropL, x + 2 * q + 12, q - 6);
+  numField("cropR", L"右", l->cropR, x + 3 * q + 8, q - 8);
+  y += 26;
   if (l->widget) {
     numField("font", L"字号", l->fontSize, x, half);
-    numField("dur", L"时长", l->widgetDur, x + half, half);
-    y += 28;
+    numField("dur", L"时长", l->widgetDur, x + half + 6, half - 6);
+    y += 26;
     cycle("color", L"颜色", L"颜色 " + std::to_wstring(l->colorIdx + 1),
           x, half);
     cycle("wtext", L"文字", l->text.empty() ? L"（双击改）" : l->text,
-          x + half, half);
-    y += 28;
+          x + half + 6, half - 6);
+    y += 26;
   }
   line(y); y += 6;
-  // video trim
-  drawText(dc, L"✂ 视频裁切", {x, y, x + 110, y + 22}, kText, 14,
+  // video trim (Apple-style strip, yellow frame + handles)
+  drawIcon(dc, IC_SCISSORS, x + 8, y + 11, kText);
+  drawText(dc, L"视频裁切", {x + 20, y, x + 92, y + 22}, kText, 14,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  drawText(dc, L"拖两端去头去尾", {x + 120, y, x + w - 50, y + 22},
-           kMuted, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  RECT trimReset{x + w - 46, y, x + w, y + 22};
+  drawText(dc, L"拖两端去头去尾", {x + 96, y, x + w - 46, y + 22}, kMuted,
+           11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  RECT trimReset{x + w - 42, y, x + w, y + 22};
   drawText(dc, L"复原", trimReset, RGB(255, 90, 90), 13,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
   g_fields.push_back({trimReset, "trimreset"});
   y += 26;
   double dur = l->mpv ? l->mpv->duration.load() : 0;
+  if (dur <= 0 && g_screenshotMode) dur = 60;
   double out = l->trimOut > 0 ? l->trimOut : dur;
-  RECT strip{x, y, x + w, y + 26};
-  fillRect(dc, strip, RGB(38, 38, 42));
+  RECT strip{x, y, x + w, y + 30};
+  roundRect(dc, strip, 4, RGB(30, 30, 34), kLine, 1);
+  // thumbnail strip: repeated frames (demo tiles in screenshot)
+  for (int tx = strip.left + 2; tx < strip.right - 26; tx += 28) {
+    RECT tile{tx, strip.top + 3, std::min(tx + 26, (int)strip.right - 2),
+              strip.bottom - 3};
+    fillRect(dc, tile, RGB(52, 58, 66));
+    MoveToEx(dc, tile.left, tile.bottom, nullptr);
+    LineTo(dc, tile.right, tile.top);
+  }
   if (dur > 0) {
     int a = x + (int)(w * l->trimIn / dur);
     int bb = x + (int)(w * out / dur);
-    fillRect(dc, {x, y, a, y + 26}, RGB(70, 70, 76));
-    fillRect(dc, {bb, y, x + w, y + 26}, RGB(70, 70, 76));
-    frameRect(dc, {a, y, bb, y + 26}, RGB(255, 210, 0), 3);
-    drawText(dc, L"‹", {a - 2, y, a + 14, y + 26}, RGB(255,210,0), 18,
+    fillRect(dc, {x, y, a, y + 30}, RGB(20, 20, 22));
+    fillRect(dc, {bb, y, x + w, y + 30}, RGB(20, 20, 22));
+    frameRect(dc, {a, y, bb, y + 30}, RGB(255, 210, 0), 3);
+    fillRect(dc, {a, y, a + 12, y + 30}, RGB(255, 210, 0));
+    fillRect(dc, {bb - 12, y, bb, y + 30}, RGB(255, 210, 0));
+    drawText(dc, L"‹", {a, y, a + 12, y + 30}, RGB(40, 32, 0), 16,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-    drawText(dc, L"›", {bb - 14, y, bb + 2, y + 26}, RGB(255,210,0), 18,
+    drawText(dc, L"›", {bb - 12, y, bb, y + 30}, RGB(40, 32, 0), 16,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     double pos = l->mpv ? l->mpv->timePos.load() : 0;
+    if (g_screenshotMode) pos = 7;
     int px = x + (int)(w * std::max(0.0, std::min(dur, pos)) / dur);
-    fillRect(dc, {px, y, px + 2, y + 26}, RGB(255,255,255));
+    fillRect(dc, {px, y, px + 2, y + 30}, RGB(255, 255, 255));
   }
   g_fields.push_back({strip, "trimstrip"});
-  y += 30;
+  y += 34;
   numField("trimIn", L"从", l->trimIn, x, half, 2);
-  numField("trimOut", L"到", out, x + half, half, 2);
-  y += 28;
+  numField("trimOut", L"到", out, x + half + 6, half - 6, 2);
+  y += 26;
   line(y); y += 6;
   // adjustments: 17 circles, 9 + 8
-  drawText(dc, L"◐ 调整", {x, y, x + 80, y + 22}, kText, 14,
+  drawIcon(dc, IC_ADJUST, x + 8, y + 11, kText);
+  drawText(dc, L"调整", {x + 20, y, x + 68, y + 22}, kText, 14,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  drawText(dc, L"点选后点刻度/滚轮微调", {x + 90, y, x + w - 50, y + 22},
+  drawText(dc, L"点选后点刻度/滚轮微调", {x + 72, y, x + w - 46, y + 22},
            kMuted, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  RECT adjReset{x + w - 46, y, x + w, y + 22};
+  RECT adjReset{x + w - 42, y, x + w, y + 22};
   drawText(dc, L"复原", adjReset, RGB(255, 90, 90), 13,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
   g_fields.push_back({adjReset, "adjreset"});
@@ -1538,8 +1825,8 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   for (int i = 0; i < 17; ++i) {
     int row = i / 9, col = i % 9;
     int cx = x + col * cell + cell / 2;
-    int cy = y + row * 52 + 18;
-    int r = 16;
+    int cy = y + row * 50 + 17;
+    int r = 15;
     bool changed = l->adj[i] != 0;
     HBRUSH br = CreateSolidBrush(i == g_selAdj ? RGB(80, 60, 20)
                                                : RGB(52, 52, 60));
@@ -1549,41 +1836,64 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     HGDIOBJ ob = SelectObject(dc, br);
     HGDIOBJ op = SelectObject(dc, pen);
     Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
-    SelectObject(dc, ob); SelectObject(dc, op);
-    DeleteObject(br); DeleteObject(pen);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
     if (i == g_selAdj)
-      drawText(dc, fmtNum(l->adj[i]), {cx - r, cy - 10, cx + r, cy + 10},
+      drawText(dc, fmtNum(l->adj[i]), {cx - r, cy - 9, cx + r, cy + 9},
                kText, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     drawText(dc, kAdjNames[i],
              {x + col * cell - 4, cy + r + 1, x + (col + 1) * cell + 4,
-              cy + r + 17}, kMuted, 10,
+              cy + r + 16}, kMuted, 10,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     g_fields.push_back({{cx - r, cy - r, cx + r, cy + r},
                         "adj" + std::to_string(i)});
   }
-  y += 108;
-  // ruler -100..100
+  y += 104;
   RECT ruler{x + 6, y, x + w - 6, y + 26};
-  fillRect(dc, ruler, RGB(38, 38, 42));
+  roundRect(dc, ruler, 4, kField, kLine, 1);
   int mid = (ruler.left + ruler.right) / 2;
   fillRect(dc, {mid - 1, ruler.top + 3, mid + 1, ruler.bottom - 3},
            RGB(255, 210, 0));
-  for (int t = -100; t <= 100; t += 20) {
+  for (int t = -100; t <= 100; t += 10) {
     int tx = ruler.left + (ruler.right - ruler.left) * (t + 100) / 200;
-    fillRect(dc, {tx, ruler.bottom - 8, tx + 1, ruler.bottom - 3}, kMuted);
+    int th = (t % 50 == 0) ? 10 : 6;
+    fillRect(dc, {tx, ruler.bottom - 3 - th, tx + 1, ruler.bottom - 3},
+             kMuted);
   }
   int vx = ruler.left + (int)((ruler.right - ruler.left) *
                               (l->adj[g_selAdj] + 100) / 200.0);
   fillRect(dc, {std::min(mid, vx), ruler.top + 10, std::max(mid, vx),
-                ruler.top + 16}, RGB(255, 210, 0));
+                ruler.top + 15}, RGB(255, 210, 0));
   HBRUSH br = CreateSolidBrush(RGB(255, 210, 0));
   HGDIOBJ ob = SelectObject(dc, br);
+  HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
   Ellipse(dc, vx - 7, ruler.top + 6, vx + 7, ruler.top + 20);
-  SelectObject(dc, ob); DeleteObject(br);
-  drawText(dc, std::wstring(kAdjNames[g_selAdj]) + L" " + fmtNum(l->adj[g_selAdj]),
-           {x, y + 28, x + w, y + 48}, kText, 12,
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(br);
+  drawText(dc, std::wstring(kAdjNames[g_selAdj]) + L" " +
+                   fmtNum(l->adj[g_selAdj]),
+           {x, y + 28, x + w, y + 46}, kText, 12,
            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   g_fields.push_back({ruler, "adjruler"});
+  y += 50;
+  g_paramContentH = y + g_paramScroll - y0;
+  RestoreDC(dc, saved);
+  // scrollbar
+  int viewH = L.params.bottom - L.params.top - 12;
+  if (g_paramContentH > viewH) {
+    RECT track{L.params.right - 9, L.params.top + 6, L.params.right - 4,
+               L.params.bottom - 6};
+    pill(dc, track, RGB(52, 52, 56));
+    int th = std::max(28, viewH * viewH / g_paramContentH);
+    int maxScroll = g_paramContentH - viewH;
+    int ty = track.top + (track.bottom - track.top - th) *
+                             std::min(g_paramScroll, maxScroll) /
+                             std::max(1, maxScroll);
+    pill(dc, {track.left, ty, track.right, ty + th}, RGB(120, 120, 128));
+  }
   (void)hwnd;
 }
 
@@ -1593,64 +1903,138 @@ static std::vector<int> visiblePresets() {
     if (g_presets[i].group == g_currentGroup) v.push_back((int)i);
   return v;
 }
+static std::wstring fmtClock(double s) {
+  int t = (int)std::max(0.0, s);
+  wchar_t b[32];
+  std::swprintf(b, 32, L"%02d:%02d", t / 60, t % 60);
+  return b;
+}
+static std::vector<Layer*> videoLayers() {
+  std::vector<Layer*> v;
+  for (auto& l : g_layers)
+    if (l->video && l->cloneOfId < 0) v.push_back(l.get());
+  return v;
+}
 static void paintMain(HWND hwnd, HDC dc) {
   Layout L = layoutOf(hwnd);
-  RECT client; GetClientRect(hwnd, &client);
+  RECT client;
+  GetClientRect(hwnd, &client);
   fillRect(dc, client, kBg);
-  // top bar
+  // ---- top bar: brand, line-icon items, separators, no boxes ----
   fillRect(dc, L.top, kPanel);
+  line(dc, 0, 35, client.right, 35, kLine);
+  drawText(dc, L"AdouPlay", {12, 4, 92, 32}, kText, 14,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
   for (auto& b : topButtons(L)) {
+    bool screenBtn = b.id == 6;
     bool outBtn = b.id == 4;
-    bool modeOn = (b.id == 7 && g_realtime) || (b.id == 8 && !g_realtime);
-    fillRect(dc, b.rc, (outBtn && g_outputOn) || modeOn
-                           ? RGB(30, 90, 55) : RGB(58, 58, 64));
-    frameRect(dc, b.rc, (outBtn || b.id == 6) ? kOrange : kFrame, 1);
-    drawText(dc, b.label, b.rc, (outBtn || b.id == 6) ? kOrange : kText, 14,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE, outBtn);
+    COLORREF c = screenBtn ? kOrange
+                 : outBtn ? (g_outputOn ? kModeGreen : kMuted)
+                 : (b.id >= 30 ? kMuted : kText);
+    if (b.id == 20 || b.id == 21) {
+      int val = b.id == 20 ? g_brightness : g_contrast;
+      drawIcon(dc, b.icon, b.rc.left + 10, 18, kMuted);
+      drawText(dc, b.label, {b.rc.left + 20, b.rc.top, b.rc.left + 62,
+                             b.rc.bottom}, kText, 14);
+      RECT f{b.rc.left + 62, 6, b.rc.right, 30};
+      pill(dc, f, RGB(58, 58, 64));
+      bool editing = g_editId == (b.id == 20 ? "bright" : "contrast");
+      drawText(dc, editing ? g_editBuf : std::to_wstring(val),
+               {f.left + 8, f.top, f.right - 6, f.bottom}, kText, 13,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      continue;
+    }
+    if (b.icon != IC_NONE)
+      drawIcon(dc, b.icon, b.rc.left + 10, 18, c);
+    drawText(dc, b.label,
+             {b.rc.left + (b.icon != IC_NONE ? 20 : 0), b.rc.top, b.rc.right,
+              b.rc.bottom}, c, 14,
+             (b.icon != IC_NONE ? DT_LEFT : DT_CENTER) | DT_VCENTER |
+                 DT_SINGLELINE,
+             screenBtn);
   }
-  drawText(dc, L"AdouPlay", {512, 8, 600, 36}, kMuted, 14);
-  // canvas
-  fillRect(dc, L.canvas, RGB(24, 24, 27));
+  // separators between top groups
+  int W = client.right;
+  (void)W;
+  // project name right of centre, before lock
+  std::wstring proj = g_projectPath.empty() ? L"未命名工程"
+                                            : fileNameOf(g_projectPath);
+  drawText(dc, proj, {client.right - 300, 4, client.right - 156, 32},
+           kMuted, 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  // ---- canvas module ----
+  roundRect(dc, L.canvas, 8, kPanel, kLine, 1);
+  drawIcon(dc, IC_GRID, L.canvas.left + 18, L.canvas.top + 15, kMuted);
+  if (g_dirty)
+    drawText(dc, L"● 已修改，未保存到预案",
+             {L.canvas.left + 32, L.canvas.top + 2, L.canvas.left + 220,
+              L.canvas.top + 28}, kOrange, 12);
+  // mode tabs centred over canvas (green realtime pill, like v0.20.13)
+  for (int i = 0; i < 2; ++i) {
+    bool rt = i == 0;
+    RECT r = modeTabRect(L, rt);
+    bool on = rt == g_realtime;
+    if (on) pill(dc, r, rt ? kModeGreen : kOrange);
+    drawText(dc, rt ? L"实时模式" : L"预编模式", r,
+             on ? RGB(255, 255, 255) : kMuted, 14,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, on);
+  }
+  fillRect(dc, L.canvasPic, RGB(30, 30, 30));
   POINT sa = toClient(L, kStage.x, kStage.y);
   POINT sb = toClient(L, kStage.x + kStage.width, kStage.y + kStage.height);
   RECT stage{sa.x, sa.y, sb.x, sb.y};
-  frameRect(dc, stage, kFrame, 2);  // screen frame only, no black backing
-  drawText(dc, L"屏幕 1", {stage.left + 6, stage.top - 22, stage.left + 120,
-                            stage.top - 2}, kMuted, 13);
-  // layers (images / placeholders; video is mpv child window)
+  // dashed orange screen frame, no black backing
+  {
+    HPEN pen = CreatePen(PS_DASH, 1, kOrange);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, stage.left, stage.top, stage.right, stage.bottom);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+  }
+  roundRect(dc, {stage.left + 2, stage.top + 2, stage.left + 62,
+                 stage.top + 22}, 4, kOrange, kOrange, 1);
+  drawText(dc, L"屏幕 1", {stage.left + 2, stage.top + 2, stage.left + 62,
+                           stage.top + 22}, RGB(255, 255, 255), 11,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+  int saved = SaveDC(dc);
+  IntersectClipRect(dc, L.canvasPic.left, L.canvasPic.top, L.canvasPic.right,
+                    L.canvasPic.bottom);
   for (size_t i = 0; i < g_layers.size(); ++i) {
     Layer* l = g_layers[i].get();
     RECT r = layerClientRect(L, l->rect);
     if (l->widget) {
       fillRect(dc, r, RGB(20, 20, 24));
       int px = std::max(12, (int)(l->fontSize * L.scale * 2));
-      drawText(dc, widgetDisplayText(l), r, widgetColor(l->colorIdx),
-               px, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+      drawText(dc, widgetDisplayText(l), r, widgetColor(l->colorIdx), px,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     } else if (l->cloneOfId >= 0 && l->cloneBmp) {
       HDC mem = CreateCompatibleDC(dc);
       HGDIOBJ old = SelectObject(mem, l->cloneBmp);
-      BITMAP bm{}; GetObject(l->cloneBmp, sizeof bm, &bm);
+      BITMAP bm{};
+      GetObject(l->cloneBmp, sizeof bm, &bm);
       SetStretchBltMode(dc, HALFTONE);
-      StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                 mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
-      SelectObject(mem, old); DeleteDC(mem);
+      StretchBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem,
+                 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+      SelectObject(mem, old);
+      DeleteDC(mem);
     } else if (l->audio) {
-      fillRect(dc, r, RGB(36, 36, 44));
+      roundRect(dc, r, 6, RGB(36, 36, 44), kLine, 1);
       int waveH = (r.bottom - r.top) / 2;
       if (!l->peaks.empty()) {
         int n = (int)l->peaks.size();
-        for (int i = 0; i < n; ++i) {
-          int x0 = r.left + (r.right - r.left) * i / n;
-          int hh = std::max(1, (int)(waveH * l->peaks[i]));
-          fillRect(dc, {x0, r.top + waveH/2 - hh/2, x0 + 2,
-                        r.top + waveH/2 + hh/2}, kOrange);
+        for (int k = 0; k < n; ++k) {
+          int x0 = r.left + (r.right - r.left) * k / n;
+          int hh = std::max(1, (int)(waveH * l->peaks[k]));
+          fillRect(dc, {x0, r.top + waveH / 2 - hh / 2, x0 + 2,
+                        r.top + waveH / 2 + hh / 2}, kOrange);
         }
         double dur = l->mpv ? l->mpv->duration.load() : 0;
         double pos = l->mpv ? l->mpv->timePos.load() : 0;
         if (dur > 0) {
           int px = r.left + (int)((r.right - r.left) * pos / dur);
           fillRect(dc, {px, r.top, px + 2, r.top + waveH},
-                   RGB(255,255,255));
+                   RGB(255, 255, 255));
         }
       }
       drawText(dc, L"♪ " + fileNameOf(l->path),
@@ -1661,19 +2045,42 @@ static void paintMain(HWND hwnd, HDC dc) {
       g.DrawImage(l->img.get(), (INT)r.left, (INT)r.top,
                   (INT)(r.right - r.left), (INT)(r.bottom - r.top));
     } else if (!l->child) {
-      fillRect(dc, r, RGB(52, 52, 60));
+      // demo / no-child placeholder: colour-bar-ish tile, name on top
+      static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
+          RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220),
+          RGB(230, 200, 40)};
+      int bw = std::max(1, (int)(r.right - r.left) / 6);
+      for (int k = 0; k < 6; ++k)
+        fillRect(dc, {r.left + k * bw, r.top,
+                      k == 5 ? r.right : r.left + (k + 1) * bw, r.bottom},
+                 bars[k]);
+      fillRect(dc, {r.left, r.top, r.right, r.top + 24}, RGB(20, 20, 22));
       drawText(dc, fileNameOf(l->path),
-               {r.left + 8, r.top + 8, r.right - 8, r.top + 34}, kText, 14);
+               {r.left + 8, r.top, r.right - 8, r.top + 24}, kText, 13);
     }
     if (l->missing) {
-      frameRect(dc, r, RGB(255, 60, 60), 3);
-      drawText(dc, L"!", r, RGB(255, 60, 60), 48,
+      frameRect(dc, r, RGB(255, 60, 60), 2);
+      int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+      HBRUSH br = CreateSolidBrush(RGB(229, 72, 77));
+      HGDIOBJ ob = SelectObject(dc, br);
+      HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+      Ellipse(dc, cx - 22, cy - 22, cx + 22, cy + 22);
+      SelectObject(dc, ob);
+      SelectObject(dc, op);
+      DeleteObject(br);
+      drawText(dc, L"!", {cx - 22, cy - 22, cx + 22, cy + 22},
+               RGB(255, 255, 255), 30, DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+               true);
+      roundRect(dc, {r.left + 6, r.bottom - 26, r.left + 76, r.bottom - 6},
+                4, RGB(229, 72, 77), RGB(229, 72, 77), 1);
+      drawText(dc, L"素材缺失", {r.left + 6, r.bottom - 26, r.left + 76,
+                                 r.bottom - 6}, RGB(255, 255, 255), 12,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-      drawText(dc, L"素材缺失", {r.left, r.bottom - 28, r.right, r.bottom - 4},
-               RGB(255, 90, 90), 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     bool sel = (int)i == g_selected;
-    frameRect(dc, r, sel ? kOrange : RGB(120, 120, 130), sel ? 3 : 1);
+    bool hover = (int)i == g_hoverLayer;
+    frameRect(dc, r, sel || hover ? kOrange : RGB(120, 120, 130),
+              sel || hover ? 2 : 1);
     if (sel) {
       const int hs = 5;
       POINT pts[8] = {{r.left, r.top}, {(r.left + r.right) / 2, r.top},
@@ -1681,156 +2088,401 @@ static void paintMain(HWND hwnd, HDC dc) {
                       {r.right, r.bottom}, {(r.left + r.right) / 2, r.bottom},
                       {r.left, r.bottom}, {r.left, (r.top + r.bottom) / 2}};
       for (auto p : pts)
-        fillRect(dc, {p.x - hs, p.y - hs, p.x + hs, p.y + hs}, kOrange);
+        roundRect(dc, {p.x - hs, p.y - hs, p.x + hs, p.y + hs}, 2,
+                  RGB(255, 255, 255), kOrange, 1);
     }
   }
   if (g_layers.empty())
     drawText(dc, L"把视频 / 图片拖到这里", stage, kMuted, 18,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  // snap guides
   if (g_dragging && (g_snap.hasGuideX || g_snap.hasGuideY)) {
     HPEN pen = CreatePen(PS_SOLID, 1, kOrange);
     HGDIOBJ old = SelectObject(dc, pen);
     if (g_snap.hasGuideX) {
       POINT p = toClient(L, g_snap.guideX, 0);
-      MoveToEx(dc, p.x, L.canvas.top, nullptr);
-      LineTo(dc, p.x, L.canvas.bottom);
+      MoveToEx(dc, p.x, L.canvasPic.top, nullptr);
+      LineTo(dc, p.x, L.canvasPic.bottom);
     }
     if (g_snap.hasGuideY) {
       POINT p = toClient(L, 0, g_snap.guideY);
-      MoveToEx(dc, L.canvas.left, p.y, nullptr);
-      LineTo(dc, L.canvas.right, p.y);
+      MoveToEx(dc, L.canvasPic.left, p.y, nullptr);
+      LineTo(dc, L.canvasPic.right, p.y);
     }
     SelectObject(dc, old);
     DeleteObject(pen);
   }
-  // monitor （回看）
-  fillRect(dc, L.monitor, kPanel);
-  RECT monTitle{L.monitor.left + 10, L.monitor.top + 4, L.monitor.right - 10,
-                L.monitor.top + 26};
-  drawText(dc, g_outputOn ? (L"回看 ● 播出中 → " + g_outputTarget)
-                          : (L"回看 ○ 未输出 · " + displayInfoText()),
-           monTitle,
-           g_outputOn ? kGreen : kMuted, 14, DT_LEFT | DT_VCENTER |
-           DT_SINGLELINE, true);
-  RECT monPic{L.monitor.left + 10, L.monitor.top + 30, L.monitor.right - 10,
-              L.monitor.bottom - 10};
-  fillRect(dc, monPic, RGB(16, 16, 18));
-  frameRect(dc, monPic, kFrame, 1);
-  Layer* m = mainLayer();
-  if (m && m->image && m->img) {
-    Gdiplus::Graphics g(dc);
-    g.DrawImage(m->img.get(), (INT)monPic.left, (INT)monPic.top,
-                (INT)(monPic.right - monPic.left),
-                (INT)(monPic.bottom - monPic.top));
-  } else if (m) {
-    drawText(dc, fileNameOf(m->path), monPic, kText, 16,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    drawText(dc, L"（原型：回看显示状态，画面在画布/输出）",
-             {monPic.left, monPic.bottom - 30, monPic.right, monPic.bottom - 6},
-             kMuted, 12, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  RestoreDC(dc, saved);
+  // canvas zoom toolbar, bottom-right vertical pill
+  {
+    RECT bar{L.canvasPic.right - 44, L.canvasPic.bottom - 158,
+             L.canvasPic.right - 4, L.canvasPic.bottom - 4};
+    roundRect(dc, bar, 20, RGB(46, 46, 46), kLine, 1);
+    Icon icons[4] = {IC_HAND, IC_FIT, IC_PLUS, IC_MINUS};
+    for (int i = 0; i < 4; ++i) {
+      RECT r = canvasToolRect(L, i);
+      bool on = i == 0 && g_handTool;
+      if (on) pill(dc, r, RGB(70, 60, 30));
+      drawIcon(dc, icons[i], (r.left + r.right) / 2, (r.top + r.bottom) / 2,
+               on ? kOrange : kMuted);
+    }
+  }
+  // ---- transport rows inside canvas module bottom ----
+  auto vids = videoLayers();
+  for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
+    Layer* m = vids[vi];
+    RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
+             L.transport.right, L.transport.top + 44 + (int)vi * 46};
+    roundRect(dc, row, 8, RGB(30, 30, 30), kLine, 1);
+    // round play/pause
+    RECT pb{row.left + 6, row.top + 4, row.left + 38, row.bottom - 4};
+    HBRUSH br = CreateSolidBrush(RGB(240, 240, 240));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, pb.left, pb.top, pb.right, pb.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    bool paused = m->mpv ? m->mpv->paused.load() : g_paused;
+    if (g_screenshotMode) paused = false;
+    drawIcon(dc, paused ? IC_PLAY : IC_PAUSE, (pb.left + pb.right) / 2,
+             (pb.top + pb.bottom) / 2, RGB(30, 30, 30));
+    double pos = m->mpv ? m->mpv->timePos.load() : 0;
+    double dur = m->mpv ? m->mpv->duration.load() : 0;
+    if (g_screenshotMode) { pos = 7; dur = 75; }
+    double trimDur = (m->trimOut > 0 ? m->trimOut : dur) - m->trimIn;
+    double trimPos = std::max(0.0, pos - m->trimIn);
+    RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
+    roundRect(dc, bar, 6, RGB(58, 58, 64), kLine, 1);
+    if (trimDur > 0) {
+      int fw = (int)((bar.right - bar.left) *
+                     std::max(0.0, std::min(1.0, trimPos / trimDur)));
+      if (fw > 4) {
+        RECT f{bar.left, bar.top, bar.left + fw, bar.bottom};
+        roundRect(dc, f, 6, kGreen, kGreen, 1);
+        fillRect(dc, {f.right - 2, f.top + 2, f.right, f.bottom - 2},
+                 RGB(255, 255, 255));
+      }
+    }
+    drawText(dc, fileNameOf(m->path),
+             {bar.left + 10, bar.top, bar.left + 170, bar.bottom},
+             RGB(255, 255, 255), 13);
+    bool audible = g_multiAudio || vi == 0;
+    drawText(dc, audible ? L"有声" : L"静音",
+             {bar.left + 176, bar.top, bar.left + 216, bar.bottom},
+             audible ? kModeGreen : kMuted, 12);
+    double left = std::max(0.0, trimDur - trimPos);
+    COLORREF cc = left <= 10 ? RGB(255, 80, 80)
+                  : left <= 60 ? RGB(255, 210, 0) : kModeGreen;
+    drawText(dc, fmtClock(trimPos) + L" / " + fmtClock(trimDur),
+             {row.right - 292, row.top + 2, row.right - 196, row.top + 22},
+             kText, 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, L"倒数 -" + fmtClock(left),
+             {row.right - 292, row.top + 20, row.right - 196, row.bottom - 2},
+             cc, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    // volume pill with speaker
+    RECT vol{row.right - 190, row.top + 6, row.right - 6, row.bottom - 6};
+    pill(dc, vol, RGB(58, 58, 64));
+    int vw = (vol.right - vol.left) * g_volume / 100;
+    if (vw > 8) {
+      for (int i = 0; i < 8; ++i) {
+        RECT band{vol.left + vw * i / 8, vol.top,
+                  vol.left + vw * (i + 1) / 8 + 1, vol.bottom};
+        fillRect(dc, band, RGB(240 - i * 4, 140 + i * 10, 26));
+      }
+      pill(dc, {vol.left, vol.top, vol.left + 28, vol.bottom},
+           RGB(240, 140, 26));
+    }
+    drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 16,
+             (vol.top + vol.bottom) / 2, RGB(255, 255, 255));
+    drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
+             {vol.right - 46, vol.top, vol.right - 10, vol.bottom},
+             RGB(255, 255, 255), 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  }
+  // ---- 回看 ----
+  roundRect(dc, L.monitor, 8, kPanel, kLine, 1);
+  drawText(dc, L"回看", {L.monitor.left + 12, L.monitor.top + 2,
+                         L.monitor.left + 52, L.monitor.top + 26}, kText, 14,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  if (g_outputOn || g_screenshotMode) {
+    HBRUSH br = CreateSolidBrush(kModeGreen);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, L.monitor.left + 54, L.monitor.top + 10,
+            L.monitor.left + 62, L.monitor.top + 18);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    drawText(dc, L"播出中", {L.monitor.left + 66, L.monitor.top + 2,
+                             L.monitor.left + 126, L.monitor.top + 26},
+             kModeGreen, 13);
   } else {
-    drawText(dc, L"无画面", monPic, kMuted, 15,
+    drawText(dc, L"○ 未输出", {L.monitor.left + 54, L.monitor.top + 2,
+                               L.monitor.left + 140, L.monitor.top + 26},
+             kMuted, 13);
+  }
+  roundRect(dc, L.monitorPic, 8, RGB(16, 16, 18), kLine, 1);
+  Layer* m = mainLayer();
+  if (g_screenshotMode) {
+    // demo stage picture: layers mini-map like reference
+    RECT inner{L.monitorPic.left + 70, L.monitorPic.top + 14,
+               L.monitorPic.right - 70, L.monitorPic.bottom - 14};
+    frameRect(dc, inner, kOrange, 1);
+    for (auto& lp : g_layers) {
+      Layer* l = lp.get();
+      if (l->widget) continue;
+      RECT r{inner.left + (int)((inner.right - inner.left) * l->rect.x /
+                                kStage.width),
+             inner.top + (int)((inner.bottom - inner.top) * l->rect.y /
+                               kStage.height),
+             inner.left + (int)((inner.right - inner.left) *
+                                (l->rect.x + l->rect.width) / kStage.width),
+             inner.top + (int)((inner.bottom - inner.top) *
+                               (l->rect.y + l->rect.height) / kStage.height)};
+      static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
+          RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220)};
+      int bw = std::max(1, (int)(r.right - r.left) / 5);
+      for (int k = 0; k < 5; ++k)
+        fillRect(dc, {r.left + k * bw, r.top,
+                      k == 4 ? r.right : r.left + (k + 1) * bw, r.bottom},
+                 l->image ? RGB(240, 240, 240) : bars[k]);
+    }
+  } else if (m && m->image && m->img && !g_outputOn) {
+    Gdiplus::Graphics g(dc);
+    g.DrawImage(m->img.get(), (INT)L.monitorPic.left, (INT)L.monitorPic.top,
+                (INT)(L.monitorPic.right - L.monitorPic.left),
+                (INT)(L.monitorPic.bottom - L.monitorPic.top));
+  } else if (!g_outputOn) {
+    drawText(dc, m ? fileNameOf(m->path) : L"无画面", L.monitorPic, kMuted,
+             15, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, displayInfoText(),
+             {L.monitorPic.left, L.monitorPic.bottom - 28, L.monitorPic.right,
+              L.monitorPic.bottom - 6}, kMuted, 12,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   }
-  // progress
-  double pos = 0, dur = 0;
-  if (m && m->mpv) { pos = m->mpv->timePos; dur = m->mpv->duration; }
-  fillRect(dc, L.progress, RGB(58, 58, 64));
-  if (dur > 0) {
-    RECT fill = L.progress;
-    fill.right = fill.left + (LONG)((fill.right - fill.left) * pos / dur);
-    fillRect(dc, fill, kGreen);
+  // mini progress rows under 回看
+  for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
+    Layer* v = vids[vi];
+    RECT row{L.miniProgress.left + 4,
+             L.miniProgress.top + 2 + (int)vi * 20, L.miniProgress.right - 4,
+             L.miniProgress.top + 20 + (int)vi * 20};
+    roundRect(dc, row, 4, RGB(30, 30, 30), kLine, 1);
+    double pos = v->mpv ? v->mpv->timePos.load() : 0;
+    double dur = v->mpv ? v->mpv->duration.load() : 0;
+    if (g_screenshotMode) { pos = 7; dur = 75; }
+    if (dur > 0) {
+      int fw = (int)((row.right - row.left) *
+                     std::max(0.0, std::min(1.0, pos / dur)));
+      if (fw > 4)
+        roundRect(dc, {row.left, row.top, row.left + fw, row.bottom}, 4,
+                  kGreen, kGreen, 1);
+    }
+    drawText(dc, fileNameOf(v->path), {row.left + 8, row.top, row.left + 180,
+                                       row.bottom}, RGB(255, 255, 255), 12);
+    drawText(dc, fmtClock(pos) + L" / " + fmtClock(dur),
+             {row.right - 120, row.top, row.right - 28, row.bottom},
+             kModeGreen, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, L"❚❚", {row.right - 24, row.top, row.right - 4, row.bottom},
+             kOrange, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   }
-  auto fmt = [](double s) {
-    int t = (int)std::max(0.0, s);
-    wchar_t b[32];
-    std::swprintf(b, 32, L"%02d:%02d", t / 60, t % 60);
-    return std::wstring(b);
-  };
-  drawText(dc, m ? fileNameOf(m->path) : L"", 
-           {L.progress.left + 8, L.progress.top, L.progress.right - 130,
-            L.progress.bottom}, kText, 13);
-  drawText(dc, fmt(pos) + L" / " + fmt(dur),
-           {L.progress.right - 125, L.progress.top, L.progress.right - 8,
-            L.progress.bottom}, kText, 13,
-           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  // volume
-  drawText(dc, L"音量", {L.volume.left, L.volume.top, L.volume.left + 44,
-                          L.volume.bottom}, kMuted, 13);
-  RECT volBar{L.volume.left + 48, L.volume.top + 4, L.volume.right - 52,
-              L.volume.bottom - 4};
-  fillRect(dc, volBar, RGB(58, 58, 64));
-  RECT volFill = volBar;
-  volFill.right = volFill.left + (volBar.right - volBar.left) * g_volume / 100;
-  fillRect(dc, volFill, kOrange);
-  drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
-           {L.volume.right - 48, L.volume.top, L.volume.right,
-            L.volume.bottom}, kText, 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
   paintParams(hwnd, dc, L);
-  // presets (group tabs + slots of current group)
+  // ---- presets ----
   fillRect(dc, L.presets, kPanel);
-  int gx = L.presets.left + 12;
+  line(dc, 0, L.presets.top, client.right, L.presets.top, kLine);
+  drawText(dc, L"预案", {12, L.presets.top + 3, 52, L.presets.top + 27},
+           kText, 14, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  int gx = 58;
   for (size_t gi = 0; gi < g_groups.size(); ++gi) {
-    int gw = 90;
-    RECT gr{gx, L.presets.top + 2, gx + gw, L.presets.top + 24};
-    if ((int)gi == g_currentGroup) fillRect(dc, gr, RGB(58,58,64));
-    drawText(dc, g_groups[gi], gr,
-             (int)gi == g_currentGroup ? kOrange : kMuted, 13,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-    gx += gw + 6;
+    int gw = 76;
+    RECT gr{gx, L.presets.top + 3, gx + gw, L.presets.top + 27};
+    drawText(dc, g_groups[gi] + L" ▾", gr,
+             (int)gi == g_currentGroup ? kOrange : kMuted, 14,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+             (int)gi == g_currentGroup);
+    gx += gw + 4;
   }
-  drawText(dc, L"＋", {gx, L.presets.top + 2, gx + 30, L.presets.top + 24},
+  drawText(dc, L"＋", {gx, L.presets.top + 3, gx + 28, L.presets.top + 27},
            kText, 16, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+  // 调整大小 slider + 快捷键设置 (plain text, no pill, centred knob)
+  int sliderW = 220;
+  int sx = client.right - 150 - sliderW;
+  drawText(dc, L"调整大小", {sx - 118, L.presets.top + 3, sx - 52,
+                             L.presets.top + 27}, kText, 14,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  drawText(dc, std::to_wstring(g_presetSlotW),
+           {sx - 50, L.presets.top + 3, sx - 6, L.presets.top + 27}, kMuted,
+           13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  RECT track{sx, L.presets.top + 13, sx + sliderW, L.presets.top + 17};
+  pill(dc, track, RGB(70, 70, 76));
+  int knobX = track.left + (track.right - track.left) *
+                               (g_presetSlotW - 80) / 520;
+  fillRect(dc, {track.left, track.top, knobX, track.bottom}, kOrange);
+  {
+    HBRUSH br = CreateSolidBrush(RGB(255, 255, 255));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, knobX - 7, track.top - 5, knobX + 7, track.bottom + 5);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+  }
+  drawText(dc, g_bindShortcut ? L"按一个键…" : L"快捷键设置",
+           {client.right - 140, L.presets.top + 3, client.right - 12,
+            L.presets.top + 27}, g_bindShortcut ? kOrange : kText, 14,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  int saved2 = SaveDC(dc);
+  IntersectClipRect(dc, L.presetSlots.left, L.presetSlots.top,
+                    L.presetSlots.right, L.presetSlots.bottom);
   auto vis = visiblePresets();
   for (size_t vi = 0; vi < vis.size(); ++vi) {
     int i = vis[vi];
     RECT r = presetSlotRect(L, (int)vi);
-    if (r.left > L.presets.right) break;
-    fillRect(dc, r, RGB(38, 38, 42));
-    // thumbnail: layer rects mini-map
+    if (r.top > L.presetSlots.bottom) break;
+    roundRect(dc, r, 8, RGB(18, 18, 20), kLine, 1);
+    RECT pic{r.left + 4, r.top + 4, r.right - 4, r.bottom - 30};
     for (auto& it : g_presets[i].items) {
-      RECT tr{r.left + 6 + (int)((r.right - r.left - 12) * it.rect.x / kStage.width),
-              r.top + 6 + (int)((r.bottom - r.top - 40) * it.rect.y / kStage.height),
-              r.left + 6 + (int)((r.right - r.left - 12) * (it.rect.x + it.rect.width) / kStage.width),
-              r.top + 6 + (int)((r.bottom - r.top - 40) * (it.rect.y + it.rect.height) / kStage.height)};
-      fillRect(dc, tr, RGB(70, 70, 82));
+      RECT tr{pic.left + (int)((pic.right - pic.left) * it.rect.x /
+                               kStage.width),
+              pic.top + (int)((pic.bottom - pic.top) * it.rect.y /
+                              kStage.height),
+              pic.left + (int)((pic.right - pic.left) *
+                               (it.rect.x + it.rect.width) / kStage.width),
+              pic.top + (int)((pic.bottom - pic.top) *
+                              (it.rect.y + it.rect.height) / kStage.height)};
+      static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
+          RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220)};
+      int bw = std::max(1, (int)(tr.right - tr.left) / 5);
+      for (int k = 0; k < 5; ++k)
+        fillRect(dc, {tr.left + k * bw, tr.top,
+                      k == 4 ? tr.right : tr.left + (k + 1) * bw, tr.bottom},
+                 bars[k]);
     }
     bool sel = i == g_selectedPreset;
     bool playing = i == g_playingPreset;
     bool miss = false;
     for (auto& it : g_presets[i].items)
       if (!it.widget && GetFileAttributesW(it.path.c_str()) ==
-                            INVALID_FILE_ATTRIBUTES) miss = true;
-    frameRect(dc, r, miss ? RGB(255,60,60) : playing ? kGreen
-                     : sel ? kOrange : kFrame,
-              (sel || playing || miss) ? 3 : 1);
-    if (miss)
-      drawText(dc, L"!", r, RGB(255,60,60), 40,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+                            INVALID_FILE_ATTRIBUTES)
+        miss = true;
+    if (g_screenshotMode && i == 4) miss = true;
+    {
+      HPEN pen = CreatePen(PS_SOLID, (sel || playing || miss) ? 2 : 1,
+                           miss ? RGB(255, 60, 60)
+                           : playing ? kModeGreen
+                           : sel ? kOrange : kFrame);
+      HGDIOBJ op = SelectObject(dc, pen);
+      HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+      RoundRect(dc, r.left, r.top, r.right, r.bottom, 16, 16);
+      SelectObject(dc, op);
+      SelectObject(dc, ob);
+      DeleteObject(pen);
+    }
+    // status icons top-left
     std::wstring icons;
+    bool hasAudio = false, hasMusic = false;
+    int endAct = -1;
+    for (auto& it : g_presets[i].items) {
+      std::wstring e = lowerExt(it.path);
+      if (isVideoExt(e)) hasAudio = true;
+      if (isAudioExt(e)) hasMusic = true;
+      if (endAct < 0) endAct = it.endAction;
+    }
+    if (hasAudio) icons += L"🔊 ";
+    if (hasMusic) icons += L"♪ ";
     if (g_presets[i].shortcut) icons += g_presets[i].shortcut;
-    drawText(dc, icons, {r.left + 6, r.top + 4, r.left + 60, r.top + 22},
-             kOrange, 12);
-    drawText(dc, std::to_wstring(i + 1) + L"  " + g_presets[i].name,
-             {r.left + 8, r.bottom - 28, r.right - 40, r.bottom - 4}, kText,
-             13);
-    RECT badge{r.right - 34, r.bottom - 62, r.right - 6, r.bottom - 34};
-    fillRect(dc, badge, RGB(20, 20, 22));
-    frameRect(dc, badge, kOrange, 1);
-    drawText(dc, L"▶", badge, kOrange, 15,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    static const wchar_t* kEndIcon[] = {L"↻", L"❚❚", L"⏭", L"⤴"};
+    if (endAct >= 0) icons += std::wstring(L" ") + kEndIcon[endAct % 4];
+    drawText(dc, icons, {r.left + 8, r.top + 4, r.left + 90, r.top + 24},
+             kText, 12);
+    if (playing)
+      drawText(dc, L"● 播出", {r.right - 62, r.top + 4, r.right - 8,
+                               r.top + 24}, kModeGreen, 12,
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE, true);
+    if (miss) {
+      int cx = (r.left + r.right) / 2, cy = (pic.top + pic.bottom) / 2;
+      HBRUSH br = CreateSolidBrush(RGB(229, 72, 77));
+      HGDIOBJ ob = SelectObject(dc, br);
+      HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+      Ellipse(dc, cx - 20, cy - 20, cx + 20, cy + 20);
+      SelectObject(dc, ob);
+      SelectObject(dc, op);
+      DeleteObject(br);
+      drawText(dc, L"!", {cx - 20, cy - 20, cx + 20, cy + 20},
+               RGB(255, 255, 255), 28, DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+               true);
+      roundRect(dc, {r.left + 8, pic.bottom - 24, r.left + 78,
+                     pic.bottom - 4}, 4, RGB(229, 72, 77),
+                RGB(229, 72, 77), 1);
+      drawText(dc, L"素材缺失", {r.left + 8, pic.bottom - 24, r.left + 78,
+                                 pic.bottom - 4}, RGB(255, 255, 255), 12,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    }
+    // number + name row
+    wchar_t num[8];
+    std::swprintf(num, 8, L"%02d", i + 1);
+    roundRect(dc, {r.left + 6, r.bottom - 24, r.left + 36, r.bottom - 6}, 4,
+              RGB(58, 58, 64), RGB(58, 58, 64), 1);
+    drawText(dc, num, {r.left + 6, r.bottom - 24, r.left + 36, r.bottom - 6},
+             kText, 12, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, g_presets[i].name,
+             {r.left + 42, r.bottom - 26, r.right - 44, r.bottom - 4},
+             playing ? kOrange : kText, 13);
+    // play badge bottom-right above name row
+    RECT badge{r.right - 42, r.bottom - 72, r.right - 10, r.bottom - 40};
+    HBRUSH br = CreateSolidBrush(playing ? kModeGreen : RGB(20, 20, 22));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(200, 200, 200));
+    HGDIOBJ op = SelectObject(dc, pen);
+    Ellipse(dc, badge.left, badge.top, badge.right, badge.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+    drawIcon(dc, IC_PLAY, (badge.left + badge.right) / 2 + 1,
+             (badge.top + badge.bottom) / 2, RGB(255, 255, 255));
   }
   RECT plus = presetSlotRect(L, (int)vis.size());
-  if (plus.left < L.presets.right) {
-    frameRect(dc, plus, kFrame, 1);
+  if (plus.top < L.presetSlots.bottom) {
+    roundRect(dc, plus, 8, RGB(30, 30, 32), kFrame, 1);
     drawText(dc, L"＋ 保存预案", plus, kMuted, 15,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   }
-  // status
-  fillRect(dc, L.status, RGB(26, 26, 29));
-  drawText(dc, g_status, {12, L.status.top, client.right - 12, L.status.bottom},
-           kMuted, 13);
+  // empty dashed slots fill the rest of the grid (like v0.20.13)
+  int cols = presetCols(L);
+  int total = (int)vis.size() + 1;
+  for (int idx = total; idx < total + cols * 2; ++idx) {
+    RECT r = presetSlotRect(L, idx);
+    if (r.top > L.presetSlots.bottom) break;
+    HPEN pen = CreatePen(PS_DASH, 1, RGB(70, 70, 76));
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, 16, 16);
+    SelectObject(dc, op);
+    SelectObject(dc, ob);
+    DeleteObject(pen);
+  }
+  RestoreDC(dc, saved2);
+  // ---- status bar ----
+  fillRect(dc, L.status, RGB(22, 22, 24));
+  drawText(dc, L"版本 0.20.13 原生版", {12, L.status.top, 170, L.status.bottom},
+           kMuted, 12);
+  drawText(dc, L"空格暂停  → 下一个预案  ← 上一个预案",
+           {180, L.status.top, 520, L.status.bottom}, kMuted, 12);
+  drawText(dc, g_status, {530, L.status.top, client.right - 430,
+                           L.status.bottom}, kMuted, 12);
+  std::wstring info = L"图层 " + std::to_wstring(g_layers.size()) +
+                      L" · 不限 · 视频 " +
+                      std::to_wstring(videoLayerCount()) + L" 路 · 屏幕 1 块 / 显示器 " +
+                      std::to_wstring(std::max(1, g_monitorCount)) + L" 个";
+  drawText(dc, info, {client.right - 420, L.status.top, client.right - 90,
+                       L.status.bottom}, kMuted, 12,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  wchar_t tb[32];
+  std::swprintf(tb, 32, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+  drawText(dc, tb, {client.right - 80, L.status.top, client.right - 12,
+                     L.status.bottom}, kMuted, 12,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
 
 // ---------- interaction ----------
@@ -1839,6 +2491,7 @@ struct DragState {
   std::string mode;  // move | resize-xx | progress | volume
   POINT startPt{};
   Rect orig{};
+  RECT origRect{};
 };
 static DragState g_drag;
 static bool fieldClick(POINT pt);
@@ -1850,13 +2503,25 @@ static void togglePause() {
   setStatus(g_paused ? L"已暂停" : L"播放中");
 }
 static void applyVolume(int v) {
-  g_volume = std::max(0, std::min(100, v));
-  for (auto& l : g_layers) if (l->mpv) l->mpv->setVolume(g_volume);
+  v = std::max(0, std::min(100, v));
+  if (v > 0) g_prevVolume = v;
+  g_volume = v;
+  bool firstVideo = true;
+  for (auto& l : g_layers) {
+    if (!l->mpv) continue;
+    bool audible = g_multiAudio || l->audio || !l->video || firstVideo;
+    if (l->video) firstVideo = false;
+    l->mpv->setVolume(audible ? g_volume : 0);
+  }
   // output instances stay muted (no double audio)
   InvalidateRect(g_main, nullptr, FALSE);
 }
-static void seekMain(double frac) {
-  Layer* m = mainLayer();
+static void applyBrightnessContrast() {
+  for (auto& l : g_layers) applyLayerParams(l.get());
+  if (g_realtime) refreshOutputMirror();
+  InvalidateRect(g_main, nullptr, FALSE);
+}
+static void seekLayer(Layer* m, double frac) {
   if (!m || !m->mpv) return;
   double dur = m->mpv->duration;
   if (dur <= 0) return;
@@ -1866,6 +2531,7 @@ static void seekMain(double frac) {
     if (o->mpv && o->path == m->path) o->mpv->seek(t);
   InvalidateRect(g_main, nullptr, FALSE);
 }
+static void seekMain(double frac) { seekLayer(mainLayer(), frac); }
 static std::wstring pickFile(bool save, const wchar_t* filter,
                              const wchar_t* defExt) {
   wchar_t buf[MAX_PATH] = L"";
@@ -1885,9 +2551,23 @@ static void openScreenMgmt();
 static void setMode(bool realtime);
 static void lockScreen();
 static std::wstring promptText(const wchar_t*, const std::wstring&);
-static void onButton(int id) {
+static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
+                       POINT clientPt) {
+  POINT sp = clientPt;
+  ClientToScreen(g_main, &sp);
+  HMENU menu = CreatePopupMenu();
+  for (auto& it : items) {
+    if (it.first == 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    else AppendMenuW(menu, MF_STRING, it.first, it.second.c_str());
+  }
+  int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, sp.x, sp.y,
+                           0, g_main, nullptr);
+  DestroyMenu(menu);
+  return cmd;
+}
+static void onButton(int id, POINT pt = {0, 0}) {
   switch (id) {
-    case 0: {  // add media (no drop point -> fill main frame/screen)
+    case 0: {  // add media
       std::wstring f = pickFile(false,
           L"媒体文件\0*.mp4;*.mkv;*.mov;*.avi;*.webm;*.png;*.jpg;*.jpeg;"
           L"*.gif;*.bmp;*.mp3;*.wav;*.flac\0所有文件\0*.*\0", nullptr);
@@ -1924,6 +2604,92 @@ static void onButton(int id) {
     case 7: setMode(true); break;
     case 8: setMode(false); break;
     case 9: lockScreen(); break;
+    case 10: {  // 文件
+      int cmd = popupMenuAt({{101, L"新建工程"}, {102, L"打开工程…"},
+                             {103, L"保存工程"}, {104, L"另存为…"},
+                             {0, L""}, {105, L"添加素材…"},
+                             {106, L"保存预案"}},
+                            pt);
+      if (cmd == 101) {
+        clearLayers();
+        g_presets.clear();
+        g_groups = {L"分组 1"};
+        g_currentGroup = 0;
+        g_selectedPreset = g_playingPreset = -1;
+        g_projectPath.clear();
+        g_dirty = false;
+        if (g_realtime) refreshOutputMirror();
+        setStatus(L"已新建工程（预案/素材为空）");
+      } else if (cmd == 102) onButton(2);
+      else if (cmd == 103) onButton(3);
+      else if (cmd == 104) {
+        std::wstring f = pickFile(true, L"AdouPlay 工程\0*.json\0", L"json");
+        if (!f.empty() && saveProject(f)) {
+          g_dirty = false;
+          g_projectPath = f;
+          setStatus(L"已保存工程：" + fileNameOf(f));
+        }
+      } else if (cmd == 105) onButton(0);
+      else if (cmd == 106) savePreset();
+      break;
+    }
+    case 11: {  // 设置 (direct, no second-level page)
+      int cmd = popupMenuAt(
+          {{201, std::wstring(g_multiAudio ? L"✓ " : L"") + L"允许多路声音"},
+           {202, L"亮度/对比度复原"},
+           {0, L""},
+           {203, L"关于 AdouPlay 原生版"}},
+          pt);
+      if (cmd == 201) {
+        g_multiAudio = !g_multiAudio;
+        applyVolume(g_volume);
+        setStatus(g_multiAudio ? L"已允许多路声音"
+                               : L"单路声音（第一路视频有声）");
+      } else if (cmd == 202) {
+        g_brightness = g_contrast = 0;
+        applyBrightnessContrast();
+      } else if (cmd == 203) {
+        setStatus(L"AdouPlay 原生版 · MPV 播放 · 只砍网页/PDF/PPT");
+      }
+      break;
+    }
+    case 12: {  // 布局
+      int cmd = popupMenuAt({{301, L"恢复默认布局"},
+                             {302, L"画布缩放复位"},
+                             {303, L"预案大小复位（208）"}},
+                            pt);
+      if (cmd == 301 || cmd == 302) {
+        g_canvasZoom = 1;
+        g_canvasPanX = g_canvasPanY = 0;
+        g_handTool = false;
+        syncLayerChildren();
+      }
+      if (cmd == 301 || cmd == 303) {
+        g_presetSlotW = 208;
+        g_presetScroll = 0;
+      }
+      InvalidateRect(g_main, nullptr, FALSE);
+      break;
+    }
+    case 20:
+      g_editId = "bright";
+      g_editBuf = std::to_wstring(g_brightness);
+      InvalidateRect(g_main, nullptr, FALSE);
+      break;
+    case 21:
+      g_editId = "contrast";
+      g_editBuf = std::to_wstring(g_contrast);
+      InvalidateRect(g_main, nullptr, FALSE);
+      break;
+    case 30: ShowWindow(g_main, SW_MINIMIZE); break;
+    case 31: {
+      WINDOWPLACEMENT wp{sizeof wp};
+      GetWindowPlacement(g_main, &wp);
+      ShowWindow(g_main, wp.showCmd == SW_MAXIMIZE ? SW_RESTORE
+                                                   : SW_MAXIMIZE);
+      break;
+    }
+    case 32: SendMessageW(g_main, WM_CLOSE, 0, 0); break;
   }
 }
 // hit test layer handles/edges/interior in client coords
@@ -1958,10 +2724,36 @@ static void beginDrag(int layer, const std::string& mode, POINT pt) {
 static void dragMove(POINT pt) {
   if (!g_dragging) return;
   Layout L = layoutOf(g_main);
-  if (g_drag.mode == "progress") {
-    double frac = (double)(pt.x - L.progress.left) /
-                  std::max(1L, L.progress.right - L.progress.left);
-    seekMain(frac);
+  if (g_drag.mode.rfind("progress", 0) == 0) {
+    int vi = std::atoi(g_drag.mode.c_str() + 8);
+    auto vids = videoLayers();
+    if (vi >= 0 && vi < (int)vids.size()) {
+      RECT row{L.transport.left, L.transport.top + 4 + vi * 46,
+               L.transport.right, L.transport.top + 44 + vi * 46};
+      RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
+      double frac = (double)(pt.x - bar.left) /
+                    std::max(1L, bar.right - bar.left);
+      seekLayer(vids[vi], frac);
+    }
+    return;
+  }
+  if (g_drag.mode == "presetsize") {
+    int sliderW = 220;
+    RECT client;
+    GetClientRect(g_main, &client);
+    int sx = client.right - 150 - sliderW;
+    double frac = (double)(pt.x - sx) / sliderW;
+    g_presetSlotW = (int)std::round(
+        80 + 520 * std::max(0.0, std::min(1.0, frac)));
+    InvalidateRect(g_main, nullptr, FALSE);
+    return;
+  }
+  if (g_drag.mode == "handpan") {
+    g_canvasPanX += pt.x - g_drag.startPt.x;
+    g_canvasPanY += pt.y - g_drag.startPt.y;
+    g_drag.startPt = pt;
+    syncLayerChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
   if (g_drag.mode == "adjruler" || g_drag.mode == "trimin" ||
@@ -1969,10 +2761,10 @@ static void dragMove(POINT pt) {
     fieldClick(pt);
     return;
   }
-  if (g_drag.mode == "volume") {
-    RECT bar{L.volume.left + 48, L.volume.top, L.volume.right - 52,
-             L.volume.bottom};
-    double frac = (double)(pt.x - bar.left) / std::max(1L, bar.right - bar.left);
+  if (g_drag.mode == "volume" || g_drag.mode == "paramvolume") {
+    RECT bar = g_drag.origRect;
+    double frac = (double)(pt.x - bar.left) /
+                  std::max(1L, bar.right - bar.left);
     applyVolume((int)std::round(frac * 100));
     return;
   }
@@ -2023,6 +2815,13 @@ static void afterParamChange(Layer* l) {
   InvalidateRect(g_main, nullptr, FALSE);
 }
 static void applyFieldNumber(const std::string& id, double v) {
+  if (id == "bright" || id == "contrast") {
+    int iv = std::max(-100, std::min(100, (int)std::round(v)));
+    if (id == "bright") g_brightness = iv;
+    else g_contrast = iv;
+    applyBrightnessContrast();
+    return;
+  }
   Layer* l = selLayer();
   if (!l) return;
   if (id == "x") l->rect.x = v;
@@ -2063,12 +2862,34 @@ static double fieldNumber(const std::string& id) {
 }
 static bool isNumberField(const std::string& id) {
   static const char* ids[] = {"x","y","w","h","cropT","cropB","cropL",
-      "cropR","trimIn","trimOut","dwell","font","dur"};
+      "cropR","trimIn","trimOut","dwell","font","dur","bright","contrast"};
   for (auto i : ids) if (id == i) return true;
   return false;
 }
 static bool fieldClick(POINT pt) {
   Layer* l = selLayer();
+  for (auto& f : g_fields) {
+    if (!pointIn(f.rc, pt)) continue;
+    if (f.id == "presetkey") {
+      if (g_selectedPreset < 0 && g_playingPreset >= 0)
+        g_selectedPreset = g_playingPreset;
+      g_bindShortcut = true;
+      setStatus(L"按一个键绑定快捷键（Delete 清除，Esc 取消）");
+      InvalidateRect(g_main, nullptr, FALSE);
+      return true;
+    }
+    if (f.id == "paramvolume") {
+      if (pt.x < f.rc.left + 32) {
+        applyVolume(g_volume == 0 ? (g_prevVolume ? g_prevVolume : 80) : 0);
+      } else {
+        g_drag.origRect = f.rc;
+        beginDrag(-1, "paramvolume", pt);
+        dragMove(pt);
+      }
+      return true;
+    }
+    break;
+  }
   if (!l) return false;
   for (auto& f : g_fields) {
     if (!pointIn(f.rc, pt)) continue;
@@ -2138,31 +2959,99 @@ static bool fieldClick(POINT pt) {
 static void mainMouseDown(POINT pt, bool dbl) {
   Layout L = layoutOf(g_main);
   for (auto& b : topButtons(L))
-    if (pointIn(b.rc, pt)) { if (!dbl) onButton(b.id); return; }
-  if (!dbl && pointIn(L.params, pt) && fieldClick(pt)) return;
-  if (pointIn(L.progress, pt)) {
-    beginDrag(-1, "progress", pt);
-    dragMove(pt);
-    return;
+    if (pointIn(b.rc, pt)) { if (!dbl) onButton(b.id, pt); return; }
+  if (!dbl && pointIn(modeTabRect(L, true), pt)) { setMode(true); return; }
+  if (!dbl && pointIn(modeTabRect(L, false), pt)) { setMode(false); return; }
+  if (!dbl) {
+    for (int i = 0; i < 4; ++i) {
+      if (!pointIn(canvasToolRect(L, i), pt)) continue;
+      if (i == 0) g_handTool = !g_handTool;
+      else if (i == 1) {
+        g_canvasZoom = 1;
+        g_canvasPanX = g_canvasPanY = 0;
+      } else if (i == 2) g_canvasZoom = std::min(4.0, g_canvasZoom * 1.2);
+      else g_canvasZoom = std::max(0.2, g_canvasZoom / 1.2);
+      syncLayerChildren();
+      InvalidateRect(g_main, nullptr, FALSE);
+      return;
+    }
   }
-  if (pointIn(L.volume, pt)) {
-    beginDrag(-1, "volume", pt);
-    dragMove(pt);
-    return;
+  if (!dbl && pointIn(L.params, pt) && fieldClick(pt)) return;
+  // transport rows: pause btn / progress bar / volume pill per video
+  {
+    auto vids = videoLayers();
+    for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
+      RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
+               L.transport.right, L.transport.top + 44 + (int)vi * 46};
+      if (!pointIn(row, pt)) continue;
+      RECT pb{row.left + 6, row.top + 4, row.left + 38, row.bottom - 4};
+      RECT bar{row.left + 52, row.top + 6, row.right - 300, row.bottom - 6};
+      RECT vol{row.right - 190, row.top + 6, row.right - 6, row.bottom - 6};
+      if (pointIn(pb, pt)) {
+        if (!dbl) {
+          bool p = vids[vi]->mpv ? vids[vi]->mpv->paused.load() : g_paused;
+          if (vids[vi]->mpv) vids[vi]->mpv->setPaused(!p);
+          for (auto& o : g_outputLayers)
+            if (o->mpv && o->path == vids[vi]->path) o->mpv->setPaused(!p);
+          InvalidateRect(g_main, nullptr, FALSE);
+        }
+        return;
+      }
+      if (pointIn(vol, pt)) {
+        if (pt.x < vol.left + 32) {
+          if (!dbl)
+            applyVolume(g_volume == 0 ? (g_prevVolume ? g_prevVolume : 80)
+                                      : 0);
+        } else {
+          g_drag.origRect = vol;
+          beginDrag(-1, "volume", pt);
+          dragMove(pt);
+        }
+        return;
+      }
+      if (pointIn(bar, pt)) {
+        beginDrag(-1, "progress" + std::to_string(vi), pt);
+        dragMove(pt);
+        return;
+      }
+      return;
+    }
+  }
+  // preset title row: 调整大小 slider / 快捷键设置
+  {
+    RECT client;
+    GetClientRect(g_main, &client);
+    int sliderW = 220;
+    int sx = client.right - 150 - sliderW;
+    RECT track{sx - 8, L.presets.top + 3, sx + sliderW + 8,
+               L.presets.top + 27};
+    if (pointIn(track, pt) && !dbl) {
+      beginDrag(-1, "presetsize", pt);
+      dragMove(pt);
+      return;
+    }
+    RECT keyBtn{client.right - 140, L.presets.top + 3, client.right - 12,
+                L.presets.top + 27};
+    if (pointIn(keyBtn, pt) && !dbl) {
+      g_bindShortcut = true;
+      setStatus(L"快捷键设置：点一个预案，再按一个键（Delete 清除，Esc 退出）");
+      InvalidateRect(g_main, nullptr, FALSE);
+      return;
+    }
   }
   // group tabs
   {
-    int gx = L.presets.left + 12;
+    int gx = 58;
     for (size_t gi = 0; gi < g_groups.size(); ++gi) {
-      RECT gr{gx, L.presets.top + 2, gx + 90, L.presets.top + 24};
+      RECT gr{gx, L.presets.top + 3, gx + 76, L.presets.top + 27};
       if (pointIn(gr, pt) && !dbl) {
         g_currentGroup = (int)gi;
         InvalidateRect(g_main, nullptr, FALSE);
         return;
       }
-      gx += 96;
+      gx += 80;
     }
-    RECT addG{gx, L.presets.top + 2, gx + 30, L.presets.top + 24};
+    RECT addG{gx, L.presets.top + 3, gx + 28, L.presets.top + 27};
     if (pointIn(addG, pt) && !dbl) {
       g_groups.push_back(L"分组 " + std::to_wstring(g_groups.size() + 1));
       g_currentGroup = (int)g_groups.size() - 1;
@@ -2178,7 +3067,13 @@ static void mainMouseDown(POINT pt, bool dbl) {
       int i = vis[vi];
       RECT r = presetSlotRect(L, (int)vi);
       if (!pointIn(r, pt)) continue;
-      RECT badge{r.right - 34, r.bottom - 62, r.right - 6, r.bottom - 34};
+      RECT badge{r.right - 42, r.bottom - 72, r.right - 10, r.bottom - 40};
+      if (g_bindShortcut && !dbl && !pointIn(badge, pt)) {
+        g_selectedPreset = i;
+        setStatus(L"已选预案「" + g_presets[i].name + L"」，按一个键绑定");
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+      }
       if (dbl || pointIn(badge, pt)) {
         if (g_realtime) playPreset(i);
         else {
@@ -2227,7 +3122,11 @@ static void mainMouseDown(POINT pt, bool dbl) {
       return;
     }
   }
-  if (pointIn(L.canvas, pt)) {
+  if (pointIn(L.canvasPic, pt)) {
+    if (g_handTool && !dbl) {
+      beginDrag(-1, "handpan", pt);
+      return;
+    }
     g_selected = -1;
     InvalidateRect(g_main, nullptr, FALSE);
   }
@@ -2576,8 +3475,7 @@ static void timerWork() {
 }
 static void updateThumb() {
   Layout L = layoutOf(g_main);
-  RECT pic{L.monitor.left + 10, L.monitor.top + 30, L.monitor.right - 10,
-           L.monitor.bottom - 10};
+  RECT pic = L.monitorPic;
   if (g_outputOn && g_output) {
     if (!g_thumb) {
       if (FAILED(DwmRegisterThumbnail(g_main, g_output, &g_thumb)))
@@ -2733,10 +3631,60 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK:
       mainMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
       return 0;
-    case WM_MOUSEMOVE:
-      if (g_dragging && (wp & MK_LBUTTON))
-        dragMove({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+    case WM_MOUSEMOVE: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      if (g_dragging && (wp & MK_LBUTTON)) dragMove(pt);
+      else {
+        Layout L = layoutOf(hwnd);
+        int hover = -1;
+        auto vids = videoLayers();
+        for (size_t vi = 0; vi < vids.size() && vi < 4; ++vi) {
+          RECT row{L.transport.left, L.transport.top + 4 + (int)vi * 46,
+                   L.transport.right, L.transport.top + 44 + (int)vi * 46};
+          if (pointIn(row, pt))
+            for (size_t i = 0; i < g_layers.size(); ++i)
+              if (g_layers[i].get() == vids[vi]) hover = (int)i;
+        }
+        if (hover != g_hoverLayer) {
+          g_hoverLayer = hover;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
       return 0;
+    }
+    case WM_NCHITTEST: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &pt);
+      RECT c;
+      GetClientRect(hwnd, &c);
+      const int e = 6;
+      bool lft = pt.x < e, rgt = pt.x > c.right - e, top = pt.y < e,
+           bot = pt.y > c.bottom - e;
+      if (top && lft) return HTTOPLEFT;
+      if (top && rgt) return HTTOPRIGHT;
+      if (bot && lft) return HTBOTTOMLEFT;
+      if (bot && rgt) return HTBOTTOMRIGHT;
+      if (lft) return HTLEFT;
+      if (rgt) return HTRIGHT;
+      if (top) return HTTOP;
+      if (bot) return HTBOTTOM;
+      if (pt.y < 36) {
+        Layout L = layoutOf(hwnd);
+        for (auto& btn : topButtons(L))
+          if (pointIn(btn.rc, pt)) return HTCLIENT;
+        return HTCAPTION;  // blank top bar drags the window
+      }
+      return HTCLIENT;
+    }
+    case WM_NCLBUTTONDBLCLK:
+      if (wp == HTCAPTION) {
+        WINDOWPLACEMENT wp2{sizeof wp2};
+        GetWindowPlacement(hwnd, &wp2);
+        ShowWindow(hwnd, wp2.showCmd == SW_MAXIMIZE ? SW_RESTORE
+                                                    : SW_MAXIMIZE);
+        return 0;
+      }
+      break;
     case WM_LBUTTONUP:
       if (g_dragging) endDrag();
       return 0;
@@ -2802,13 +3750,33 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       Layout L = layoutOf(hwnd);
       int dir = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1;
       bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-      if (pointIn(L.volume, pt)) {
+      for (auto& btn : topButtons(L)) {
+        if ((btn.id == 20 || btn.id == 21) && pointIn(btn.rc, pt)) {
+          int step = dir * (shift ? 10 : 1);
+          if (btn.id == 20)
+            g_brightness = std::max(-100, std::min(100, g_brightness + step));
+          else
+            g_contrast = std::max(-100, std::min(100, g_contrast + step));
+          applyBrightnessContrast();
+          return 0;
+        }
+      }
+      if (pointIn(L.transport, pt)) {
         applyVolume(g_volume + dir * 5);
+        return 0;
+      }
+      if (pointIn(L.presetSlots, pt)) {
+        g_presetScroll = std::max(0, g_presetScroll - dir * 60);
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       if (pointIn(L.params, pt)) {
         for (auto& f : g_fields) {
           if (!pointIn(f.rc, pt)) continue;
+          if (f.id == "paramvolume") {
+            applyVolume(g_volume + dir * 5);
+            return 0;
+          }
           Layer* l = selLayer();
           if (!l) break;
           if (isNumberField(f.id)) {
@@ -2824,7 +3792,10 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
           }
         }
-        g_paramScroll = std::max(0, g_paramScroll - dir * 40);
+        int viewH = L.params.bottom - L.params.top - 12;
+        int maxScroll = std::max(0, g_paramContentH - viewH);
+        g_paramScroll =
+            std::max(0, std::min(maxScroll, g_paramScroll - dir * 40));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -3579,8 +4550,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
   g_screenshotMode = args.find(L"--screenshot") != std::wstring::npos;
 
   g_main = CreateWindowExW(0, kMainClass, L"AdouPlay",
-      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-      1440, 860, nullptr, nullptr, inst, nullptr);
+      WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
+          WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+      CW_USEDEFAULT, CW_USEDEFAULT, 1600, 950, nullptr, nullptr, inst,
+      nullptr);
   if (!g_main) return 1;
   ShowWindow(g_main, g_screenshotMode ? SW_SHOW : show);
   UpdateWindow(g_main);
@@ -3592,36 +4565,48 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
   }
 
   if (g_screenshotMode) {
-    // demo content for CI screenshot only (no real media)
-    auto demo = std::make_unique<Layer>();
-    demo->path = L"开场视频.mp4";
-    demo->rect = {120, 80, 1280, 720};
-    demo->video = true;
-    g_layers.push_back(std::move(demo));
-    auto demo2 = std::make_unique<Layer>();
-    demo2->path = L"Logo.png";
-    demo2->rect = {1420, 80, 400, 300};
-    demo2->image = true;
-    g_layers.push_back(std::move(demo2));
+    // demo content for CI screenshot only (no real media), shaped like
+    // the v0.20.13 reference: two videos, a white image, 5 presets.
+    auto addDemo = [&](const wchar_t* path, Rect r, bool video, bool image) {
+      auto d = std::make_unique<Layer>();
+      d->path = path;
+      d->rect = r;
+      d->video = video;
+      d->image = image;
+      g_layers.push_back(std::move(d));
+      return g_layers.back().get();
+    };
+    Layer* v1 = addDemo(L"主视频.mp4", {30, 60, 760, 430}, true, false);
+    addDemo(L"第二路.mp4", {830, 60, 760, 430}, true, false);
+    addDemo(L"白底图.png", {420, 560, 560, 340}, false, true);
     g_selected = 0;
-    Preset p;
-    p.name = L"开场视频";
-    g_presets.push_back(p);
-    Preset p2;
-    p2.name = L"主画面";
-    g_presets.push_back(p2);
+    v1->adj[0] = 20;
+    v1->adj[7] = 15;
+    v1->trimIn = 2;
+    v1->trimOut = 58;
+    v1->alphaChannel = true;
+    g_dirty = true;
+    const wchar_t* names[] = {L"循环预案", L"跳转预案", L"定格预案",
+                              L"下一个预案", L"缺失预案"};
+    for (int i = 0; i < 5; ++i) {
+      Preset pr;
+      pr.name = names[i];
+      Preset::Item it;
+      it.path = L"主视频.mp4";
+      it.rect = {30, 60, 760, 430};
+      it.endAction = i % 4;
+      pr.items.push_back(it);
+      Preset::Item it2;
+      it2.path = L"白底图.png";
+      it2.rect = {420, 560, 560, 340};
+      pr.items.push_back(it2);
+      g_presets.push_back(pr);
+    }
     g_selectedPreset = 0;
     g_playingPreset = 0;
-    g_layers[0]->adj[0] = 20; g_layers[0]->adj[7] = 15;
-    g_layers[0]->trimIn = 2; g_layers[0]->trimOut = 58;
-    auto demo3 = std::make_unique<Layer>();
-    demo3->widget = true; demo3->widgetType = 2;
-    demo3->text = L"倒计时"; demo3->widgetDur = 300;
-    demo3->widgetStartTick = GetTickCount64() / 1000.0;
-    demo3->rect = {480, 880, 960, 120};
-    g_layers.push_back(std::move(demo3));
-    g_groups = {L"分组 1", L"分组 2"};
-    g_status = L"原生版界面（CI 截图，演示内容）· 拖入自动输出扩展屏";
+    g_groups = {L"分组 1"};
+    g_status = L"已继续播放。";
+    g_monitorCount = 1;
     InvalidateRect(g_main, nullptr, FALSE);
     UpdateWindow(g_main);
     Sleep(600);
