@@ -4,21 +4,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(AdouPlay WIN32 src/main.cpp src/thumb_codec.cpp src/rot_output.cpp)
-# C++/WinRT projection headers live in the SDK cppwinrt folder;
-# CMake-generated VS projects do not always add it to the include path.
+target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX)
 if(MSVC)
-  file(GLOB CPPWINRT_DIRS
-    "C:/Program Files (x86)/Windows Kits/10/Include/*/cppwinrt")
-  if(CPPWINRT_DIRS)
-    list(SORT CPPWINRT_DIRS)
-    list(GET CPPWINRT_DIRS -1 CPPWINRT_DIR)
-    target_include_directories(AdouPlay PRIVATE ${CPPWINRT_DIR})
-    message(STATUS "cppwinrt headers: ${CPPWINRT_DIR}")
-  endif()
-endif()
-target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-if(MSVC)
-  target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1 /EHsc)
+  target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1)
 else()
   target_compile_options(AdouPlay PRIVATE -Wall)
 endif()
