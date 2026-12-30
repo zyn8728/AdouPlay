@@ -4,6 +4,7 @@
 // stage, edited independently, neither follows the other.
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include "geometry.hpp"
 
@@ -115,7 +116,7 @@ inline bool thumbUsable(const unsigned char* bgra, int w, int h) {
   long lit = 0, total = 0;
   for (int y = 0; y < h; y += 4)
     for (int x = 0; x < w; x += 4) {
-      const unsigned char* px = bgra + ((size_t)y * w + x) * 4;
+      const unsigned char* px = bgra + ((std::size_t)y * w + x) * 4;
       if (px[0] > 12 || px[1] > 12 || px[2] > 12) ++lit;
       ++total;
     }

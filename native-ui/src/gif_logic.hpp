@@ -1,6 +1,7 @@
 #pragma once
 // Animated GIF timing (pure logic, unit-tested): frame delays in ms,
 // one playthrough = sum of delays. Loop wraps; freeze holds last frame.
+#include <cstddef>
 #include <vector>
 namespace adou::gif {
 inline int totalMs(const std::vector<int>& delays) {
@@ -18,7 +19,7 @@ inline int frameAt(const std::vector<int>& delays, long long elapsedMs,
   if (loop) t %= total;
   else if (t >= total) return (int)delays.size() - 1;
   long long acc = 0;
-  for (size_t i = 0; i < delays.size(); ++i) {
+  for (std::size_t i = 0; i < delays.size(); ++i) {
     acc += delays[i] > 0 ? delays[i] : 100;
     if (t < acc) return (int)i;
   }

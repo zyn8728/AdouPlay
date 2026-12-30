@@ -28,7 +28,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstddef>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <string>
 #include <thread>
@@ -630,6 +632,7 @@ static int videoLayerCount() {
   for (auto& l : g_layers) if (l->video && l->cloneOfId < 0) ++n;
   return n;
 }
+static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd();
 static Layout layoutOf(HWND hwnd) {
   RECT c;
   GetClientRect(hwnd, &c);
@@ -654,17 +657,37 @@ static Layout layoutOf(HWND hwnd) {
   L.monitorPic = {0, 0, 0, 0};
   L.miniProgress = {0, 0, 0, 0};
   L.params = {rx, midY + 6, W - 8, midY + midH - 6};
-  // fit stage into canvas picture area (manual zoom/pan on top)
+  // Fit + centre the actual screen frames in the canvas (Zhang
+  // 2026-12-30: frame stuck top-left with empty space right). The
+  // union of screen stage rects is centred; zoom scales around the
+  // canvas centre, pan offsets from there. Fit = zoom 1, pan 0.
+  Rect view = kStage;
+  {
+    auto frames = screenFramesFwd();
+    if (!frames.empty()) {
+      view = frames[0].first;
+      for (auto& f : frames) {
+        double x = std::min(view.x, f.first.x);
+        double y = std::min(view.y, f.first.y);
+        double r = std::max(view.x + view.width,
+                            f.first.x + f.first.width);
+        double b = std::max(view.y + view.height,
+                            f.first.y + f.first.height);
+        view = {x, y, r - x, b - y};
+      }
+    }
+    if (view.width <= 0 || view.height <= 0) view = kStage;
+  }
   double aw = L.canvasPic.right - L.canvasPic.left - 16;
   double ah = L.canvasPic.bottom - L.canvasPic.top - 16;
-  double base = std::min(aw / kStage.width, ah / kStage.height);
+  double base = std::min(aw / view.width, ah / view.height);
   L.scale = base * g_canvasZoom;
   L.ox = L.canvasPic.left +
-         (L.canvasPic.right - L.canvasPic.left - kStage.width * L.scale) / 2 -
-         kStage.x * L.scale + g_canvasPanX;
+         (L.canvasPic.right - L.canvasPic.left - view.width * L.scale) / 2 -
+         view.x * L.scale + g_canvasPanX;
   L.oy = L.canvasPic.top +
-         (L.canvasPic.bottom - L.canvasPic.top - kStage.height * L.scale) / 2 -
-         kStage.y * L.scale + g_canvasPanY;
+         (L.canvasPic.bottom - L.canvasPic.top - view.height * L.scale) / 2 -
+         view.y * L.scale + g_canvasPanY;
   return L;
 }
 // 框外变暗 slider at canvas top-right (default 50)
@@ -791,6 +814,59 @@ static void startLayerMpv(Layer* l) {
 }
 static void addMedia(const std::wstring& path, bool hasPoint, double px,
                      double py) {
+  // Drop onto an existing media layer replaces it in place (Zhang
+  // 2026-12-30): position/size/layer settings kept, no stacking.
+  // Drop on blank canvas adds a new layer as before.
+  if (hasPoint) {
+    for (int i = (int)g_layers.size() - 1; i >= 0; --i) {
+      Layer* old = g_layers[i].get();
+      if (old->widget || old->cloneOfId >= 0) continue;
+      if (px < old->rect.x || px > old->rect.x + old->rect.width ||
+          py < old->rect.y || py > old->rect.y + old->rect.height)
+        continue;
+      auto l = makeLayer(path, old->rect);
+      l->id = old->id;  // clones keep pointing at the replaced layer
+      l->locked = old->locked; l->keepRatio = old->keepRatio;
+      l->continueProgress = old->continueProgress;
+      l->alphaChannel = old->alphaChannel; l->rotation = old->rotation;
+      l->cropT = old->cropT; l->cropB = old->cropB;
+      l->cropL = old->cropL; l->cropR = old->cropR;
+      l->endAction = old->endAction; l->jumpPreset = old->jumpPreset;
+      l->dwellSec = old->dwellSec; l->playMode = old->playMode;
+      l->volume = old->volume; l->prevVolume = old->prevVolume;
+      l->volumeTouched = old->volumeTouched;
+      for (int k = 0; k < 17; ++k) l->adj[k] = old->adj[k];
+      // trim resets: new media has its own duration
+      if (old->mpv) old->mpv->stop();
+      if (old->child) DestroyWindow(old->child);
+      Layer* raw = l.get();
+      g_layers[i] = std::move(l);
+      g_selected = i;
+      // clones follow the new media, same animation clock
+      for (auto& c : g_layers)
+        if (c->cloneOfId == raw->id && c.get() != raw) {
+          c->path = path; c->video = raw->video; c->image = raw->image;
+          c->audio = raw->audio; c->missing = raw->missing;
+          c->img.reset();
+          if (c->image) {
+            c->img.reset(Gdiplus::Image::FromFile(path.c_str()));
+            initGifAnim(c->img.get(), path, c->gif, raw->gif.startTick);
+          }
+        }
+      syncLayerChildren();
+      startLayerMpv(raw);
+      refreshVolumes();
+      g_dirty = true;
+      setStatus(L"已替换为 " + fileNameOf(path) + L"（位置/大小不变）");
+      if (g_realtime) {
+        ensureOutputAuto(L"replace media");
+        refreshOutputMirror();
+        if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
+      }
+      InvalidateRect(g_main, nullptr, FALSE);
+      return;
+    }
+  }
   std::vector<Rect> others;
   for (auto& l : g_layers) others.push_back(l->rect);
   auto drop = adou::geo::rectForNewMedia(kStage, {kStage}, others, hasPoint,
@@ -3307,6 +3383,47 @@ static void openScreenMgmt();
 static void setMode(bool realtime);
 static void lockScreen();
 static std::wstring promptText(const wchar_t*, const std::wstring&);
+// Dark owner-draw menus (Zhang 2026-12-30: UI统一, no white system
+// menus). darkifyMenu converts any popup menu in place before it is
+// shown; mainProc draws items with the same palette/font as the UI.
+struct MenuItemData {
+  std::wstring text;
+  bool checked = false, grayed = false, separator = false, popup = false;
+};
+static std::vector<std::unique_ptr<MenuItemData>> g_menuData;
+static void darkifyMenu(HMENU menu) {
+  if (!menu) return;
+  MENUINFO mi{}; mi.cbSize = sizeof mi;
+  mi.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
+  mi.hbrBack = CreateSolidBrush(kPanel);
+  SetMenuInfo(menu, &mi);
+  int n = GetMenuItemCount(menu);
+  for (int i = 0; i < n; ++i) {
+    wchar_t buf[256] = L"";
+    MENUITEMINFOW mii{}; mii.cbSize = sizeof mii;
+    mii.fMask = MIIM_ID | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING |
+                MIIM_FTYPE;
+    mii.dwTypeData = buf; mii.cch = 255;
+    if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) continue;
+    auto d = std::make_unique<MenuItemData>();
+    d->text = buf;
+    d->checked = (mii.fState & MFS_CHECKED) != 0;
+    d->grayed = (mii.fState & MFS_GRAYED) != 0;
+    d->separator = (mii.fType & MFT_SEPARATOR) != 0;
+    d->popup = mii.hSubMenu != nullptr;
+    if (mii.hSubMenu) darkifyMenu(mii.hSubMenu);
+    MenuItemData* raw = d.get();
+    g_menuData.push_back(std::move(d));
+    UINT flags = MF_BYPOSITION | MF_OWNERDRAW |
+                 (raw->grayed ? MF_GRAYED : 0) |
+                 (raw->checked ? MF_CHECKED : 0) |
+                 (raw->separator ? MF_SEPARATOR : 0) |
+                 (raw->popup ? MF_POPUP : 0);
+    ModifyMenuW(menu, i, flags,
+                raw->popup ? (UINT_PTR)mii.hSubMenu : (UINT_PTR)mii.wID,
+                (LPCWSTR)raw);
+  }
+}
 static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
                        POINT clientPt) {
   POINT sp = clientPt;
@@ -3316,6 +3433,7 @@ static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
     if (it.first == 0) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     else AppendMenuW(menu, MF_STRING, it.first, it.second.c_str());
   }
+  darkifyMenu(menu);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, sp.x, sp.y,
                            0, g_main, nullptr);
   DestroyMenu(menu);
@@ -4295,6 +4413,13 @@ static LRESULT CALLBACK promptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return 0;
   }
+  if (msg == WM_KEYDOWN && st) {
+    if (wp == VK_ESCAPE) { st->done = true; DestroyWindow(hwnd); return 0; }
+    if (wp == VK_RETURN && !GetDlgItem(hwnd, 100)) {
+      st->ok = true; st->answer = IDOK; st->done = true;
+      DestroyWindow(hwnd); return 0;
+    }
+  }
   if (msg == WM_CLOSE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -4311,10 +4436,16 @@ static HWND makeDarkDialog(PromptState& st, int w, int h) {
   RECT rc; GetWindowRect(g_main, &rc);
   int sc = g_uiFontPct;
   w = w * sc / 100; h = h * sc / 100;
+  // centred on the main window, clamped inside the work area so a
+  // dialog never lands half off-screen (Zhang: 弹框奇奇怪怪)
+  RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+  int dx = rc.left + ((rc.right - rc.left) - w) / 2;
+  int dy = rc.top + ((rc.bottom - rc.top) - h) / 2;
+  dx = std::max((int)wa.left, std::min(dx, (int)wa.right - w));
+  dy = std::max((int)wa.top, std::min(dy, (int)wa.bottom - h));
   HWND dlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"AdouPlayPrompt",
-      st.title.c_str(), WS_POPUP | WS_VISIBLE,
-      rc.left + ((rc.right - rc.left) - w) / 2,
-      rc.top + ((rc.bottom - rc.top) - h) / 2, w, h, g_main, nullptr,
+      st.title.c_str(), WS_POPUP | WS_VISIBLE, dx, dy, w, h, g_main,
+      nullptr,
       GetModuleHandleW(nullptr), nullptr);
   if (dlg) SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
   return dlg;
@@ -4363,7 +4494,7 @@ static std::wstring promptText(const wchar_t* title,
   int sc = g_uiFontPct;
   HWND edit = CreateWindowExW(0, L"EDIT", initial.c_str(),
       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 18 * sc / 100, 52 * sc / 100,
-      404 * sc / 100, 36 * sc / 100, dlg, (HMENU)100,
+      404 * sc / 100, 36 * sc / 100, dlg, (HMENU)(INT_PTR)100,
       GetModuleHandleW(nullptr), nullptr);
   SendMessageW(edit, WM_SETFONT, (WPARAM)font(15), TRUE);
   darkButton(dlg, L"确定", IDOK, 242, 116);
@@ -4569,6 +4700,7 @@ static void canvasRightClick(POINT pt) {
                 MF_STRING | (g_layers.empty() ? MF_GRAYED : 0), 26,
                 L"保存预案");
   }
+  darkifyMenu(menu);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                            sp.x, sp.y, 0, g_main, nullptr);
   DestroyMenu(menu);
@@ -4719,6 +4851,7 @@ static void presetRightClick(int idx, POINT pt) {
                                  ? MF_CHECKED : 0),
                 100 + (UINT)i, g_groups[i].c_str());
   AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"移入分组");
+  darkifyMenu(menu);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                            sp.x, sp.y, 0, g_main, nullptr);
   DestroyMenu(menu);
@@ -4771,6 +4904,7 @@ static void groupRightClick(int gi, POINT pt) {
   AppendMenuW(menu,
               MF_STRING | (g_groups.size() <= 1 ? MF_GRAYED : 0), 3,
               L"删除分组（含组内预案）");
+  darkifyMenu(menu);
   int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                            sp.x, sp.y, 0, g_main, nullptr);
   DestroyMenu(menu);
@@ -5119,6 +5253,44 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       syncLayerChildren();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
+    case WM_MEASUREITEM: {
+      auto* ms = (MEASUREITEMSTRUCT*)lp;
+      if (ms->CtlType == ODT_MENU && ms->itemData) {
+        auto* d = (MenuItemData*)ms->itemData;
+        int sc = g_uiFontPct;
+        ms->itemHeight = d->separator ? 9 : 30 * sc / 100;
+        ms->itemWidth = 44 + (int)d->text.size() * 15 * sc / 100;
+        return TRUE;
+      }
+      return FALSE;
+    }
+    case WM_DRAWITEM: {
+      auto* di = (DRAWITEMSTRUCT*)lp;
+      if (di->CtlType == ODT_MENU && di->itemData) {
+        auto* d = (MenuItemData*)di->itemData;
+        RECT r = di->rcItem;
+        bool sel = (di->itemState & ODS_SELECTED) && !d->grayed;
+        fillRect(di->hDC, r, sel ? kPanel2 : kPanel);
+        if (d->separator) {
+          line(di->hDC, r.left + 12, (r.top + r.bottom) / 2,
+               r.right - 12, (r.top + r.bottom) / 2, kFrame, 1);
+          return TRUE;
+        }
+        if (d->checked)
+          drawText(di->hDC, L"\u2713", {r.left + 8, r.top, r.left + 30,
+                   r.bottom}, kOrange, 14,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+        drawText(di->hDC, d->text, {r.left + 32, r.top, r.right - 24,
+                 r.bottom}, d->grayed ? kMuted : kText, 14,
+                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        if (d->popup)
+          drawText(di->hDC, L"\u203a", {r.right - 24, r.top, r.right - 4,
+                   r.bottom}, kMuted, 16,
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return TRUE;
+      }
+      return FALSE;
+    }
     case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd, &ps);
@@ -7316,8 +7488,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
             bool sun = (xx - 240 - i * 20) * (xx - 240 - i * 20) +
                            (yy - 45) * (yy - 45) < 900;
             if (sun) { px[0] = 60; px[1] = 210; px[2] = 255; }
-            else if (yy > 130) { px[0] = 40; px[1] = 140 + i * 20; px[2] = 60; }
-            else { px[0] = 200 - yy; px[1] = 120; px[2] = 40 + i * 40; }
+            else if (yy > 130) { px[0] = 40; px[1] = (unsigned char)(140 + i * 20); px[2] = 60; }
+            else { px[0] = (unsigned char)(200 - yy); px[1] = 120; px[2] = (unsigned char)(40 + i * 40); }
             px[3] = 255;
           }
       }
@@ -7370,6 +7542,47 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     std::wstring screenBmp = exeDir() + L"\\..\\screenshot-screen.bmp";
     ok = saveScreenScreenshot(screenBmp) && ok;
     ok = combineBmpVertical(out, screenBmp, out) && ok;
+    // dark dialog demo segment (real dialog window, centred)
+    {
+      PromptState pst; pst.title = L"小工具文字";
+      HWND dlg = makeDarkDialog(pst, 440, 170);
+      if (dlg) {
+        int sc = g_uiFontPct;
+        HWND edit = CreateWindowExW(0, L"EDIT", L"倒计时",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 18 * sc / 100,
+            52 * sc / 100, 404 * sc / 100, 36 * sc / 100, dlg,
+            (HMENU)(INT_PTR)100, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(edit, WM_SETFONT, (WPARAM)font(15), TRUE);
+        darkButton(dlg, L"确定", IDOK, 242, 116);
+        darkButton(dlg, L"取消", IDCANCEL, 338, 116);
+        UpdateWindow(dlg);
+        Sleep(200);
+        std::wstring db = exeDir() + L"\\..\\screenshot-dialog.bmp";
+        ok = saveBmp(dlg, db, [](HWND h, HDC dc) {
+          RECT c; GetClientRect(h, &c);
+          fillRect(dc, c, kPanel);
+          frameRect(dc, c, kFrame, 1);
+          drawText(dc, L"小工具文字", {18, 12, c.right - 18, 40},
+                   kText, 15, DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                   true);
+          int sc2 = g_uiFontPct;
+          RECT er{18 * sc2 / 100, 52 * sc2 / 100, 422 * sc2 / 100,
+                  88 * sc2 / 100};
+          roundRect(dc, er, 8, RGB(44, 44, 46), kFrame, 1);
+          drawText(dc, L"倒计时", {er.left + 10, er.top, er.right - 10,
+                   er.bottom}, kText, 15,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+          RECT ok1{242 * sc2 / 100, 116 * sc2 / 100, 326 * sc2 / 100,
+                   150 * sc2 / 100};
+          RECT ca{338 * sc2 / 100, 116 * sc2 / 100, 422 * sc2 / 100,
+                  150 * sc2 / 100};
+          drawDarkButton(dc, ok1, L"确定", true, false);
+          drawDarkButton(dc, ca, L"取消", false, false);
+        }) && ok;
+        ok = combineBmpVertical(out, db, out) && ok;
+        DestroyWindow(dlg);
+      }
+    }
     DestroyWindow(g_main);
     Gdiplus::GdiplusShutdown(gdiToken);
     return ok ? 0 : 2;

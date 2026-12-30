@@ -188,7 +188,8 @@ int main() {
           adou::gif::frameAt(d, 599, true) == 2 &&
           adou::gif::frameAt(d, 600, true) == 0, "gif loop wraps");
     check(adou::gif::frameAt(d, 9999, false) == 2, "gif freeze last");
-    check(adou::gif::frameAt({100}, 5000, true) == 0, "static gif frame 0");
+    std::vector<int> one = {100};
+    check(adou::gif::frameAt(one, 5000, true) == 0, "static gif frame 0");
     check(adou::gif::effectiveDwellSec(true, 600, 5) == 0.6 &&
           adou::gif::effectiveDwellSec(false, 0, 5) == 5,
           "gif dwell by duration, static dwell unchanged");
