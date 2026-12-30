@@ -128,13 +128,8 @@ struct Mpv {
 
   ~Mpv() { stop(); }
   void stop() {
-    if (alive.exchange(false)) sendRaw("{\"command\":[\"quit\"]}\n");
-    // End the mpv process BEFORE joining the reader thread. The reader
-    // blocks in a synchronous ReadFile on the pipe; if mpv never
-    // processes "quit" (e.g. stuck in video-output init), joining first
-    // hangs forever and the terminate below is never reached. That is
-    // what hung CI run #2 in --selftest for 6 hours. Killing mpv closes
-    // the pipe, so the reader's ReadFile returns and join() completes.
+    bool wasAlive = alive.exchange(false);
+    if (wasAlive) sendRaw("{\"command\":[\"quit\"]}\n");
     if (process) {
       if (WaitForSingleObject(process, 800) == WAIT_TIMEOUT) {
         TerminateProcess(process, 0);
@@ -143,18 +138,35 @@ struct Mpv {
       CloseHandle(process);
       process = nullptr;
     }
+    // Reader polls `alive` and cancels its overlapped read itself, so
+    // join() is bounded. Close the pipe only after it has exited.
+    if (reader.joinable()) reader.join();
     if (pipe != INVALID_HANDLE_VALUE) {
-      CancelIoEx(pipe, nullptr);
       CloseHandle(pipe);
       pipe = INVALID_HANDLE_VALUE;
     }
-    if (reader.joinable()) reader.join();
   }
+  // The pipe is opened overlapped: with a synchronous handle, a
+  // WriteFile from the UI thread blocks behind the reader thread's
+  // pending ReadFile on the same handle (that hung CI selftest).
   bool sendRaw(const std::string& s) {
     if (pipe == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
     DWORD written = 0;
-    return WriteFile(pipe, s.data(), (DWORD)s.size(), &written, nullptr) &&
-           written == s.size();
+    bool ok = WriteFile(pipe, s.data(), (DWORD)s.size(), &written, &ov);
+    if (!ok && GetLastError() == ERROR_IO_PENDING) {
+      if (WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0)
+        ok = GetOverlappedResult(pipe, &ov, &written, FALSE);
+      else {
+        CancelIoEx(pipe, &ov);
+        WaitForSingleObject(ov.hEvent, 1000);
+        ok = false;
+      }
+    }
+    CloseHandle(ov.hEvent);
+    return ok && written == s.size();
   }
   bool command(const std::vector<std::string>& args) {
     std::string s = "{\"command\":[";
@@ -221,7 +233,8 @@ struct Mpv {
     // connect IPC pipe (mpv creates it)
     for (int i = 0; i < 100; ++i) {
       pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-                         nullptr, OPEN_EXISTING, 0, nullptr);
+                         nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
+                         nullptr);
       if (pipe != INVALID_HANDLE_VALUE) break;
       if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) return false;
       Sleep(50);
@@ -238,9 +251,26 @@ struct Mpv {
     std::string buf;
     char chunk[4096];
     while (alive) {
+      OVERLAPPED ov{};
+      ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!ov.hEvent) break;
       DWORD got = 0;
-      if (!ReadFile(pipe, chunk, sizeof chunk, &got, nullptr) || got == 0)
-        break;
+      bool ok = ReadFile(pipe, chunk, sizeof chunk, &got, &ov);
+      if (!ok && GetLastError() == ERROR_IO_PENDING) {
+        // Poll `alive` so stop() can end this thread promptly.
+        while (alive &&
+               WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {
+        }
+        if (!alive) {
+          CancelIoEx(pipe, &ov);
+          WaitForSingleObject(ov.hEvent, 1000);
+          CloseHandle(ov.hEvent);
+          break;
+        }
+        ok = GetOverlappedResult(pipe, &ov, &got, FALSE);
+      }
+      CloseHandle(ov.hEvent);
+      if (!ok || got == 0) break;
       buf.append(chunk, got);
       size_t pos;
       while ((pos = buf.find('\n')) != std::string::npos) {
