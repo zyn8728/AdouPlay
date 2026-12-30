@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
+# Surface MSVC errors as CI annotations (logs need admin access)
+if(WIN32)
+  set(CMAKE_CXX_COMPILER_LAUNCHER
+      "python;${CMAKE_CURRENT_SOURCE_DIR}/scripts/cl_wrap.py")
+endif()
 project(AdouPlayNativeUi CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
