@@ -37,6 +37,7 @@
 #include "output_logic.hpp"
 #include "sync_logic.hpp"
 #include "screen_logic.hpp"
+#include "gif_logic.hpp"
 
 using adou::geo::Rect;
 using adou::geo::SnapResult;
@@ -329,6 +330,53 @@ struct Mpv {
 
 // ---------- app state ----------
 enum EndAction { EA_LOOP = 0, EA_FREEZE, EA_NEXT, EA_JUMP };
+// Animated GIF state: GDI+ multi-frame. Canvas/output mirror the
+// stage, so one animation clock keeps every view on the same frame;
+// clones copy the source startTick and stay frame-synced.
+struct GifAnim {
+  std::vector<int> delays;  // ms per frame; size>1 = animated
+  double startTick = 0;
+  int curFrame = -1;
+  bool frozen = false;
+  bool animated() const { return delays.size() > 1; }
+  int totalMs() const { return adou::gif::totalMs(delays); }
+};
+static void initGifAnim(Gdiplus::Image* img, const std::wstring& path,
+                        GifAnim& gif, double startTick) {
+  gif = GifAnim{};
+  gif.startTick = startTick;
+  if (!img || lowerExt(path) != L"gif") return;
+  GUID dim = Gdiplus::FrameDimensionTime;
+  UINT count = img->GetFrameCount(&dim);
+  if (count <= 1) return;
+  gif.delays.assign(count, 100);
+  UINT sz = img->GetPropertyItemSize(0x5100 /*FrameDelay*/);
+  if (sz) {
+    std::vector<unsigned char> buf(sz);
+    auto* item = (Gdiplus::PropertyItem*)buf.data();
+    if (img->GetPropertyItem(0x5100, sz, item) == Gdiplus::Ok &&
+        item->value) {
+      auto* vals = (long*)item->value;
+      for (UINT i = 0; i < count && i < item->length / 4; ++i) {
+        int ms = (int)vals[i] * 10;  // GIF delay unit is 1/100s
+        gif.delays[i] = ms < 20 ? 100 : ms;  // browsers clamp tiny delays
+      }
+    }
+  }
+}
+static void selectGifFrame(Gdiplus::Image* img, GifAnim& gif, bool loop) {
+  if (!img || !gif.animated()) return;
+  double now = GetTickCount64() / 1000.0;
+  long long elapsed = (long long)((now - gif.startTick) * 1000.0);
+  int frame = gif.frozen
+      ? (int)gif.delays.size() - 1
+      : adou::gif::frameAt(gif.delays, elapsed, loop);
+  if (frame != gif.curFrame) {
+    GUID dim = Gdiplus::FrameDimensionTime;
+    img->SelectActiveFrame(&dim, (UINT)frame);
+    gif.curFrame = frame;
+  }
+}
 struct Layer {
   int id = 0;
   std::wstring path;
@@ -358,6 +406,7 @@ struct Layer {
   HWND child = nullptr;
   std::unique_ptr<Mpv> mpv;
   std::unique_ptr<Gdiplus::Image> img;
+  GifAnim gif;
 };
 struct Preset {
   std::wstring name;
@@ -417,6 +466,7 @@ struct OutputLayer {
   double adj[17] = {};
   int volume = 80;
   std::unique_ptr<Gdiplus::Image> img;
+  GifAnim gif;
   HWND child = nullptr;
   std::unique_ptr<Mpv> mpv;
   HBITMAP cloneBmp = nullptr;
@@ -711,7 +761,10 @@ static std::unique_ptr<Layer> makeLayer(const std::wstring& path,
   l->video = isVideoExt(e);
   l->image = isImageExt(e);
   l->audio = isAudioExt(e);
-  if (l->image) l->img.reset(Gdiplus::Image::FromFile(path.c_str()));
+  if (l->image) {
+    l->img.reset(Gdiplus::Image::FromFile(path.c_str()));
+    initGifAnim(l->img.get(), path, l->gif, l->shownTick);
+  }
   if ((l->video || l->audio) && g_main) {
     if (g_realtime && l->video) ensureStage();
     HWND parent = (g_realtime && l->video && g_stage) ? g_stage : g_main;
@@ -2818,6 +2871,8 @@ static void paintMain(HWND hwnd, HDC dc) {
         ir.right = ir.left + w;
         ir.bottom = ir.top + h;
       }
+      selectGifFrame(l->img.get(), l->gif,
+                     l->endAction == EA_LOOP || l->playMode == 1);
       Gdiplus::Graphics g(dc);
       g.DrawImage(l->img.get(), (INT)ir.left, (INT)ir.top,
                   (INT)(ir.right - ir.left), (INT)(ir.bottom - ir.top));
@@ -4065,7 +4120,11 @@ static void snapshotLiveToStage() {
     o->cropL = l->cropL; o->cropR = l->cropR;
     o->alphaChannel = l->alphaChannel; o->keepRatio = l->keepRatio;
     for (int k = 0; k < 17; ++k) o->adj[k] = l->adj[k];
-    if (l->image) o->img.reset(Gdiplus::Image::FromFile(l->path.c_str()));
+    if (l->image) {
+      o->img.reset(Gdiplus::Image::FromFile(l->path.c_str()));
+      initGifAnim(o->img.get(), l->path, o->gif, l->gif.startTick);
+      o->gif.frozen = l->gif.frozen;
+    }
     if (l->video && l->cloneOfId < 0 && g_stage) {
       RECT r = stageMapRect(l->rect);
       o->child = CreateWindowExW(0, kOutputChildClass, L"",
@@ -4287,7 +4346,12 @@ static void cloneSelected() {
   for (int k = 0; k < 17; ++k) l->adj[k] = src->adj[k];
   if (!src->widget) l->cloneOfId = src->cloneOfId >= 0 ? src->cloneOfId
                                                        : src->id;
-  if (src->image) l->img.reset(Gdiplus::Image::FromFile(src->path.c_str()));
+  if (src->image) {
+    l->img.reset(Gdiplus::Image::FromFile(src->path.c_str()));
+    // clone shares the source animation clock: same frame, always
+    initGifAnim(l->img.get(), src->path, l->gif, src->gif.startTick);
+    l->gif.frozen = src->gif.frozen;
+  }
   l->shownTick = GetTickCount64() / 1000.0;
   l->widgetStartTick = l->shownTick;
   g_layers.push_back(std::move(l));
@@ -4675,10 +4739,13 @@ static void fireEndAction(Layer* l) {
     case EA_LOOP:
       if (l->mpv) l->mpv->seek(l->trimIn);
       l->shownTick = GetTickCount64() / 1000.0;
+      l->gif.startTick = l->shownTick;
+      l->gif.frozen = false;
       l->endFired = false;
       break;
     case EA_FREEZE:
       if (l->mpv) l->mpv->setPaused(true);
+      l->gif.frozen = true;  // GIF holds its last frame
       break;
     case EA_NEXT:
       if (!g_presets.empty() && g_realtime)
@@ -4738,9 +4805,11 @@ static void timerWork() {
         if (!fired) { fireEndAction(l); fired = true; }
       } else if (pos < end - 1.0) l->endFired = false;
     }
-    if ((l->image || l->widget) && l->dwellSec > 0 &&
+    double dwell = adou::gif::effectiveDwellSec(
+        l->gif.animated(), l->gif.totalMs(), l->dwellSec);
+    if ((l->image || l->widget) && dwell > 0 &&
         l->endAction != EA_LOOP &&
-        now - l->shownTick >= l->dwellSec && !fired) {
+        now - l->shownTick >= dwell && !fired) {
       fireEndAction(l);
       fired = true;
     }
@@ -4838,9 +4907,10 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       drawText(dc, widgetDisplayText(&tmp), r, widgetColor(colorIdx), px,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     };
-    auto drawImage = [&](Gdiplus::Image* img, const Rect& rect,
-                         bool keepRatio) {
+    auto drawImage = [&](Gdiplus::Image* img, GifAnim& gif,
+                         const Rect& rect, bool keepRatio) {
       if (!img) return;
+      selectGifFrame(img, gif, true);
       RECT r = stageMapRect(rect);
       if (keepRatio && img->GetWidth() > 0 && img->GetHeight() > 0) {
         double scale = std::min((double)(r.right - r.left) / img->GetWidth(),
@@ -4862,7 +4932,7 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           drawWidget(l->rect, l->widgetType, l->text, l->widgetDur,
                      l->widgetStartTick, l->fontSize, l->colorIdx);
         else if (l->image)
-          drawImage(l->img.get(), l->rect, l->keepRatio);
+          drawImage(l->img.get(), l->gif, l->rect, l->keepRatio);
       }
     } else {
       for (auto& o : g_outputLayers) {
@@ -4880,7 +4950,7 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                      SRCCOPY);
           SelectObject(mem, old); DeleteDC(mem);
         } else if (o->image)
-          drawImage(o->img.get(), o->rect, o->keepRatio);
+          drawImage(o->img.get(), o->gif, o->rect, o->keepRatio);
       }
     }
     BitBlt(dc0, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
@@ -4899,8 +4969,28 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
       DragAcceptFiles(hwnd, TRUE);
       SetTimer(hwnd, 1, 250, nullptr);
+      SetTimer(hwnd, 2, 50, nullptr);  // GIF animation clock
       return 0;
     case WM_TIMER:
+      if (wp == 2) {  // GIF: advance frames, freeze while paused
+        static double last = 0;
+        double now = GetTickCount64() / 1000.0;
+        double dt = last > 0 ? now - last : 0;
+        last = now;
+        bool anyGif = false;
+        for (auto& l : g_layers)
+          if (l->gif.animated()) {
+            anyGif = true;
+            if (g_paused) l->gif.startTick += dt;
+          }
+        for (auto& o : g_outputLayers)
+          if (o->gif.animated() && g_paused) o->gif.startTick += dt;
+        if (anyGif && !g_paused) {
+          if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
+          if (!g_realtime) InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       g_caretOn = !g_caretOn;
       {  // playing preset thumbnail: real picture, low frequency
         static int tick = 0;
@@ -6824,6 +6914,18 @@ static int runSelftest() {
       check(d2.rect.x == 1200 && !d2.hasGuideX,
             "screen block no snap beyond threshold");
     }
+  }
+  {
+    std::vector<int> delays = {100, 200, 300};
+    check(adou::gif::totalMs(delays) == 600 &&
+              adou::gif::frameAt(delays, 0, true) == 0 &&
+              adou::gif::frameAt(delays, 150, true) == 1 &&
+              adou::gif::frameAt(delays, 650, true) == 0,
+          "gif frames advance and loop");
+    check(adou::gif::frameAt(delays, 9999, false) == 2 &&
+              adou::gif::effectiveDwellSec(true, 600, 5) == 0.6 &&
+              adou::gif::effectiveDwellSec(false, 0, 5) == 5,
+          "gif freeze last frame, dwell by gif duration");
   }
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {

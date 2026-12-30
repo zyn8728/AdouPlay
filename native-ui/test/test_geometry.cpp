@@ -4,6 +4,7 @@
 #include "../src/output_logic.hpp"
 #include "../src/sync_logic.hpp"
 #include "../src/screen_logic.hpp"
+#include "../src/gif_logic.hpp"
 
 using namespace adou::geo;
 static int failures = 0;
@@ -178,6 +179,19 @@ int main() {
     for (size_t k = 0; k < black.size() / 2; ++k) black[k] = 200;
     check(adou::scr::thumbUsable(black.data(), 320, 180),
           "lit thumb grab usable");
+  }
+  {
+    std::vector<int> d = {100, 200, 300};
+    check(adou::gif::totalMs(d) == 600, "gif total duration");
+    check(adou::gif::frameAt(d, 0, true) == 0 &&
+          adou::gif::frameAt(d, 100, true) == 1 &&
+          adou::gif::frameAt(d, 599, true) == 2 &&
+          adou::gif::frameAt(d, 600, true) == 0, "gif loop wraps");
+    check(adou::gif::frameAt(d, 9999, false) == 2, "gif freeze last");
+    check(adou::gif::frameAt({100}, 5000, true) == 0, "static gif frame 0");
+    check(adou::gif::effectiveDwellSec(true, 600, 5) == 0.6 &&
+          adou::gif::effectiveDwellSec(false, 0, 5) == 5,
+          "gif dwell by duration, static dwell unchanged");
   }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
