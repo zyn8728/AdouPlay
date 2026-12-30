@@ -772,6 +772,8 @@ static void applyLayerParams(Layer* l);
 static std::string vfForLayer(Layer* l);
 static void loadWaveform(Layer* l);
 static std::wstring widgetDisplayText(Layer* l);
+static void drawText(HDC, const std::wstring&, RECT, COLORREF, int,
+                     UINT, bool);
 static COLORREF widgetColor(int idx);
 static Layer* layerById(int id);
 static void refreshOutputMirror();
@@ -1010,8 +1012,67 @@ static bool capturePresetThumb(Preset& pr) {
   DeleteObject(bmp);
   DeleteDC(mem);
   ReleaseDC(g_stage, dc);
-  if (!ok || got != TH) return false;
-  if (!adou::scr::thumbUsable(px.data(), TW, TH)) return false;
+  if (!ok || got != TH || !adou::scr::thumbUsable(px.data(), TW, TH)) {
+    // Stage grab missed the video surface (black). Compose the
+    // thumbnail from the layers themselves: video frames via mpv
+    // screenshot-to-file, images/widgets drawn directly. No
+    // colour-bar placeholder (Zhang 2026-12-30).
+    HDC sdc = GetDC(nullptr);
+    HDC mem2 = CreateCompatibleDC(sdc);
+    HBITMAP bmp2 = CreateCompatibleBitmap(sdc, TW, TH);
+    HGDIOBJ old2 = SelectObject(mem2, bmp2);
+    { RECT fr{0, 0, TW, TH}; HBRUSH fb = CreateSolidBrush(RGB(0,0,0)); FillRect(mem2, &fr, fb); DeleteObject(fb); }
+    Gdiplus::Graphics gg(mem2);
+    bool any = false;
+    for (auto& lp : g_layers) {
+      Layer* l = lp->cloneOfId >= 0 ? layerById(lp->cloneOfId) : lp.get();
+      if (!l) continue;
+      RECT sr = stageMapRect(lp->rect);
+      int dx = (int)(sr.left * TW / std::max(1, g_stageW));
+      int dy = (int)(sr.top * TH / std::max(1, g_stageH));
+      int dw = std::max(1, (int)((sr.right - sr.left) * TW /
+                                 std::max(1, g_stageW)));
+      int dh = std::max(1, (int)((sr.bottom - sr.top) * TH /
+                                 std::max(1, g_stageH)));
+      if (l->video && l->mpv) {
+        std::wstring tmp = exeDir() + L"\\thumb_tmp_" +
+                           std::to_wstring(l->id) + L".jpg";
+        DeleteFileW(tmp.c_str());
+        std::string cmd = "{\"command\":[\"screenshot-to-file\",\"" +
+            jsonEscape(toUtf8(tmp)) + "\",\"video\"]}\n";
+        if (l->mpv->sendRaw(cmd)) {
+          for (int wait = 0; wait < 60; ++wait) {
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(tmp.c_str(),
+                    GetFileExInfoStandard, &fad) &&
+                fad.nFileSizeLow > 2000) break;
+            Sleep(10);
+          }
+          Gdiplus::Image img(tmp.c_str());
+          if (img.GetWidth() > 0) {
+            gg.DrawImage(&img, dx, dy, dw, dh);
+            any = true;
+          }
+          DeleteFileW(tmp.c_str());
+        }
+      } else if (l->image && l->img) {
+        gg.DrawImage(l->img.get(), dx, dy, dw, dh);
+        any = true;
+      } else if (l->widget) {
+        { RECT fr{dx, dy, dx + dw, dy + dh}; HBRUSH fb = CreateSolidBrush(RGB(20,20,24)); FillRect(mem2, &fr, fb); DeleteObject(fb); }
+        drawText(mem2, widgetDisplayText(l), {dx, dy, dx + dw, dy + dh},
+                 widgetColor(l->colorIdx), 14,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+        any = true;
+      }
+    }
+    int got2 = any ? GetDIBits(mem2, bmp2, 0, (UINT)TH, px.data(),
+                               &info, DIB_RGB_COLORS) : 0;
+    SelectObject(mem2, old2);
+    DeleteObject(bmp2); DeleteDC(mem2); ReleaseDC(nullptr, sdc);
+    if (got2 != TH || !adou::scr::thumbUsable(px.data(), TW, TH))
+      return false;
+  }
   pr.thumb.swap(px);
   pr.thumbW = TW;
   pr.thumbH = TH;
@@ -2990,28 +3051,46 @@ static void paintMain(HWND hwnd, HDC dc) {
     DeleteObject(pen);
   }
   RestoreDC(dc, saved);
-  // Outside-frame dim (replaces 回看): inside the screen frame is
-  // exactly what outputs; outside is dimmed by the slider value.
-  // Video mirrors get matching opacity in updateThumbs (kind 5).
+  // Outside-frame dim (Zhang 2026-12-30, original meaning): only
+  // the parts of MATERIAL that extend beyond the stage screen
+  // frame are dimmed -- not the whole area outside the frame.
+  // Video mirrors already dim their outside strips in updateThumbs
+  // (kind 5); here image/widget/audio/demo layers get the same
+  // treatment: dim strips = layer rect minus stage frame.
+  // 0 = not dim, 50 default, 100 = outside part not shown.
   if (g_dimOutside > 0) {
     Gdiplus::Graphics g(dc);
     Gdiplus::SolidBrush br(Gdiplus::Color(
         (BYTE)adou::scr::dimAlpha(g_dimOutside), 0, 0, 0));
-    RECT cp = L.canvasPic;
-    RECT in;
-    if (IntersectRect(&in, &cp, &stage)) {
-      g.FillRectangle(&br, (INT)cp.left, (INT)cp.top,
-                      (INT)(cp.right - cp.left), (INT)(in.top - cp.top));
-      g.FillRectangle(&br, (INT)cp.left, (INT)in.bottom,
-                      (INT)(cp.right - cp.left), (INT)(cp.bottom - in.bottom));
-      g.FillRectangle(&br, (INT)cp.left, (INT)in.top,
-                      (INT)(in.left - cp.left), (INT)(in.bottom - in.top));
-      g.FillRectangle(&br, (INT)in.right, (INT)in.top,
-                      (INT)(cp.right - in.right), (INT)(in.bottom - in.top));
-    } else {
-      g.FillRectangle(&br, (INT)cp.left, (INT)cp.top,
-                      (INT)(cp.right - cp.left), (INT)(cp.bottom - cp.top));
+    int saved3 = SaveDC(dc);
+    IntersectClipRect(dc, L.canvasPic.left, L.canvasPic.top,
+                      L.canvasPic.right, L.canvasPic.bottom);
+    for (auto& lp : g_layers) {
+      if (lp->video && lp->cloneOfId < 0) continue;  // mirror strips
+      RECT r = layerClientRect(L, lp->rect);
+      RECT in;
+      if (!IntersectRect(&in, &r, &stage)) {
+        g.FillRectangle(&br, (INT)r.left, (INT)r.top,
+                        (INT)(r.right - r.left), (INT)(r.bottom - r.top));
+        continue;
+      }
+      if (in.top > r.top)
+        g.FillRectangle(&br, (INT)r.left, (INT)r.top,
+                        (INT)(r.right - r.left), (INT)(in.top - r.top));
+      if (in.bottom < r.bottom)
+        g.FillRectangle(&br, (INT)r.left, (INT)in.bottom,
+                        (INT)(r.right - r.left),
+                        (INT)(r.bottom - in.bottom));
+      if (in.left > r.left)
+        g.FillRectangle(&br, (INT)r.left, (INT)in.top,
+                        (INT)(in.left - r.left),
+                        (INT)(in.bottom - in.top));
+      if (in.right < r.right)
+        g.FillRectangle(&br, (INT)in.right, (INT)in.top,
+                        (INT)(r.right - in.right),
+                        (INT)(in.bottom - in.top));
     }
+    RestoreDC(dc, saved3);
     // redraw frame + label above the dim
     HPEN pen = CreatePen(PS_DASH, 1, kOrange);
     HGDIOBJ op2 = SelectObject(dc, pen);
@@ -3116,22 +3195,12 @@ static void paintMain(HWND hwnd, HDC dc) {
                     pic.bottom - pic.top, 0, 0, g_presets[i].thumbW,
                     g_presets[i].thumbH, g_presets[i].thumb.data(),
                     (BITMAPINFO*)&bi, DIB_RGB_COLORS, SRCCOPY);
-    } else for (auto& it : g_presets[i].items) {
-      RECT tr{pic.left + (int)((pic.right - pic.left) * it.rect.x /
-                               kStage.width),
-              pic.top + (int)((pic.bottom - pic.top) * it.rect.y /
-                              kStage.height),
-              pic.left + (int)((pic.right - pic.left) *
-                               (it.rect.x + it.rect.width) / kStage.width),
-              pic.top + (int)((pic.bottom - pic.top) *
-                              (it.rect.y + it.rect.height) / kStage.height)};
-      static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
-          RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220)};
-      int bw = std::max(1, (int)(tr.right - tr.left) / 5);
-      for (int k = 0; k < 5; ++k)
-        fillRect(dc, {tr.left + k * bw, tr.top,
-                      k == 4 ? tr.right : tr.left + (k + 1) * bw, tr.bottom},
-                 bars[k]);
+    } else {
+      // No real frame yet: dark slot, never colour bars. The
+      // playing preset re-grabs on the timer; saving re-grabs too.
+      fillRect(dc, pic, RGB(24, 24, 28));
+      drawText(dc, L"抓帧中…", pic, kMuted, 13,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     bool sel = i == g_selectedPreset;
     bool playing = i == g_playingPreset;
