@@ -1241,13 +1241,6 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static FILE* g_selftestLog = nullptr;
 static void logLine(const std::string& s) {
   std::printf("%s\n", s.c_str());
-  // Temporary CI diagnostic: workflow-command annotations are readable
-  // via the public API, step logs are not (GitHub caps them at 10 per
-  // step, so only stage/failure lines). Remove once selftest passes.
-  if (s.rfind("stage:", 0) == 0 || s.find("WATCHDOG") != std::string::npos ||
-      s.find("FAIL") != std::string::npos ||
-      s.find("SELFTEST") != std::string::npos)
-    std::printf("::warning title=selftest::%s\n", s.c_str());
   std::fflush(stdout);
   if (g_selftestLog) {
     std::fprintf(g_selftestLog, "%s\n", s.c_str());
