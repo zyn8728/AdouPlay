@@ -7130,6 +7130,18 @@ static int runSelftest() {
   check(g_uiFontPct >= 85 && g_uiFontPct <= 130,
         "dark dialogs follow ui font size");
   {  // button/control audit assertions (Zhang: click every button)
+    {
+      const unsigned char raw[] = {0, 1, 2, 250, 251, 252, 253};
+      auto dec = thumbB64Decode(thumbB64Encode(raw, sizeof raw));
+      check(dec.size() == sizeof raw &&
+                std::memcmp(dec.data(), raw, sizeof raw) == 0,
+            "thumb base64 roundtrip");
+      std::vector<unsigned char> px((size_t)320 * 180 * 4, 128);
+      std::vector<unsigned char> out; int tw = 0, th = 0;
+      check(thumbDecodeB64(thumbEncodeB64(px.data(), 320, 180), out,
+                           tw, th) && tw == 160 && th == 90,
+            "preset thumb codec roundtrip");
+    }
     check(isNumberField("bright") && isNumberField("contrast") &&
               isNumberField("x") && isNumberField("rotation") &&
               !isNumberField("lock"),
