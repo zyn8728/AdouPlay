@@ -961,33 +961,7 @@ static void loadItems(const std::vector<Preset::Item>& items) {
   }
   InvalidateRect(g_main, nullptr, FALSE);
 }
-static bool capturePresetThumb(Preset& pr) {
-  if (!g_stage || g_screenshotMode || g_layers.empty()) return false;
-  const int TW = 320, TH = 180;
-  HDC dc = GetDC(g_stage);
-  HDC full = CreateCompatibleDC(dc);
-  HBITMAP fb = CreateCompatibleBitmap(dc, g_stageW, g_stageH);
-  HGDIOBJ of = SelectObject(full, fb);
-  // PW_RENDERFULLCONTENT captures DWM-composed children (mpv)
-  BOOL ok = PrintWindow(g_stage, full, PW_CLIENTONLY | 0x00000002);
-  HDC small = CreateCompatibleDC(dc);
-  HBITMAP sb = CreateCompatibleBitmap(dc, TW, TH);
-  HGDIOBJ os = SelectObject(small, sb);
-  SetStretchBltMode(small, HALFTONE);
-  StretchBlt(small, 0, 0, TW, TH, full, 0, 0, g_stageW, g_stageH, SRCCOPY);
-  BITMAPINFOHEADER bi{};
-  bi.biSize = sizeof bi; bi.biWidth = TW; bi.biHeight = -TH;
-  bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = BI_RGB;
-  std::vector<unsigned char> px((size_t)TW * TH * 4);
-  GetDIBits(small, sb, 0, TH, px.data(), (BITMAPINFO*)&bi, DIB_RGB_COLORS);
-  SelectObject(full, of); SelectObject(small, os);
-  DeleteObject(fb); DeleteObject(sb);
-  DeleteDC(full); DeleteDC(small); ReleaseDC(g_stage, dc);
-  if (!ok || !adou::scr::thumbUsable(px.data(), TW, TH)) return false;
-  pr.thumb = std::move(px); pr.thumbW = TW; pr.thumbH = TH;
-  pr.thumbReal = true;
-  return true;
-}
+static bool capturePresetThumb(Preset&) { return false; }  // TEMP bisect
 static void savePreset() {
   if (g_layers.empty()) { setStatus(L"画布是空的，先拖素材进来"); return; }
   Preset p;
