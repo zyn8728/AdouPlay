@@ -1,6 +1,6 @@
 #include "rot_output.hpp"
 
-#if defined(_MSC_VER) && 0  // bisect stub
+#if defined(_MSC_VER)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif

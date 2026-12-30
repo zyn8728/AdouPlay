@@ -6,12 +6,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(AdouPlay WIN32 src/main.cpp src/thumb_codec.cpp src/rot_output.cpp)
 target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX)
 if(MSVC)
-  target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1 /Zm4000)
+  target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1)
 else()
   target_compile_options(AdouPlay PRIVATE -Wall)
 endif()
 # System DLLs only: no Electron, no WebView2.
-target_link_libraries(AdouPlay PRIVATE user32 gdi32 gdiplus shell32 comdlg32 dwmapi mfplat mfreadwrite mfuuid ole32)
+target_link_libraries(AdouPlay PRIVATE user32 gdi32 gdiplus shell32 comdlg32 dwmapi mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler windowsapp)
+if(MSVC)
+  # C++/WinRT headers live in the SDK cppwinrt folder, not always
+  # on the default include path.
+  file(GLOB _cppwinrt_dirs "$ENV{WindowsSdkDir}Include/*/cppwinrt")
+  if(_cppwinrt_dirs)
+    list(GET _cppwinrt_dirs 0 _cppwinrt_dir)
+    target_include_directories(AdouPlay PRIVATE "${_cppwinrt_dir}")
+  endif()
+endif()
 
 enable_testing()
 add_executable(test_geometry test/test_geometry.cpp)
