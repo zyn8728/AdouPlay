@@ -278,7 +278,8 @@ struct Renderer::Impl {
         while (auto f = pool.TryGetNextFrame()) frame = f;
         if (frame) {
           auto access = frame.Surface()
-              .as<::IDirect3DDxgiInterfaceAccess>();
+              .as<::Windows::Graphics::DirectX::Direct3D11::
+                      IDirect3DDxgiInterfaceAccess>();
           ID3D11Texture2D* rawTex = nullptr;
           if (access && SUCCEEDED(access->GetInterface(
                   IID_PPV_ARGS(&rawTex))) && rawTex) {
