@@ -1218,7 +1218,16 @@ static void logLine(const std::string& s) {
   }
 }
 static int runSelftest() {
-  fopen_s(&g_selftestLog, "selftest.log", "w");
+  // Watchdog: selftest must never hang CI (run #2 hung 6h, run #3 also
+  // stalled in this step). If any stage blocks, exit nonzero after 45s;
+  // the stage log shows where. Selftest mode only, no UI behaviour.
+  std::thread([] {
+    Sleep(45000);
+    logLine("SELFTEST WATCHDOG: timed out after 45s");
+    ExitProcess(3);
+  }).detach();
+  if (fopen_s(&g_selftestLog, "selftest.log", "w") != 0)
+    fopen_s(&g_selftestLog, "selftest-stage.log", "w");
   logLine("selftest start");
   int failures = 0;
   auto check = [&](bool ok, const std::string& name) {
