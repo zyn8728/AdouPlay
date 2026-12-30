@@ -3,6 +3,7 @@
 #include "../src/geometry.hpp"
 #include "../src/output_logic.hpp"
 #include "../src/sync_logic.hpp"
+#include "../src/screen_logic.hpp"
 
 using namespace adou::geo;
 static int failures = 0;
@@ -95,6 +96,28 @@ int main() {
   check(adou::sync::realtimeDecoders(3, 0) == 3, "3 videos 3 decoders not 9");
   check(adou::sync::realtimeDecoders(4, 1) == 3, "clone adds no decoder");
   check(!adou::sync::cloneDecodes(), "clone never decodes");
+
+  // screen management (v0.20.13 model)
+  {
+    auto pr = adou::scr::mapToDisplayPixels({960, 0, 960, 1080},
+        {0, 0, 1920, 1080}, 1920, 0, 3840, 2160);
+    check(pr.x == 3840 && pr.y == 0 && pr.w == 1920 && pr.h == 2160,
+          "screen map scales by res/phys");
+    check(adou::scr::fixDisplayIdxAfterDelete(1, 1) == -1 &&
+              adou::scr::fixDisplayIdxAfterDelete(2, 1) == 1 &&
+              adou::scr::fixDisplayIdxAfterDelete(0, 1) == 0,
+          "delete display fixes screen index");
+    long keys[2] = {adou::scr::outputKey(0, 0, 1920, 1080), -1};
+    check(!adou::scr::bindingAvailable(keys, 2, keys[0], 1) &&
+              adou::scr::bindingAvailable(keys, 2, keys[0], 0),
+          "duplicate output binding blocked");
+    auto fp = adou::scr::footprint({0, 0, 1920, 1080}, 90);
+    check(fp.width > 1079 && fp.width < 1081 &&
+              fp.height > 1919 && fp.height < 1921,
+          "rotated footprint swaps size");
+    auto u = adou::scr::unionRect({0, 0, 1920, 1080}, {1920, 0, 960, 1080});
+    check(eq(u, 0, 0, 2880, 1080), "stage union covers all screens");
+  }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }

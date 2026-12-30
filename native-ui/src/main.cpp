@@ -35,6 +35,7 @@
 #include "geometry.hpp"
 #include "output_logic.hpp"
 #include "sync_logic.hpp"
+#include "screen_logic.hpp"
 
 using adou::geo::Rect;
 using adou::geo::SnapResult;
@@ -663,6 +664,10 @@ static void ensureOutputAuto(const wchar_t* why);
 static void initScreenModel();
 struct ScreenCfgFwd;
 static bool screenOutputRect(RECT& out, std::wstring& target);
+static bool screenOutputRectFor(int i, RECT& out, std::wstring& target);
+static int screenCountFwd();
+static bool screenStageRectFwd(int i, Rect& r);
+static std::vector<HWND> g_extraOutputs;  // screens 2..n, one window each
 static void setOutput(bool on, bool manual = true);
 
 static std::unique_ptr<Layer> makeLayer(const std::wstring& path,
@@ -908,6 +913,8 @@ static void rebuildThumbs() {
   if (!g_stage || g_screenshotMode) return;
   if (g_outputOn && g_output) {
     addThumb(g_output, 2, -1);
+    for (size_t i = 0; i < g_extraOutputs.size(); ++i)
+      addThumb(g_extraOutputs[i], 4, (int)i + 1);
     if (g_realtime)
       for (auto& l : g_layers)
         if (l->video && l->cloneOfId >= 0) addThumb(g_output, 3, l->id);
@@ -955,9 +962,18 @@ static void updateThumbs() {
     } else if (t.kind == 1) {  // 回看 whole stage
       dest = L.monitorPic;
       vis = g_outputOn;
-    } else if (t.kind == 2) {  // extended screen whole stage
+    } else if (t.kind == 2) {  // screen 1 portion of the stage
       if (g_output) GetClientRect(g_output, &dest);
+      Rect sr;
+      if (screenStageRectFwd(0, sr)) src = stageMapRect(sr);
       vis = g_outputOn && g_output;
+    } else if (t.kind == 4) {  // screens 2..n, own window each
+      Rect sr;
+      if (t.layerId - 1 < (int)g_extraOutputs.size() &&
+          g_extraOutputs[t.layerId - 1])
+        GetClientRect(g_extraOutputs[t.layerId - 1], &dest);
+      if (screenStageRectFwd(t.layerId, sr)) src = stageMapRect(sr);
+      vis = g_outputOn && dest.right > dest.left;
     } else if (t.kind == 3) {  // clone on extended screen
       Layer* l = layerByIdFwd(t.layerId);
       Layer* shown = l ? layerByIdFwd(l->cloneOfId) : nullptr;
@@ -1050,6 +1066,25 @@ static void setOutput(bool on, bool manual) {
               toUtf8(g_outputTarget));
     g_outputOn = true;
     if (manual) g_outputUserClosed = false;
+    // one output window per additional screen (same single decode,
+    // DWM mirror cropped to that screen's stage portion)
+    for (int i = 1; i < screenCountFwd(); ++i) {
+      RECT erc; std::wstring etarget;
+      if (!screenOutputRectFor(i, erc, etarget)) continue;
+      HWND ew = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+          kOutputClass, L"AdouPlay 输出", WS_POPUP, erc.left, erc.top,
+          erc.right - erc.left, erc.bottom - erc.top, nullptr, nullptr,
+          GetModuleHandleW(nullptr), nullptr);
+      if (ew) {
+        ShowWindow(ew, SW_SHOWNOACTIVATE);
+        SetWindowPos(ew, HWND_TOPMOST, erc.left, erc.top,
+                     erc.right - erc.left, erc.bottom - erc.top,
+                     SWP_SHOWWINDOW);
+        g_extraOutputs.push_back(ew);
+        logOutput("extra output window " + rectStr(erc) + " target " +
+                  toUtf8(etarget));
+      }
+    }
     refreshOutputMirror();
     setStatus(L"输出已打开 → " + g_outputTarget + L"（" +
               displayInfoText() + L"）");
@@ -1060,6 +1095,8 @@ static void setOutput(bool on, bool manual) {
     clearThumbs();
     if (g_output) DestroyWindow(g_output);
     g_output = nullptr;
+    for (HWND ew : g_extraOutputs) DestroyWindow(ew);
+    g_extraOutputs.clear();
     g_outputOn = false;
     if (manual) g_outputUserClosed = true;
     logOutput(manual ? "output closed by user" : "output closed");
@@ -1730,7 +1767,8 @@ struct Field { RECT rc; std::string id; };
 static std::vector<Field> g_fields;
 static std::wstring fmtNum(double v, int dec = 0) {
   wchar_t b[64];
-  std::swprintf(b, 64, dec ? L"%.*f" : L"%.0f", dec, v);
+  if (dec) std::swprintf(b, 64, L"%.*f", dec, v);
+  else std::swprintf(b, 64, L"%.0f", v);
   return b;
 }
 static Layer* selLayer() {
@@ -4498,25 +4536,43 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// ---------- screen management (v0.20.13 model) ----------
-// 显示器: resolution read-only, 物理尺寸 editable (canvas size shown
-// on that display). 屏幕: left-centre mapping block on the display
-// and right-centre actual-stage block, edited independently.
+// ---------- screen management (v0.20.13 original design) ----------
+// Left column: 显示器 (top) / 屏幕 (bottom), ＋ add, eye, delete.
+// ① 屏幕映射到显示器: display thin frames (name outside/above) with
+//    every screen's mapping block on them (may span displays).
+// ② 实际舞台: every screen's stage block. Left/right edited
+//    independently, neither follows the other (Zhang 2026-12-22).
+// Params below follow the selected object; 显示标识 / 放大 in the
+// header; 应用 applies without closing, 确认 applies+closes,
+// 取消/Esc/✕ reverts everything since open.
 struct DisplayCfg {
   std::wstring name; RECT rc{}; bool primary = false;
-  int physW = 1920, physH = 1080;
+  int physW = 1920, physH = 1080;      // 物理尺寸 (editable)
+  double planeX = 0, planeY = 0;       // position on mapping plane
+  bool visible = true;                 // eye toggle
+  bool bound = true;                   // bound to a GPU output (rc)
 };
 struct ScreenCfg {
   std::wstring name;
-  int displayIdx = 0;
-  Rect mapRect{0, 0, 1920, 1080};    // on display, display pixels
-  Rect stageRect{0, 0, 1920, 1080};  // actual stage
+  int displayIdx = 0;                  // derived on apply, -1 unmapped
+  Rect mapRect{0, 0, 1920, 1080};      // mapping plane coords
+  Rect stageRect{0, 0, 1920, 1080};    // actual stage coords
+  double rotation = 0;
 };
 static std::vector<DisplayCfg> g_displays;
 static std::vector<ScreenCfg> g_screens;
+static Rect displayPlaneRect(const DisplayCfg& d) {
+  return {d.planeX, d.planeY, (double)d.physW, (double)d.physH};
+}
+static Rect stageUnion(const std::vector<ScreenCfg>& screens) {
+  Rect u{0, 0, 0, 0};
+  for (auto& s : screens) u = adou::scr::unionRect(u, s.stageRect);
+  return (u.width > 0 && u.height > 0) ? u : Rect{0, 0, 1920, 1080};
+}
 static void initScreenModel() {
   if (!g_displays.empty()) return;
   auto mons = enumMonitors();
+  double px = 0;
   for (size_t i = 0; i < mons.size(); ++i) {
     DisplayCfg d;
     d.name = L"显示器 " + std::to_wstring(i + 1);
@@ -4524,6 +4580,8 @@ static void initScreenModel() {
     d.primary = mons[i].primary;
     d.physW = mons[i].rc.right - mons[i].rc.left;
     d.physH = mons[i].rc.bottom - mons[i].rc.top;
+    d.planeX = px; d.planeY = 0;
+    px += d.physW;
     g_displays.push_back(d);
   }
   int idx = outputMonitorIndex(mons);
@@ -4532,63 +4590,144 @@ static void initScreenModel() {
   sc.displayIdx = idx >= 0 ? idx : 0;
   if (!g_displays.empty()) {
     auto& d = g_displays[sc.displayIdx];
-    sc.mapRect = {0, 0, (double)(d.rc.right - d.rc.left),
-                  (double)(d.rc.bottom - d.rc.top)};
+    sc.mapRect = displayPlaneRect(d);
     sc.stageRect = {0, 0, (double)d.physW, (double)d.physH};
   }
   g_screens.push_back(sc);
-  kStage = sc.stageRect;
+  kStage = stageUnion(g_screens);
 }
-static bool screenOutputRect(RECT& out, std::wstring& target) {
-  if (g_screens.empty() || g_displays.empty()) return false;
-  auto& sc = g_screens[0];
-  if (sc.displayIdx < 0 || sc.displayIdx >= (int)g_displays.size())
+// Output pixel rect for screen i: its mapping block scaled from the
+// display it mostly covers (res/phys). One window per screen.
+static bool screenOutputRectFor(int i, RECT& out, std::wstring& target) {
+  if (i < 0 || i >= (int)g_screens.size() || g_displays.empty())
     return false;
-  auto& d = g_displays[sc.displayIdx];
-  if (d.primary && g_displays.size() > 1) return false;
-  out = {d.rc.left + (LONG)sc.mapRect.x, d.rc.top + (LONG)sc.mapRect.y,
-         d.rc.left + (LONG)(sc.mapRect.x + sc.mapRect.width),
-         d.rc.top + (LONG)(sc.mapRect.y + sc.mapRect.height)};
-  target = sc.name + L" → " + d.name + L" " +
-           std::to_wstring(out.right - out.left) + L"×" +
-           std::to_wstring(out.bottom - out.top);
+  auto& sc = g_screens[i];
+  int best = -1; double bestArea = 0;
+  for (size_t j = 0; j < g_displays.size(); ++j) {
+    auto& d = g_displays[j];
+    if (!d.bound) continue;
+    Rect pr = displayPlaneRect(d);
+    double ix = std::max(0.0, std::min(sc.mapRect.x + sc.mapRect.width,
+                                       pr.x + pr.width) -
+                                  std::max(sc.mapRect.x, pr.x));
+    double iy = std::max(0.0, std::min(sc.mapRect.y + sc.mapRect.height,
+                                       pr.y + pr.height) -
+                                  std::max(sc.mapRect.y, pr.y));
+    if (ix * iy > bestArea) { bestArea = ix * iy; best = (int)j; }
+  }
+  if (best < 0) return false;
+  auto& d = g_displays[best];
+  if (d.primary && g_displays.size() > 1 && i == 0) return false;
+  auto pr = adou::scr::mapToDisplayPixels(
+      sc.mapRect, displayPlaneRect(d), d.rc.left, d.rc.top,
+      d.rc.right - d.rc.left, d.rc.bottom - d.rc.top);
+  out = {pr.x, pr.y, pr.x + pr.w, pr.y + pr.h};
+  target = sc.name + L" → " + d.name + L" " + std::to_wstring(pr.w) +
+           L"×" + std::to_wstring(pr.h);
   return true;
 }
+static bool screenOutputRect(RECT& out, std::wstring& target) {
+  return screenOutputRectFor(0, out, target);
+}
+static int screenCountFwd() { return (int)g_screens.size(); }
+static bool screenStageRectFwd(int i, Rect& r) {
+  if (i < 0 || i >= (int)g_screens.size()) return false;
+  r = g_screens[i].stageRect;
+  return true;
+}
+
 struct ScreenDlgState {
   std::vector<DisplayCfg> displays;
   std::vector<ScreenCfg> screens;
   int selDisplay = 0, selScreen = 0;
-  int dragMode = 0;  // 1 map move 2 map resize 3 stage move 4 stage resize
-  POINT dragStart{}; Rect dragOrig{};
+  bool focusScreen = true;   // params follow last-selected kind
+  double zoomMap = 1, zoomStage = 1;  // 1 = fit
+  bool maximized = false;
+  RECT restoreRc{};
+  // drag: kind 0 none 1 screen-map 2 screen-stage 3 display
+  int dragKind = 0, dragIdx = -1;
+  std::string dragMode;      // move / resize-e ...
+  POINT dragStart{}; Rect dragOrig{}; double dragScale = 1;
+  bool rotating = false;
+  // inline numeric editing (params + 物理尺寸 in the list)
+  int editField = -1; std::wstring editBuf;
+  std::wstring toast;
   bool done = false;
 };
 static ScreenDlgState* g_sdlg = nullptr;
-static RECT sdlgMapArea(HWND hwnd) {
-  RECT c; GetClientRect(hwnd, &c);
-  return {240, 60, 240 + (c.right - 480) / 2 - 10, c.bottom - 90};
+static const COLORREF kScreenColors[] = {
+    RGB(240, 140, 26), RGB(64, 160, 255), RGB(88, 200, 120),
+    RGB(200, 110, 255), RGB(255, 90, 90), RGB(240, 210, 80)};
+static COLORREF screenColor(int i) {
+  return kScreenColors[((i % 6) + 6) % 6];
 }
-static RECT sdlgStageArea(HWND hwnd) {
+// layout: header 52, left col 216, two zones, params 168, footer 56
+struct SdlgLayout {
+  RECT left, mapHead, stageHead, mapZone, stageZone, mapParams,
+      stageParams, footer;
+};
+static SdlgLayout sdlgLayout(HWND hwnd) {
   RECT c; GetClientRect(hwnd, &c);
-  int x = 240 + (c.right - 480) / 2 + 10;
-  return {x, 60, c.right - 20, c.bottom - 90};
+  SdlgLayout L;
+  int midX = 232 + (c.right - 232 - 16) / 2;
+  int zoneTop = 92, zoneBot = c.bottom - 56 - 176;
+  L.left = {16, 60, 216, c.bottom - 56};
+  L.mapHead = {232, 58, midX - 8, 90};
+  L.stageHead = {midX + 8, 58, c.right - 16, 90};
+  L.mapZone = {232, zoneTop, midX - 8, zoneBot};
+  L.stageZone = {midX + 8, zoneTop, c.right - 16, zoneBot};
+  L.mapParams = {232, zoneBot + 8, midX - 8, c.bottom - 56};
+  L.stageParams = {midX + 8, zoneBot + 8, c.right - 16, c.bottom - 56};
+  L.footer = {16, c.bottom - 52, c.right - 16, c.bottom - 10};
+  return L;
 }
-static RECT blockInArea(const RECT& area, const Rect& r, double totalW,
-                        double totalH) {
-  double sx = (area.right - area.left) / std::max(1.0, totalW);
-  double sy = (area.bottom - area.top) / std::max(1.0, totalH);
-  double sc = std::min(sx, sy);
-  int ox = area.left + (int)(((area.right - area.left) - totalW * sc) / 2);
-  int oy = area.top + (int)(((area.bottom - area.top) - totalH * sc) / 2);
-  return {ox + (int)(r.x * sc), oy + (int)(r.y * sc),
-          ox + (int)((r.x + r.width) * sc),
-          oy + (int)((r.y + r.height) * sc)};
+struct ZoneView { double scale; double ox, oy; Rect bounds; };
+static ZoneView zoneView(const RECT& zone, const Rect& bounds,
+                         double zoom) {
+  double bw = std::max(1.0, bounds.width), bh = std::max(1.0, bounds.height);
+  double fit = std::min((zone.right - zone.left - 36) / bw,
+                        (zone.bottom - zone.top - 36) / bh);
+  double sc = fit * zoom;
+  ZoneView v;
+  v.scale = sc; v.bounds = bounds;
+  v.ox = zone.left + (zone.right - zone.left - bw * sc) / 2;
+  v.oy = zone.top + (zone.bottom - zone.top - bh * sc) / 2;
+  return v;
+}
+static RECT zoneRect(const ZoneView& v, const Rect& r) {
+  return {(LONG)std::lround(v.ox + (r.x - v.bounds.x) * v.scale),
+          (LONG)std::lround(v.oy + (r.y - v.bounds.y) * v.scale),
+          (LONG)std::lround(v.ox + (r.x + r.width - v.bounds.x) * v.scale),
+          (LONG)std::lround(v.oy + (r.y + r.height - v.bounds.y) * v.scale)};
+}
+static Rect mapBounds(const ScreenDlgState& st) {
+  Rect u{0, 0, 0, 0};
+  for (auto& d : st.displays)
+    if (d.visible) u = adou::scr::unionRect(u, displayPlaneRect(d));
+  for (auto& s : st.screens) u = adou::scr::unionRect(u, s.mapRect);
+  return (u.width > 0) ? u : Rect{0, 0, 1920, 1080};
 }
 static void applyScreenModel(const ScreenDlgState& st) {
   g_displays = st.displays;
   g_screens = st.screens;
-  if (!g_screens.empty()) kStage = g_screens[0].stageRect;
+  // derive each screen's display from where its block sits
+  for (size_t i = 0; i < g_screens.size(); ++i) {
+    RECT r; std::wstring t;
+    g_screens[i].displayIdx = -1;
+    double cx = g_screens[i].mapRect.x + g_screens[i].mapRect.width / 2;
+    double cy = g_screens[i].mapRect.y + g_screens[i].mapRect.height / 2;
+    for (size_t j = 0; j < g_displays.size(); ++j) {
+      Rect pr = displayPlaneRect(g_displays[j]);
+      if (cx >= pr.x && cx < pr.x + pr.width && cy >= pr.y &&
+          cy < pr.y + pr.height)
+        g_screens[i].displayIdx = (int)j;
+    }
+    (void)r; (void)t;
+  }
+  kStage = stageUnion(g_screens);  // canvas covers the actual stage
   logOutput("screen model applied screens=" +
-            std::to_string(g_screens.size()));
+            std::to_string(g_screens.size()) + " displays=" +
+            std::to_string(g_displays.size()));
   syncLayerChildren();
   if (g_outputOn) {
     setOutput(false, false);
@@ -4600,11 +4739,15 @@ static void applyScreenModel(const ScreenDlgState& st) {
 static void showIdentify() {
   auto mons = enumMonitors();
   for (size_t i = 0; i < mons.size(); ++i) {
+    std::wstring label = std::to_wstring(i + 1);
+    for (size_t j = 0; j < g_displays.size(); ++j)
+      if (g_displays[j].bound && g_displays[j].rc.left == mons[i].rc.left &&
+          g_displays[j].rc.top == mons[i].rc.top)
+        label = g_displays[j].name;
     HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
                                  WS_EX_LAYERED | WS_EX_TRANSPARENT,
-        L"STATIC", std::to_wstring(i + 1).c_str(),
-        WS_POPUP | WS_VISIBLE | SS_CENTER,
-        mons[i].rc.left + 60, mons[i].rc.top + 60, 220, 160, nullptr,
+        L"STATIC", label.c_str(), WS_POPUP | WS_VISIBLE | SS_CENTER,
+        mons[i].rc.left + 60, mons[i].rc.top + 60, 340, 160, nullptr,
         nullptr, GetModuleHandleW(nullptr), nullptr);
     if (w) {
       SetLayeredWindowAttributes(w, 0, 200, LWA_ALPHA);
@@ -4615,98 +4758,412 @@ static void showIdentify() {
     }
   }
 }
+// numeric fields: id encodes target; values read/written by kind
+enum SField {
+  SF_NONE = -1, SF_PHYS_W = 0, SF_PHYS_H, SF_DISP_X, SF_DISP_Y,
+  SF_MAP_X, SF_MAP_Y, SF_MAP_W, SF_MAP_H, SF_ROT,
+  SF_STAGE_X, SF_STAGE_Y, SF_STAGE_W, SF_STAGE_H,
+  SF_LIST_PHYS_W = 100,  // + display index * 2
+};
+struct SFieldRect { RECT rc; int id; };
+static std::vector<SFieldRect> g_sfields;
+static double sfieldValue(ScreenDlgState* st, int id) {
+  if (id >= SF_LIST_PHYS_W) {
+    int i = (id - SF_LIST_PHYS_W) / 2;
+    if (i < 0 || i >= (int)st->displays.size()) return 0;
+    return (id - SF_LIST_PHYS_W) % 2 ? st->displays[i].physH
+                                     : st->displays[i].physW;
+  }
+  auto* d = (st->selDisplay >= 0 &&
+             st->selDisplay < (int)st->displays.size())
+                ? &st->displays[st->selDisplay] : nullptr;
+  auto* s = (st->selScreen >= 0 && st->selScreen < (int)st->screens.size())
+                ? &st->screens[st->selScreen] : nullptr;
+  switch (id) {
+    case SF_PHYS_W: return d ? d->physW : 0;
+    case SF_PHYS_H: return d ? d->physH : 0;
+    case SF_DISP_X: return d ? d->planeX : 0;
+    case SF_DISP_Y: return d ? d->planeY : 0;
+    case SF_MAP_X: return s ? s->mapRect.x : 0;
+    case SF_MAP_Y: return s ? s->mapRect.y : 0;
+    case SF_MAP_W: return s ? s->mapRect.width : 0;
+    case SF_MAP_H: return s ? s->mapRect.height : 0;
+    case SF_ROT: return s ? s->rotation : 0;
+    case SF_STAGE_X: return s ? adou::scr::footprint(s->stageRect, s->rotation).x : 0;
+    case SF_STAGE_Y: return s ? adou::scr::footprint(s->stageRect, s->rotation).y : 0;
+    case SF_STAGE_W: return s ? adou::scr::footprint(s->stageRect, s->rotation).width : 0;
+    case SF_STAGE_H: return s ? adou::scr::footprint(s->stageRect, s->rotation).height : 0;
+  }
+  return 0;
+}
+static void sfieldSet(ScreenDlgState* st, int id, double v) {
+  if (id >= SF_LIST_PHYS_W) {
+    int i = (id - SF_LIST_PHYS_W) / 2;
+    if (i < 0 || i >= (int)st->displays.size()) return;
+    if ((id - SF_LIST_PHYS_W) % 2)
+      st->displays[i].physH = std::max(16, (int)std::lround(v));
+    else
+      st->displays[i].physW = std::max(16, (int)std::lround(v));
+    return;
+  }
+  auto* d = (st->selDisplay >= 0 &&
+             st->selDisplay < (int)st->displays.size())
+                ? &st->displays[st->selDisplay] : nullptr;
+  auto* s = (st->selScreen >= 0 && st->selScreen < (int)st->screens.size())
+                ? &st->screens[st->selScreen] : nullptr;
+  switch (id) {
+    case SF_PHYS_W: if (d) d->physW = std::max(16, (int)std::lround(v)); break;
+    case SF_PHYS_H: if (d) d->physH = std::max(16, (int)std::lround(v)); break;
+    case SF_DISP_X: if (d) d->planeX = std::lround(v); break;
+    case SF_DISP_Y: if (d) d->planeY = std::lround(v); break;
+    case SF_MAP_X: if (s) s->mapRect.x = std::lround(v); break;
+    case SF_MAP_Y: if (s) s->mapRect.y = std::lround(v); break;
+    case SF_MAP_W: if (s) s->mapRect.width = std::max(16.0, (double)std::lround(v)); break;
+    case SF_MAP_H: if (s) s->mapRect.height = std::max(16.0, (double)std::lround(v)); break;
+    case SF_ROT: if (s) s->rotation = std::lround(v); break;
+    case SF_STAGE_X: case SF_STAGE_Y: case SF_STAGE_W: case SF_STAGE_H:
+      if (s) {
+        Rect fp = adou::scr::footprint(s->stageRect, s->rotation);
+        double cx = s->stageRect.x + s->stageRect.width / 2;
+        double cy = s->stageRect.y + s->stageRect.height / 2;
+        if (id == SF_STAGE_X) cx += std::lround(v) - fp.x;
+        if (id == SF_STAGE_Y) cy += std::lround(v) - fp.y;
+        if (id == SF_STAGE_W && fp.width > 0)
+          s->stageRect.width = std::max(
+              16.0, s->stageRect.width * std::max(16.0, v) / fp.width);
+        if (id == SF_STAGE_H && fp.height > 0)
+          s->stageRect.height = std::max(
+              16.0, s->stageRect.height * std::max(16.0, v) / fp.height);
+        s->stageRect.x = cx - s->stageRect.width / 2;
+        s->stageRect.y = cy - s->stageRect.height / 2;
+      }
+      break;
+  }
+}
+static void drawSField(HDC dc, ScreenDlgState* st, RECT rc, int id) {
+  g_sfields.push_back({rc, id});
+  bool editing = st->editField == id;
+  roundRect(dc, rc, 5, kField, editing ? kOrange : RGB(70, 70, 78), 1);
+  drawText(dc, editing ? st->editBuf : fmtNum(sfieldValue(st, id)),
+           {rc.left + 6, rc.top, rc.right - 3, rc.bottom}, kText, 13);
+}
+static void drawParamRow(HDC dc, ScreenDlgState* st, int x, int y, int w,
+                         const wchar_t* l1, int f1, const wchar_t* l2,
+                         int f2) {
+  int colW = w / 2;
+  drawText(dc, l1, {x, y, x + 74, y + 26}, kMuted, 12);
+  drawSField(dc, st, {x + 76, y, x + colW - 8, y + 26}, f1);
+  if (f2 >= 0) {
+    drawText(dc, l2, {x + colW, y, x + colW + 74, y + 26}, kMuted, 12);
+    drawSField(dc, st, {x + colW + 76, y, x + w, y + 26}, f2);
+  }
+}
+static void drawHandles(HDC dc, const RECT& r, COLORREF c) {
+  int xs[3] = {r.left, (r.left + r.right) / 2, r.right};
+  int ys[3] = {r.top, (r.top + r.bottom) / 2, r.bottom};
+  for (int j = 0; j < 3; ++j)
+    for (int i = 0; i < 3; ++i) {
+      if (i == 1 && j == 1) continue;
+      RECT h{xs[i] - 4, ys[j] - 4, xs[i] + 5, ys[j] + 5};
+      fillRect(dc, h, RGB(255, 255, 255));
+      frameRect(dc, h, c, 1);
+    }
+}
+static std::string handleMode(const RECT& r, POINT pt) {
+  const char* cols[3] = {"w", "", "e"};
+  const char* rows[3] = {"n", "", "s"};
+  int xs[3] = {r.left, (r.left + r.right) / 2, r.right};
+  int ys[3] = {r.top, (r.top + r.bottom) / 2, r.bottom};
+  for (int j = 0; j < 3; ++j)
+    for (int i = 0; i < 3; ++i) {
+      if (i == 1 && j == 1) continue;
+      if (std::abs(pt.x - xs[i]) <= 7 && std::abs(pt.y - ys[j]) <= 7)
+        return std::string("resize-") + rows[j] + cols[i];
+    }
+  return "";
+}
 static void paintScreenDlg(HWND hwnd, HDC dc) {
   ScreenDlgState* st = g_sdlg;
   if (!st) return;
-    RECT c; GetClientRect(hwnd, &c);
-    fillRect(dc, c, kBg);
-    drawText(dc, L"屏幕管理", {16, 10, 200, 40}, kText, 18,
+  g_sfields.clear();
+  RECT c; GetClientRect(hwnd, &c);
+  fillRect(dc, c, kBg);
+  SdlgLayout L = sdlgLayout(hwnd);
+  // header
+  drawText(dc, L"屏幕管理", {16, 10, 130, 44}, kText, 18,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  drawText(dc, L"新显示器点 ＋ 手动添加；左边是屏幕映射到显示器上占的位置，"
+               L"右边是实际舞台的样子，左右各改各的",
+           {132, 10, c.right - 300, 44}, kMuted, 12);
+  RECT idBtn{c.right - 292, 12, c.right - 196, 42};
+  RECT maxBtn{c.right - 186, 12, c.right - 90, 42};
+  RECT closeBtn{c.right - 44, 12, c.right - 12, 42};
+  pill(dc, idBtn, RGB(58, 58, 64));
+  drawText(dc, L"显示标识", idBtn, kText, 13,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  pill(dc, maxBtn, RGB(58, 58, 64));
+  drawText(dc, st->maximized ? L"⧉ 还原" : L"⧉ 放大", maxBtn, kText, 13,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  drawText(dc, L"✕", closeBtn, kMuted, 16,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  // left column
+  int y = L.left.top;
+  auto groupHead = [&](const wchar_t* label) {
+    drawText(dc, label, {16, y, 160, y + 28}, kText, 14,
              DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-    // left column: displays then screens
-    int y = 60;
-    drawText(dc, L"显示器  ＋", {16, y, 220, y + 24}, kOrange, 14,
+    RECT plus{184, y + 1, 212, y + 29};
+    roundRect(dc, plus, 5, kOrange, kOrange, 1);
+    drawText(dc, L"＋", plus, RGB(20, 20, 20), 16,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    y += 36;
+  };
+  groupHead(L"显示器");
+  for (size_t i = 0; i < st->displays.size(); ++i) {
+    auto& d = st->displays[i];
+    RECT r{16, y, 216, y + 66};
+    bool sel = (int)i == st->selDisplay && !st->focusScreen;
+    roundRect(dc, r, 6, sel ? RGB(74, 56, 30) : kPanel,
+              sel ? kOrange : RGB(60, 60, 66), 1);
+    drawText(dc, d.visible ? L"◉" : L"○", {r.left + 6, r.top + 4,
+             r.left + 30, r.top + 28}, d.visible ? kText : kMuted, 13,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, d.name, {r.left + 32, r.top + 2, r.right - 30, r.top + 28},
+             kText, 13, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, L"🗑", {r.right - 28, r.top + 2, r.right - 4, r.top + 28},
+             kMuted, 12, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, L"物理", {r.left + 32, r.top + 34, r.left + 62, r.top + 60},
+             kMuted, 11);
+    drawSField(dc, st, {r.left + 62, r.top + 34, r.left + 112, r.top + 60},
+               SF_LIST_PHYS_W + (int)i * 2);
+    drawText(dc, L"×", {r.left + 112, r.top + 34, r.left + 126, r.top + 60},
+             kMuted, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawSField(dc, st, {r.left + 126, r.top + 34, r.left + 176, r.top + 60},
+               SF_LIST_PHYS_W + (int)i * 2 + 1);
+    if (!d.bound)
+      drawText(dc, L"无输出", {r.left + 180, r.top + 34, r.right - 2,
+               r.top + 60}, kMuted, 11);
+    y += 72;
+  }
+  y += 10;
+  groupHead(L"屏幕");
+  for (size_t i = 0; i < st->screens.size(); ++i) {
+    auto& s = st->screens[i];
+    RECT r{16, y, 216, y + 52};
+    bool sel = (int)i == st->selScreen && st->focusScreen;
+    roundRect(dc, r, 6, sel ? RGB(74, 56, 30) : kPanel,
+              sel ? kOrange : RGB(60, 60, 66), 1);
+    RECT dot{r.left + 10, r.top + 10, r.left + 20, r.top + 20};
+    fillRect(dc, dot, screenColor((int)i));
+    drawText(dc, s.name, {r.left + 28, r.top + 2, r.right - 30, r.top + 26},
+             kText, 13, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, L"🗑", {r.right - 28, r.top + 2, r.right - 4, r.top + 26},
+             kMuted, 12, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawText(dc, L"映射 " + fmtNum(s.mapRect.width) + L"×" +
+                     fmtNum(s.mapRect.height),
+             {r.left + 28, r.top + 26, r.right - 4, r.bottom - 2}, kMuted,
+             11);
+    y += 58;
+  }
+  // zone headers with zoom controls
+  auto zoneHead = [&](const RECT& h, const wchar_t* title,
+                      const wchar_t* hint) {
+    drawText(dc, title, {h.left, h.top, h.left + 220, h.bottom}, kText, 13,
              DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-    y += 28;
-    for (size_t i = 0; i < st->displays.size(); ++i) {
-      auto& d = st->displays[i];
-      RECT r{16, y, 220, y + 52};
-      fillRect(dc, r, (int)i == st->selDisplay ? RGB(58,58,64)
-                                               : RGB(40,40,44));
-      drawText(dc, d.name + (d.primary ? L"（主）" : L""),
-               {r.left + 8, r.top + 2, r.right - 30, r.top + 24}, kText,
-               13);
-      drawText(dc, L"分辨率 " +
-                       std::to_wstring(d.rc.right - d.rc.left) + L"×" +
-                       std::to_wstring(d.rc.bottom - d.rc.top) +
-                       L"  物理 " + std::to_wstring(d.physW) + L"×" +
-                       std::to_wstring(d.physH),
-               {r.left + 8, r.top + 26, r.right - 4, r.bottom - 2},
-               kMuted, 11);
-      drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.top + 24},
-               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      y += 58;
-    }
-    y += 8;
-    drawText(dc, L"屏幕  ＋", {16, y, 220, y + 24}, kOrange, 14,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-    y += 28;
-    for (size_t i = 0; i < st->screens.size(); ++i) {
-      RECT r{16, y, 220, y + 36};
-      fillRect(dc, r, (int)i == st->selScreen ? RGB(58,58,64)
-                                              : RGB(40,40,44));
-      drawText(dc, st->screens[i].name,
-               {r.left + 8, r.top, r.right - 30, r.bottom}, kText, 13);
-      drawText(dc, L"✕", {r.right - 28, r.top, r.right - 4, r.bottom},
-               kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      y += 42;
-    }
-    // centre areas
-    RECT mapArea = sdlgMapArea(hwnd), stageArea = sdlgStageArea(hwnd);
-    drawText(dc, L"屏幕映射到显示器", {mapArea.left, 34, mapArea.right, 58},
-             kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    drawText(dc, L"实际舞台", {stageArea.left, 34, stageArea.right, 58},
-             kMuted, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    frameRect(dc, mapArea, kFrame, 1);
-    frameRect(dc, stageArea, kFrame, 1);
-    if (st->selScreen >= 0 && st->selScreen < (int)st->screens.size()) {
-      auto& sc = st->screens[st->selScreen];
-      double dw = 1920, dh = 1080;
-      if (sc.displayIdx >= 0 && sc.displayIdx < (int)st->displays.size()) {
-        auto& d = st->displays[sc.displayIdx];
-        dw = d.rc.right - d.rc.left; dh = d.rc.bottom - d.rc.top;
-      }
-      RECT mb = blockInArea(mapArea, sc.mapRect, dw, dh);
-      fillRect(dc, mb, RGB(60, 45, 20));
-      frameRect(dc, mb, kOrange, 2);
-      drawText(dc, sc.name + L" " + fmtNum(sc.mapRect.width) + L"×" +
-                       fmtNum(sc.mapRect.height),
-               mb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      RECT sb = blockInArea(stageArea, sc.stageRect,
-                            std::max(1920.0, sc.stageRect.width),
-                            std::max(1080.0, sc.stageRect.height));
-      fillRect(dc, sb, RGB(25, 50, 35));
-      frameRect(dc, sb, kGreen, 2);
-      drawText(dc, sc.name + L" " + fmtNum(sc.stageRect.width) + L"×" +
-                       fmtNum(sc.stageRect.height),
-               sb, kText, 13, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    // bottom buttons
-    const wchar_t* btns[] = {L"显示标识", L"应用", L"取消", L"确认"};
-    for (int i = 0; i < 4; ++i) {
-      RECT r{c.right - 420 + i * 104, c.bottom - 52,
-             c.right - 420 + i * 104 + 92, c.bottom - 14};
-      fillRect(dc, r, i == 3 ? RGB(30,90,55) : RGB(58,58,64));
-      frameRect(dc, r, kOrange, 1);
-      drawText(dc, btns[i], r, kText, 14,
+    drawText(dc, hint, {h.left + 222, h.top, h.right - 120, h.bottom},
+             kMuted, 11);
+    const wchar_t* zb[3] = {L"－", L"＋", L"适应"};
+    for (int i = 0; i < 3; ++i) {
+      RECT b{h.right - 116 + i * 40, h.top + 2,
+             h.right - 116 + i * 40 + (i == 2 ? 36 : 32), h.bottom - 2};
+      roundRect(dc, b, 5, kPanel2, RGB(70, 70, 78), 1);
+      drawText(dc, zb[i], b, kText, 12,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
-    drawText(dc, L"拖块移动，拖右下角改大小；点物理尺寸可改",
-             {16, c.bottom - 52, 460, c.bottom - 14}, kMuted, 12);
+  };
+  zoneHead(L.mapHead, L"① 屏幕映射到显示器", L"拖屏幕位置/大小·可跨显示器");
+  zoneHead(L.stageHead, L"② 实际舞台", L"实际舞台屏幕大小/位置/旋转");
+  roundRect(dc, L.mapZone, 8, RGB(22, 22, 26), RGB(60, 60, 66), 1);
+  roundRect(dc, L.stageZone, 8, RGB(22, 22, 26), RGB(60, 60, 66), 1);
+  // dot grid
+  for (const RECT* z : {&L.mapZone, &L.stageZone})
+    for (int gy = z->top + 18; gy < z->bottom - 6; gy += 22)
+      for (int gx = z->left + 18; gx < z->right - 6; gx += 22)
+        SetPixel(dc, gx, gy, RGB(58, 58, 66));
+  // ① displays: thin frame, name outside/above; then all screen blocks
+  ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
+  for (size_t i = 0; i < st->displays.size(); ++i) {
+    auto& d = st->displays[i];
+    if (!d.visible) continue;
+    RECT r = zoneRect(mv, displayPlaneRect(d));
+    bool sel = (int)i == st->selDisplay && !st->focusScreen;
+    frameRect(dc, r, sel ? kOrange : RGB(120, 110, 200), sel ? 2 : 1);
+    drawText(dc, d.name + L" · 物理 " + std::to_wstring(d.physW) + L"×" +
+                     std::to_wstring(d.physH),
+             {r.left, r.top - 20, r.right, r.top - 2},
+             RGB(150, 140, 230), 11);
+    if (sel) drawHandles(dc, r, kOrange);
+  }
+  for (size_t i = 0; i < st->screens.size(); ++i) {
+    auto& s = st->screens[i];
+    RECT r = zoneRect(mv, s.mapRect);
+    COLORREF col = screenColor((int)i);
+    fillRect(dc, r, RGB(30, 28, 26));
+    frameRect(dc, r, col, (int)i == st->selScreen ? 2 : 1);
+    drawText(dc, s.name, {r.left, (r.top + r.bottom) / 2 - 22, r.right,
+             (r.top + r.bottom) / 2 + 2}, col, 15,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, fmtNum(s.mapRect.width) + L"×" + fmtNum(s.mapRect.height),
+             {r.left, (r.top + r.bottom) / 2 + 2, r.right,
+              (r.top + r.bottom) / 2 + 24}, col, 12,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if ((int)i == st->selScreen && st->focusScreen) drawHandles(dc, r, col);
+  }
+  // ② actual stage: all blocks, rotated outline for the selected
+  Rect sb = stageUnion(st->screens);
+  ZoneView sv = zoneView(L.stageZone, sb, st->zoomStage);
+  for (size_t i = 0; i < st->screens.size(); ++i) {
+    auto& s = st->screens[i];
+    RECT r = zoneRect(sv, s.stageRect);
+    COLORREF col = screenColor((int)i);
+    double a = s.rotation * 3.141592653589793 / 180.0;
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    auto rotPt = [&](int px, int py) {
+      double dx = px - cx, dy = py - cy;
+      return POINT{cx + (LONG)std::lround(dx * std::cos(a) - dy * std::sin(a)),
+                   cy + (LONG)std::lround(dx * std::sin(a) + dy * std::cos(a))};
+    };
+    POINT pts[4] = {rotPt(r.left, r.top), rotPt(r.right, r.top),
+                    rotPt(r.right, r.bottom), rotPt(r.left, r.bottom)};
+    HBRUSH br = CreateSolidBrush(RGB(30, 28, 26));
+    HPEN pen = CreatePen(PS_SOLID, (int)i == st->selScreen ? 2 : 1, col);
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, pen);
+    Polygon(dc, pts, 4);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
+    Rect fp = adou::scr::footprint(s.stageRect, s.rotation);
+    drawText(dc, s.name, {r.left, cy - 22, r.right, cy + 2}, col, 15,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, fmtNum(fp.width) + L"×" + fmtNum(fp.height) +
+                     (s.rotation ? L" · 旋转 " + fmtNum(s.rotation) + L"°"
+                                 : L""),
+             {r.left - 40, cy + 2, r.right + 40, cy + 24}, col, 12,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if ((int)i == st->selScreen && st->focusScreen) {
+      drawHandles(dc, r, col);
+      POINT knob = rotPt(cx, r.top - 26);
+      line(dc, cx, r.top, knob.x, knob.y, col, 1);
+      RECT kr{knob.x - 6, knob.y - 6, knob.x + 7, knob.y + 7};
+      HBRUSH kb = CreateSolidBrush(kOrange);
+      HGDIOBJ o2 = SelectObject(dc, kb);
+      Ellipse(dc, kr.left, kr.top, kr.right, kr.bottom);
+      SelectObject(dc, o2); DeleteObject(kb);
+    }
+  }
+  // params: left follows selection, right always actual stage
+  roundRect(dc, L.mapParams, 8, kPanel, RGB(60, 60, 66), 1);
+  roundRect(dc, L.stageParams, 8, kPanel, RGB(60, 60, 66), 1);
+  int px = L.mapParams.left + 14, pw = L.mapParams.right - L.mapParams.left - 28;
+  int py = L.mapParams.top + 10;
+  if (st->focusScreen && st->selScreen >= 0 &&
+      st->selScreen < (int)st->screens.size()) {
+    auto& s = st->screens[st->selScreen];
+    drawText(dc, L"屏幕参数（映射到显示器）", {px, py, px + pw, py + 22},
+             kText, 13, DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, L"名称", {px, py + 30, px + 74, py + 56}, kMuted, 12);
+    RECT nr{px + 76, py + 30, px + pw / 2 - 8, py + 56};
+    roundRect(dc, nr, 5, kField, RGB(70, 70, 78), 1);
+    drawText(dc, s.name, {nr.left + 6, nr.top, nr.right - 3, nr.bottom},
+             kText, 13);
+    drawParamRow(dc, st, px + pw / 2, py + 30, pw / 2, L"映射位置 X",
+                 SF_MAP_X, nullptr, -1);
+    drawParamRow(dc, st, px, py + 64, pw, L"映射位置 Y", SF_MAP_Y,
+                 L"映射尺寸 宽", SF_MAP_W);
+    drawParamRow(dc, st, px, py + 98, pw, L"映射尺寸 高", SF_MAP_H,
+                 nullptr, -1);
+    drawText(dc, L"屏幕像画布一样贴在显示器上；改物理尺寸请在左列选中显示器。",
+             {px, py + 130, px + pw, py + 152}, kMuted, 11);
+  } else if (st->selDisplay >= 0 &&
+             st->selDisplay < (int)st->displays.size()) {
+    auto& d = st->displays[st->selDisplay];
+    drawText(dc, L"显示器参数", {px, py, px + pw, py + 22}, kText, 13,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    drawText(dc, L"名称", {px, py + 30, px + 74, py + 56}, kMuted, 12);
+    RECT nr{px + 76, py + 30, px + pw / 2 - 8, py + 56};
+    roundRect(dc, nr, 5, kField, RGB(70, 70, 78), 1);
+    drawText(dc, d.name, {nr.left + 6, nr.top, nr.right - 3, nr.bottom},
+             kText, 13);
+    drawText(dc, L"显卡输出", {px + pw / 2, py + 30, px + pw / 2 + 74,
+             py + 56}, kMuted, 12);
+    RECT orc{px + pw / 2 + 76, py + 30, px + pw, py + 56};
+    roundRect(dc, orc, 5, kField, RGB(70, 70, 78), 1);
+    drawText(dc, d.bound ? (std::to_wstring(d.rc.right - d.rc.left) + L"×" +
+                 std::to_wstring(d.rc.bottom - d.rc.top) +
+                 (d.primary ? L"（主屏不推荐）" : L" 已激活"))
+                         : L"无",
+             {orc.left + 6, orc.top, orc.right - 3, orc.bottom}, kText, 12);
+    drawParamRow(dc, st, px, py + 64, pw, L"位置 X", SF_DISP_X,
+                 L"位置 Y", SF_DISP_Y);
+    drawText(dc, L"分辨率", {px, py + 98, px + 74, py + 124}, kMuted, 12);
+    drawText(dc, d.bound ? (std::to_wstring(d.rc.right - d.rc.left) +
+                 L" × " + std::to_wstring(d.rc.bottom - d.rc.top) +
+                 L"（是多少就是多少）")
+                         : L"未绑定",
+             {px + 76, py + 98, px + pw / 2, py + 124}, kText, 12);
+    drawParamRow(dc, st, px + pw / 2, py + 98, pw / 2, L"物理尺寸 宽",
+                 SF_PHYS_W, nullptr, -1);
+    drawParamRow(dc, st, px, py + 130, pw, L"物理尺寸 高", SF_PHYS_H,
+                 nullptr, -1);
+  }
+  int qx = L.stageParams.left + 14,
+      qw = L.stageParams.right - L.stageParams.left - 28;
+  int qy = L.stageParams.top + 10;
+  drawText(dc, L"实际舞台参数", {qx, qy, qx + qw, qy + 22}, kText, 13,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  if (st->selScreen >= 0 && st->selScreen < (int)st->screens.size()) {
+    auto& s = st->screens[st->selScreen];
+    drawParamRow(dc, st, qx, qy + 30, qw, L"旋转角度", SF_ROT,
+                 L"舞台位置 X", SF_STAGE_X);
+    drawParamRow(dc, st, qx, qy + 64, qw, L"舞台位置 Y", SF_STAGE_Y,
+                 L"舞台尺寸 宽", SF_STAGE_W);
+    drawParamRow(dc, st, qx, qy + 98, qw, L"舞台尺寸 高", SF_STAGE_H,
+                 nullptr, -1);
+    Rect fp = adou::scr::footprint(s.stageRect, s.rotation);
+    drawText(dc, L"左边映射 " + fmtNum(s.mapRect.width) + L"×" +
+                     fmtNum(s.mapRect.height) + L" · 映射位置 " +
+                     fmtNum(s.mapRect.x) + L"," + fmtNum(s.mapRect.y) +
+                     L"；右边实际舞台 " + fmtNum(fp.width) + L"×" +
+                     fmtNum(fp.height) + L"（左右各改各的）",
+             {qx, qy + 130, qx + qw, qy + 152}, kOrange, 11);
+  }
+  // footer
+  drawText(dc, st->toast.empty()
+                   ? L"删除在列表每一项右边；取消撤销本次修改（自动检测的显示器保留）。"
+                   : st->toast,
+           {16, L.footer.top, c.right - 340, L.footer.bottom},
+           st->toast.empty() ? kMuted : kOrange, 12);
+  const wchar_t* btns[] = {L"应用", L"确认", L"取消"};
+  for (int i = 0; i < 3; ++i) {
+    RECT r{c.right - 332 + i * 108, L.footer.top + 4,
+           c.right - 332 + i * 108 + 96, L.footer.bottom - 4};
+    pill(dc, r, i == 1 ? kOrange : RGB(58, 58, 64));
+    drawText(dc, btns[i], r, i == 1 ? RGB(20, 20, 20) : kText, 14,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, i == 1);
+  }
+}
+static void sdlgCommitEdit(ScreenDlgState* st) {
+  if (st->editField < 0) return;
+  double v = _wtof(st->editBuf.c_str());
+  if (!st->editBuf.empty() && st->editBuf != L"-")
+    sfieldSet(st, st->editField, v);
+  st->editField = -1;
+  st->editBuf.clear();
 }
 static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
                                       LPARAM lp) {
   ScreenDlgState* st = g_sdlg;
   if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
+  auto redraw = [&] { InvalidateRect(hwnd, nullptr, FALSE); };
   switch (msg) {
     case WM_PAINT: {
       PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
@@ -4714,142 +5171,339 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       EndPaint(hwnd, &ps);
       return 0;
     }
+    case WM_ERASEBKGND: return 1;
+    case WM_SIZE: redraw(); return 0;
+    case WM_MOUSEWHEEL: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &pt);
+      int delta = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1 : -1;
+      if (GetKeyState(VK_SHIFT) & 0x8000) delta *= 10;
+      for (auto& f : g_sfields)
+        if (pointIn(f.rc, pt)) {
+          sdlgCommitEdit(st);
+          sfieldSet(st, f.id, sfieldValue(st, f.id) + delta);
+          redraw();
+          return 0;
+        }
+      return 0;
+    }
+    case WM_CHAR: {
+      if (st->editField < 0) return 0;
+      wchar_t ch = (wchar_t)wp;
+      if (ch == L'\r') { sdlgCommitEdit(st); redraw(); }
+      else if (ch == 27) { st->editField = -1; st->editBuf.clear(); redraw(); }
+      else if (ch == L'\b') {
+        if (!st->editBuf.empty()) st->editBuf.pop_back();
+        redraw();
+      } else if ((ch >= L'0' && ch <= L'9') || ch == L'-') {
+        if (st->editBuf.size() < 10) st->editBuf += ch;
+        redraw();
+      }
+      return 0;
+    }
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE && st->editField < 0) {
+        st->done = true; DestroyWindow(hwnd);
+      }
+      return 0;
     case WM_LBUTTONDOWN: {
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       RECT c; GetClientRect(hwnd, &c);
-      for (int i = 0; i < 4; ++i) {
-        RECT r{c.right - 420 + i * 104, c.bottom - 52,
-               c.right - 420 + i * 104 + 92, c.bottom - 14};
-        if (!pointIn(r, pt)) continue;
-        if (i == 0) showIdentify();
-        else if (i == 1) applyScreenModel(*st);
-        else if (i == 2) { st->done = true; DestroyWindow(hwnd); }
-        else { applyScreenModel(*st); st->done = true; DestroyWindow(hwnd); }
-        return 0;
+      SdlgLayout L = sdlgLayout(hwnd);
+      // header buttons
+      RECT idBtn{c.right - 292, 12, c.right - 196, 42};
+      RECT maxBtn{c.right - 186, 12, c.right - 90, 42};
+      RECT closeBtn{c.right - 44, 12, c.right - 12, 42};
+      if (pointIn(idBtn, pt)) { showIdentify(); return 0; }
+      if (pointIn(closeBtn, pt)) {
+        st->done = true; DestroyWindow(hwnd); return 0;
       }
-      // left column clicks
-      int y = 60;
-      if (pt.x < 230 && pt.y >= y && pt.y < y + 24) {
-        auto mons = enumMonitors();
-        if (st->displays.size() < mons.size()) {
-          size_t i = st->displays.size();
-          DisplayCfg d;
-          d.name = L"显示器 " + std::to_wstring(i + 1);
-          d.rc = mons[i].rc; d.primary = mons[i].primary;
-          d.physW = d.rc.right - d.rc.left;
-          d.physH = d.rc.bottom - d.rc.top;
-          st->displays.push_back(d);
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-      }
-      y += 28;
-      for (size_t i = 0; i < st->displays.size(); ++i, y += 58) {
-        RECT r{16, y, 220, y + 52};
-        if (!pointIn(r, pt)) continue;
-        if (pt.x > r.right - 30) {
-          if (st->displays.size() > 1)
-            st->displays.erase(st->displays.begin() + i);
+      if (pointIn(maxBtn, pt)) {
+        if (!st->maximized) {
+          GetWindowRect(hwnd, &st->restoreRc);
+          HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          MONITORINFO mi{sizeof mi};
+          GetMonitorInfoW(hm, &mi);
+          SetWindowPos(hwnd, nullptr, mi.rcWork.left, mi.rcWork.top,
+                       mi.rcWork.right - mi.rcWork.left,
+                       mi.rcWork.bottom - mi.rcWork.top, SWP_NOZORDER);
+          st->maximized = true;
         } else {
-          st->selDisplay = (int)i;
-          if (pt.y > r.top + 26) {
-            auto& d = st->displays[i];
-            std::wstring v = promptText(
-                L"物理尺寸（宽×高）",
-                std::to_wstring(d.physW) + L"x" + std::to_wstring(d.physH));
-            int w = 0, h = 0;
-            if (std::swscanf(v.c_str(), L"%dx%d", &w, &h) == 2 && w > 0 &&
-                h > 0) {
-              d.physW = w; d.physH = h;
-            }
-          }
+          SetWindowPos(hwnd, nullptr, st->restoreRc.left,
+                       st->restoreRc.top,
+                       st->restoreRc.right - st->restoreRc.left,
+                       st->restoreRc.bottom - st->restoreRc.top,
+                       SWP_NOZORDER);
+          st->maximized = false;
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
+        redraw(); return 0;
       }
-      y += 8;
-      if (pt.x < 230 && pt.y >= y && pt.y < y + 24) {
-        ScreenCfg sc;
-        sc.name = L"屏幕 " + std::to_wstring(st->screens.size() + 1);
-        sc.displayIdx = st->selDisplay;
-        st->screens.push_back(sc);
-        st->selScreen = (int)st->screens.size() - 1;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-      }
-      y += 28;
-      for (size_t i = 0; i < st->screens.size(); ++i, y += 42) {
-        RECT r{16, y, 220, y + 36};
+      // footer buttons
+      for (int i = 0; i < 3; ++i) {
+        RECT r{c.right - 332 + i * 108, L.footer.top + 4,
+               c.right - 332 + i * 108 + 96, L.footer.bottom - 4};
         if (!pointIn(r, pt)) continue;
-        if (pt.x > r.right - 30) {
-          if (st->screens.size() > 1)
-            st->screens.erase(st->screens.begin() + i);
-          st->selScreen = 0;
-        } else st->selScreen = (int)i;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
+        sdlgCommitEdit(st);
+        if (i == 0) applyScreenModel(*st);
+        else if (i == 1) {
+          applyScreenModel(*st); st->done = true; DestroyWindow(hwnd);
+        } else { st->done = true; DestroyWindow(hwnd); }
+        redraw(); return 0;
       }
-      // block drags
-      if (st->selScreen >= 0 && st->selScreen < (int)st->screens.size()) {
-        auto& sc = st->screens[st->selScreen];
-        RECT mapArea = sdlgMapArea(hwnd), stageArea = sdlgStageArea(hwnd);
-        double dw = 1920, dh = 1080;
-        if (sc.displayIdx >= 0 && sc.displayIdx < (int)st->displays.size()) {
-          auto& d = st->displays[sc.displayIdx];
-          dw = d.rc.right - d.rc.left; dh = d.rc.bottom - d.rc.top;
-        }
-        RECT mb = blockInArea(mapArea, sc.mapRect, dw, dh);
-        RECT sb = blockInArea(stageArea, sc.stageRect,
-                              std::max(1920.0, sc.stageRect.width),
-                              std::max(1080.0, sc.stageRect.height));
-        auto nearCorner = [](const RECT& r, POINT p) {
-          return std::abs(p.x - r.right) < 14 &&
-                 std::abs(p.y - r.bottom) < 14;
-        };
-        if (pointIn(mb, pt)) {
-          st->dragMode = nearCorner(mb, pt) ? 2 : 1;
-          st->dragStart = pt; st->dragOrig = sc.mapRect;
-          SetCapture(hwnd);
-        } else if (pointIn(sb, pt)) {
-          st->dragMode = nearCorner(sb, pt) ? 4 : 3;
-          st->dragStart = pt; st->dragOrig = sc.stageRect;
-          SetCapture(hwnd);
+      // zoom buttons
+      for (int zone = 0; zone < 2; ++zone) {
+        RECT h = zone ? L.stageHead : L.mapHead;
+        for (int i = 0; i < 3; ++i) {
+          RECT b{h.right - 116 + i * 40, h.top + 2,
+                 h.right - 116 + i * 40 + (i == 2 ? 36 : 32),
+                 h.bottom - 2};
+          if (!pointIn(b, pt)) continue;
+          double& z = zone ? st->zoomStage : st->zoomMap;
+          if (i == 0) z = std::max(0.25, z / 1.25);
+          else if (i == 1) z = std::min(4.0, z * 1.25);
+          else z = 1;
+          redraw(); return 0;
         }
       }
+      // numeric fields (params + list 物理尺寸)
+      for (auto& f : g_sfields) {
+        if (!pointIn(f.rc, pt)) continue;
+        sdlgCommitEdit(st);
+        if (f.id >= SF_LIST_PHYS_W) {
+          st->selDisplay = (f.id - SF_LIST_PHYS_W) / 2;
+          st->focusScreen = false;
+        }
+        st->editField = f.id;
+        st->editBuf = fmtNum(sfieldValue(st, f.id));
+        SetFocus(hwnd);
+        redraw(); return 0;
+      }
+      sdlgCommitEdit(st);
+      // left column
+      int y = L.left.top;
+      RECT plusD{184, y + 1, 212, y + 29};
+      if (pointIn(plusD, pt)) {
+        // add display: first GPU output not already bound
+        auto mons = enumMonitors();
+        bool added = false;
+        for (auto& m : mons) {
+          std::vector<long> keys;
+          for (auto& d : st->displays)
+            keys.push_back(d.bound ? adou::scr::outputKey(
+                d.rc.left, d.rc.top, d.rc.right - d.rc.left,
+                d.rc.bottom - d.rc.top) : -1);
+          long key = adou::scr::outputKey(
+              m.rc.left, m.rc.top, m.rc.right - m.rc.left,
+              m.rc.bottom - m.rc.top);
+          if (!adou::scr::bindingAvailable(keys.data(),
+                                           (int)keys.size(), key, -1))
+            continue;
+          DisplayCfg d;
+          d.name = L"显示器 " + std::to_wstring(st->displays.size() + 1);
+          d.rc = m.rc; d.primary = m.primary;
+          d.physW = m.rc.right - m.rc.left;
+          d.physH = m.rc.bottom - m.rc.top;
+          double px = 0;
+          for (auto& e : st->displays)
+            px = std::max(px, e.planeX + e.physW);
+          d.planeX = px;
+          st->displays.push_back(d);
+          st->selDisplay = (int)st->displays.size() - 1;
+          st->focusScreen = false;
+          added = true;
+          break;
+        }
+        st->toast = added ? L"" : L"显卡输出都已绑定，没有可添加的显示器。";
+        redraw(); return 0;
+      }
+      y += 36;
+      for (size_t i = 0; i < st->displays.size(); ++i, y += 72) {
+        RECT r{16, y, 216, y + 66};
+        if (!pointIn(r, pt)) continue;
+        if (pt.x > r.right - 30 && pt.y < r.top + 30) {
+          st->displays.erase(st->displays.begin() + i);
+          for (auto& s : st->screens)
+            s.displayIdx = adou::scr::fixDisplayIdxAfterDelete(
+                s.displayIdx, (int)i);
+          st->selDisplay = std::max(
+              0, std::min(st->selDisplay, (int)st->displays.size() - 1));
+        } else if (pt.x < r.left + 32 && pt.y < r.top + 30) {
+          st->displays[i].visible = !st->displays[i].visible;
+          st->selDisplay = (int)i; st->focusScreen = false;
+        } else {
+          st->selDisplay = (int)i; st->focusScreen = false;
+        }
+        redraw(); return 0;
+      }
+      y += 10;
+      RECT plusS{184, y + 1, 212, y + 29};
+      if (pointIn(plusS, pt)) {
+        ScreenCfg s;
+        s.name = L"屏幕 " + std::to_wstring(st->screens.size() + 1);
+        double mx = 0, sx = 0;
+        for (auto& e : st->screens) {
+          mx = std::max(mx, e.mapRect.x + e.mapRect.width);
+          sx = std::max(sx, e.stageRect.x + e.stageRect.width);
+        }
+        s.mapRect = {mx, 0, 960, 1080};
+        s.stageRect = {sx, 0, 960, 1080};
+        st->screens.push_back(s);
+        st->selScreen = (int)st->screens.size() - 1;
+        st->focusScreen = true;
+        redraw(); return 0;
+      }
+      y += 36;
+      for (size_t i = 0; i < st->screens.size(); ++i, y += 58) {
+        RECT r{16, y, 216, y + 52};
+        if (!pointIn(r, pt)) continue;
+        if (pt.x > r.right - 30 && pt.y < r.top + 28) {
+          st->screens.erase(st->screens.begin() + i);
+          st->selScreen = std::max(
+              0, std::min(st->selScreen, (int)st->screens.size() - 1));
+        } else {
+          st->selScreen = (int)i; st->focusScreen = true;
+        }
+        redraw(); return 0;
+      }
+      // 显卡输出 field: cycle to next unbound output / 无
+      if (!st->focusScreen && st->selDisplay >= 0 &&
+          st->selDisplay < (int)st->displays.size()) {
+        int pw = L.mapParams.right - L.mapParams.left - 28;
+        RECT orc{L.mapParams.left + 14 + pw / 2 + 76,
+                 L.mapParams.top + 40, L.mapParams.left + 14 + pw,
+                 L.mapParams.top + 66};
+        if (pointIn(orc, pt)) {
+          auto& d = st->displays[st->selDisplay];
+          auto mons = enumMonitors();
+          int cur = -1;
+          for (size_t i = 0; i < mons.size(); ++i)
+            if (d.bound && mons[i].rc.left == d.rc.left &&
+                mons[i].rc.top == d.rc.top) cur = (int)i;
+          bool doneCycle = false;
+          for (size_t k = 1; k <= mons.size(); ++k) {
+            size_t i = (cur + (int)k) % (mons.size() + 1);
+            if (i == mons.size()) { d.bound = false; doneCycle = true; break; }
+            std::vector<long> keys;
+            for (auto& e : st->displays)
+              keys.push_back(e.bound ? adou::scr::outputKey(
+                  e.rc.left, e.rc.top, e.rc.right - e.rc.left,
+                  e.rc.bottom - e.rc.top) : -1);
+            long key = adou::scr::outputKey(
+                mons[i].rc.left, mons[i].rc.top,
+                mons[i].rc.right - mons[i].rc.left,
+                mons[i].rc.bottom - mons[i].rc.top);
+            if (!adou::scr::bindingAvailable(keys.data(),
+                                             (int)keys.size(), key,
+                                             st->selDisplay)) {
+              st->toast = L"该输出已被其他显示器使用。";
+              continue;
+            }
+            d.rc = mons[i].rc; d.primary = mons[i].primary;
+            d.bound = true; doneCycle = true;
+            break;
+          }
+          if (doneCycle) st->toast = L"";
+          redraw(); return 0;
+        }
+      }
+      // zone blocks: topmost (last drawn) first
+      ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
+      ZoneView sv = zoneView(L.stageZone, stageUnion(st->screens),
+                             st->zoomStage);
+      if (pointIn(L.stageZone, pt) && st->selScreen >= 0 &&
+          st->selScreen < (int)st->screens.size()) {
+        auto& s = st->screens[st->selScreen];
+        RECT r = zoneRect(sv, s.stageRect);
+        POINT knob{(r.left + r.right) / 2, r.top - 26};
+        if (std::abs(pt.x - knob.x) <= 9 && std::abs(pt.y - knob.y) <= 9) {
+          st->rotating = true;
+          st->dragStart = pt;
+          SetCapture(hwnd);
+          return 0;
+        }
+      }
+      for (int i = (int)st->screens.size() - 1; i >= 0; --i) {
+        RECT r = zoneRect(mv, st->screens[i].mapRect);
+        std::string hm = (i == st->selScreen && st->focusScreen)
+                             ? handleMode(r, pt) : "";
+        if (pointIn(L.mapZone, pt) && (pointIn(r, pt) || !hm.empty())) {
+          st->selScreen = i; st->focusScreen = true;
+          st->dragKind = 1; st->dragIdx = i;
+          st->dragMode = hm.empty() ? "move" : hm;
+          st->dragStart = pt; st->dragOrig = st->screens[i].mapRect;
+          st->dragScale = mv.scale;
+          SetCapture(hwnd); redraw(); return 0;
+        }
+        RECT sr = zoneRect(sv, st->screens[i].stageRect);
+        std::string shm = (i == st->selScreen && st->focusScreen)
+                              ? handleMode(sr, pt) : "";
+        if (pointIn(L.stageZone, pt) && (pointIn(sr, pt) || !shm.empty())) {
+          st->selScreen = i; st->focusScreen = true;
+          st->dragKind = 2; st->dragIdx = i;
+          st->dragMode = shm.empty() ? "move" : shm;
+          st->dragStart = pt; st->dragOrig = st->screens[i].stageRect;
+          st->dragScale = sv.scale;
+          SetCapture(hwnd); redraw(); return 0;
+        }
+      }
+      for (int i = (int)st->displays.size() - 1; i >= 0; --i) {
+        auto& d = st->displays[i];
+        if (!d.visible) continue;
+        RECT r = zoneRect(mv, displayPlaneRect(d));
+        std::string hm = (i == st->selDisplay && !st->focusScreen)
+                             ? handleMode(r, pt) : "";
+        if (pointIn(L.mapZone, pt) && (pointIn(r, pt) || !hm.empty())) {
+          st->selDisplay = i; st->focusScreen = false;
+          st->dragKind = 3; st->dragIdx = i;
+          st->dragMode = hm.empty() ? "move" : hm;
+          st->dragStart = pt; st->dragOrig = displayPlaneRect(d);
+          st->dragScale = mv.scale;
+          SetCapture(hwnd); redraw(); return 0;
+        }
+      }
+      redraw();
       return 0;
     }
     case WM_MOUSEMOVE: {
-      if (!st->dragMode || !(wp & MK_LBUTTON)) return 0;
+      if (!(wp & MK_LBUTTON)) return 0;
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-      auto& sc = st->screens[st->selScreen];
-      RECT area = st->dragMode <= 2 ? sdlgMapArea(hwnd)
-                                    : sdlgStageArea(hwnd);
-      double totalW = 1920, totalH = 1080;
-      if (st->dragMode <= 2 && sc.displayIdx >= 0 &&
-          sc.displayIdx < (int)st->displays.size()) {
-        auto& d = st->displays[sc.displayIdx];
-        totalW = d.rc.right - d.rc.left; totalH = d.rc.bottom - d.rc.top;
+      if (st->rotating && st->selScreen >= 0 &&
+          st->selScreen < (int)st->screens.size()) {
+        SdlgLayout L = sdlgLayout(hwnd);
+        ZoneView sv = zoneView(L.stageZone, stageUnion(st->screens),
+                               st->zoomStage);
+        RECT r = zoneRect(sv, st->screens[st->selScreen].stageRect);
+        double cx = (r.left + r.right) / 2.0, cy = (r.top + r.bottom) / 2.0;
+        double ang = std::atan2(pt.x - cx, -(pt.y - cy)) * 180.0 /
+                     3.141592653589793;
+        st->screens[st->selScreen].rotation = std::lround(ang);
+        redraw(); return 0;
       }
-      double sc_ = std::min((area.right - area.left) / totalW,
-                            (area.bottom - area.top) / totalH);
-      double dx = (pt.x - st->dragStart.x) / sc_;
-      double dy = (pt.y - st->dragStart.y) / sc_;
-      Rect& target = st->dragMode <= 2 ? sc.mapRect : sc.stageRect;
-      target = st->dragOrig;
-      if (st->dragMode % 2 == 1) { target.x += dx; target.y += dy; }
-      else {
-        target.width = std::max(64.0, target.width + dx);
-        target.height = std::max(64.0, target.height + dy);
+      if (!st->dragKind || st->dragIdx < 0) return 0;
+      double dx = (pt.x - st->dragStart.x) / std::max(0.01, st->dragScale);
+      double dy = (pt.y - st->dragStart.y) / std::max(0.01, st->dragScale);
+      Rect nr = adou::geo::dragLayerRect(st->dragOrig, st->dragMode, dx, dy);
+      nr.width = std::max(16.0, nr.width);
+      nr.height = std::max(16.0, nr.height);
+      if (st->dragKind == 1 &&
+          st->dragIdx < (int)st->screens.size())
+        st->screens[st->dragIdx].mapRect = nr;
+      else if (st->dragKind == 2 &&
+               st->dragIdx < (int)st->screens.size())
+        st->screens[st->dragIdx].stageRect = nr;
+      else if (st->dragKind == 3 &&
+               st->dragIdx < (int)st->displays.size()) {
+        auto& d = st->displays[st->dragIdx];
+        d.planeX = nr.x; d.planeY = nr.y;
+        d.physW = std::max(16, (int)std::lround(nr.width));
+        d.physH = std::max(16, (int)std::lround(nr.height));
       }
-      InvalidateRect(hwnd, nullptr, FALSE);
+      redraw();
       return 0;
     }
     case WM_LBUTTONUP:
-      st->dragMode = 0;
+      st->dragKind = 0; st->dragIdx = -1; st->rotating = false;
       ReleaseCapture();
-      return 0;
-    case WM_KEYDOWN:
-      if (wp == VK_ESCAPE) { st->done = true; DestroyWindow(hwnd); }
       return 0;
     case WM_CLOSE:
       st->done = true;
@@ -4866,25 +5520,27 @@ static void registerScreenDlgClass() {
   wc.hInstance = GetModuleHandleW(nullptr);
   wc.lpszClassName = L"AdouPlayScreenMgmt";
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.hbrBackground = CreateSolidBrush(kBg);
   RegisterClassW(&wc);
   registered = true;
 }
-// Demo state for --screenshot-screen (CI capture only, no real displays):
-// two displays, two screens, mapping and stage sizes differ on screen 2
-// to show they are edited independently.
+// Demo state for --screenshot-screen (CI capture only), shaped like
+// the v0.20.13 screenshot: one display carrying two 960-wide screens,
+// stage sizes differ from mapping (independent editing).
 static ScreenDlgState demoScreenState() {
   ScreenDlgState st;
-  DisplayCfg d1; d1.name = L"显示器 1"; d1.primary = true;
-  d1.rc = {0, 0, 1920, 1080}; d1.physW = 1920; d1.physH = 1080;
+  DisplayCfg d1; d1.name = L"显示器 1"; d1.primary = false;
+  d1.rc = {1920, 0, 3840, 1080}; d1.physW = 1920; d1.physH = 1080;
   DisplayCfg d2; d2.name = L"显示器 2"; d2.primary = false;
-  d2.rc = {1920, 0, 5760, 2160}; d2.physW = 3840; d2.physH = 2160;
+  d2.rc = {3840, 0, 7680, 2160}; d2.physW = 1920; d2.physH = 1080;
+  d2.planeX = 1920;
   st.displays = {d1, d2};
-  ScreenCfg s1; s1.name = L"屏幕 1"; s1.displayIdx = 1;
-  s1.mapRect = {0, 0, 3840, 2160}; s1.stageRect = {0, 0, 1920, 1080};
+  ScreenCfg s1; s1.name = L"屏幕 1"; s1.displayIdx = 0;
+  s1.mapRect = {0, 0, 960, 1080}; s1.stageRect = {0, 0, 1920, 1080};
   ScreenCfg s2; s2.name = L"屏幕 2"; s2.displayIdx = 0;
-  s2.mapRect = {0, 0, 1920, 1080}; s2.stageRect = {1920, 0, 1920, 1080};
+  s2.mapRect = {960, 0, 960, 1080}; s2.stageRect = {1920, 0, 960, 1080};
   st.screens = {s1, s2};
-  st.selDisplay = 1; st.selScreen = 0;
+  st.selDisplay = 0; st.selScreen = 1; st.focusScreen = true;
   return st;
 }
 static void openScreenMgmt() {
@@ -4893,11 +5549,12 @@ static void openScreenMgmt() {
   ScreenDlgState st;
   st.displays = g_displays;
   st.screens = g_screens;
+  st.selScreen = g_screens.empty() ? -1 : 0;
   g_sdlg = &st;
   RECT rc; GetWindowRect(g_main, &rc);
   HWND dlg = CreateWindowExW(0, L"AdouPlayScreenMgmt", L"屏幕管理",
       WS_OVERLAPPEDWINDOW | WS_VISIBLE, rc.left + 40, rc.top + 40,
-      1180, 720, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+      1400, 860, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!dlg) { g_sdlg = nullptr; return; }
   EnableWindow(g_main, FALSE);
   MSG m;
@@ -5065,6 +5722,23 @@ static int runSelftest() {
             adou::sync::realtimeDecoders(4, 1) == 3 &&
             !adou::sync::cloneDecodes(),
         "one decoder per video, clone adds none");
+  {
+    auto pr = adou::scr::mapToDisplayPixels({960, 0, 960, 1080},
+        {0, 0, 1920, 1080}, 1920, 0, 3840, 2160);
+    check(pr.x == 3840 && pr.w == 1920 && pr.h == 2160,
+          "screen map scales by res/phys");
+    check(adou::scr::fixDisplayIdxAfterDelete(1, 1) == -1 &&
+              adou::scr::fixDisplayIdxAfterDelete(2, 1) == 1 &&
+              adou::scr::fixDisplayIdxAfterDelete(0, 1) == 0,
+          "delete display fixes screen index");
+    long keys[2] = {adou::scr::outputKey(0, 0, 1920, 1080), -1};
+    check(!adou::scr::bindingAvailable(keys, 2, keys[0], 1) &&
+              adou::scr::bindingAvailable(keys, 2, keys[0], 0),
+          "duplicate output binding blocked");
+    auto fp = adou::scr::footprint({0, 0, 1920, 1080}, 90);
+    check(std::abs(fp.width - 1080) < 1 && std::abs(fp.height - 1920) < 1,
+          "rotated footprint swaps size");
+  }
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {
     std::fclose(g_selftestLog);
@@ -5115,13 +5789,61 @@ static bool saveBmp(HWND hwnd, const std::wstring& file,
   return ok;
 }
 
+
+// Vertical composite of two 32bpp BMPs (main UI over screen mgmt)
+// so one CI screenshot.bmp carries both; package contains no bmp.
+static bool combineBmpVertical(const std::wstring& top,
+                               const std::wstring& bottom,
+                               const std::wstring& out) {
+  auto readBmp = [](const std::wstring& f, int& w, int& h,
+                    std::vector<char>& px) {
+    HANDLE fh = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                            nullptr, OPEN_EXISTING, 0, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    BITMAPFILEHEADER bh{}; BITMAPINFOHEADER bi{}; DWORD rd = 0;
+    bool ok = ReadFile(fh, &bh, sizeof bh, &rd, nullptr) &&
+              ReadFile(fh, &bi, sizeof bi, &rd, nullptr);
+    w = bi.biWidth; h = std::abs(bi.biHeight);
+    px.assign((size_t)w * h * 4, 0);
+    SetFilePointer(fh, bh.bfOffBits, nullptr, FILE_BEGIN);
+    ok = ok && ReadFile(fh, px.data(), (DWORD)px.size(), &rd, nullptr) &&
+         rd == px.size();
+    CloseHandle(fh);
+    return ok;
+  };
+  int w1, h1, w2, h2; std::vector<char> p1, p2;
+  if (!readBmp(top, w1, h1, p1) || !readBmp(bottom, w2, h2, p2))
+    return false;
+  int W = std::max(w1, w2), H = h1 + h2;
+  std::vector<char> px((size_t)W * H * 4, 26);
+  for (int y = 0; y < h1; ++y)
+    memcpy(&px[(size_t)y * W * 4], &p1[(size_t)y * w1 * 4], w1 * 4);
+  for (int y = 0; y < h2; ++y)
+    memcpy(&px[(size_t)(h1 + y) * W * 4], &p2[(size_t)y * w2 * 4], w2 * 4);
+  BITMAPINFOHEADER bi{};
+  bi.biSize = sizeof bi; bi.biWidth = W; bi.biHeight = -H;
+  bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = BI_RGB;
+  BITMAPFILEHEADER fh{};
+  fh.bfType = 0x4D42; fh.bfOffBits = sizeof fh + sizeof bi;
+  fh.bfSize = fh.bfOffBits + (DWORD)px.size();
+  HANDLE h = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD w;
+  bool ok = WriteFile(h, &fh, sizeof fh, &w, nullptr) &&
+            WriteFile(h, &bi, sizeof bi, &w, nullptr) &&
+            WriteFile(h, px.data(), (DWORD)px.size(), &w, nullptr);
+  CloseHandle(h);
+  return ok;
+}
+
 // Open the real screen-management window with demo data and capture it.
 static bool saveScreenScreenshot(const std::wstring& file) {
   registerScreenDlgClass();
   ScreenDlgState st = demoScreenState();
   g_sdlg = &st;
   HWND dlg = CreateWindowExW(0, L"AdouPlayScreenMgmt", L"屏幕管理",
-      WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 1180, 720, g_main,
+      WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 1400, 860, g_main,
       nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!dlg) { g_sdlg = nullptr; return false; }
   UpdateWindow(dlg);
@@ -5273,7 +5995,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
     std::wstring out = exeDir() + L"\\screenshot.bmp";
     bool ok = saveBmp(g_main, out);
-    ok = saveScreenScreenshot(exeDir() + L"\\screenshot-screen.bmp") && ok;
+    // screen-management capture goes next to the package (stage/),
+    // never inside the zip; composite appended below main shot
+    std::wstring screenBmp = exeDir() + L"\\..\\screenshot-screen.bmp";
+    ok = saveScreenScreenshot(screenBmp) && ok;
+    ok = combineBmpVertical(out, screenBmp, out) && ok;
     DestroyWindow(g_main);
     Gdiplus::GdiplusShutdown(gdiToken);
     return ok ? 0 : 2;
