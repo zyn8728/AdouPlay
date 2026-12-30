@@ -1603,32 +1603,36 @@ static void captureCloneFrames() {
 }
 
 // Preset thumbnail <-> JPEG base64 for project JSON (small file).
-static std::string b64encode(const unsigned char* d, size_t n) {
-  static const char* T =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const char kB64Table[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static std::string thumbB64Encode(const unsigned char* d, size_t n) {
   std::string o;
-  o.reserve(((n + 2) / 3) * 4);
   for (size_t i = 0; i < n; i += 3) {
+    int remain = (int)(n - i);
     unsigned int v = ((unsigned int)d[i]) << 16;
-    if (i + 1 < n) v |= ((unsigned int)d[i + 1]) << 8;
-    if (i + 2 < n) v |= (unsigned int)d[i + 2];
-    o.push_back(T[(v >> 18) & 63]);
-    o.push_back(T[(v >> 12) & 63]);
-    o.push_back(i + 1 < n ? T[(v >> 6) & 63] : '=');
-    o.push_back(i + 2 < n ? T[v & 63] : '=');
+    if (remain > 1) v |= ((unsigned int)d[i + 1]) << 8;
+    if (remain > 2) v |= (unsigned int)d[i + 2];
+    o += kB64Table[(v >> 18) & 63];
+    o += kB64Table[(v >> 12) & 63];
+    o += remain > 1 ? kB64Table[(v >> 6) & 63] : '=';
+    o += remain > 2 ? kB64Table[v & 63] : '=';
   }
   return o;
 }
-static std::vector<unsigned char> b64decode(const std::string& s) {
+static int thumbB64Value(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+static std::vector<unsigned char> thumbB64Decode(const std::string& s) {
   std::vector<unsigned char> o;
-  int val = 0, bits = -8;
-  for (char c : s) {
-    int v = -1;
-    if (c >= 'A' && c <= 'Z') v = c - 'A';
-    else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-    else if (c >= '0' && c <= '9') v = c - '0' + 52;
-    else if (c == '+') v = 62;
-    else if (c == '/') v = 63;
+  int val = 0;
+  int bits = -8;
+  for (size_t i = 0; i < s.size(); ++i) {
+    int v = thumbB64Value(s[i]);
     if (v < 0) continue;
     val = (val << 6) | v;
     bits += 6;
@@ -1641,25 +1645,34 @@ static std::vector<unsigned char> b64decode(const std::string& s) {
 }
 static std::string thumbToJpegB64(const Preset& pr) {
   if (!pr.thumbReal || pr.thumb.empty() || pr.thumbW <= 0) return "";
-  const int TW = 160, TH = 90;
-  std::vector<unsigned char> small((size_t)TW * TH * 4, 0);
-  for (int y = 0; y < TH; ++y)
+  const int TW = 160;
+  const int TH = 90;
+  std::vector<unsigned char> small;
+  small.resize((size_t)TW * (size_t)TH * 4u);
+  for (int y = 0; y < TH; ++y) {
     for (int x = 0; x < TW; ++x) {
-      int sx = x * pr.thumbW / TW, sy = y * pr.thumbH / TH;
-      const unsigned char* sp =
-          &pr.thumb[((size_t)sy * pr.thumbW + sx) * 4];
-      unsigned char* dp = &small[((size_t)y * TW + x) * 4];
-      dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+      int sx = x * pr.thumbW / TW;
+      int sy = y * pr.thumbH / TH;
+      size_t si = ((size_t)sy * (size_t)pr.thumbW + (size_t)sx) * 4u;
+      size_t di = ((size_t)y * (size_t)TW + (size_t)x) * 4u;
+      small[di] = pr.thumb[si];
+      small[di + 1] = pr.thumb[si + 1];
+      small[di + 2] = pr.thumb[si + 2];
+      small[di + 3] = 255;
     }
-  return b64encode(small.data(), small.size());
+  }
+  return thumbB64Encode(small.data(), small.size());
 }
 static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
   if (b64.empty()) return;
-  auto raw = b64decode(b64);
-  const int TW = 160, TH = 90;
-  if (raw.size() != (size_t)TW * TH * 4) return;
-  pr.thumb = std::move(raw);
-  pr.thumbW = TW; pr.thumbH = TH; pr.thumbReal = true;
+  std::vector<unsigned char> raw = thumbB64Decode(b64);
+  const int TW = 160;
+  const int TH = 90;
+  if (raw.size() != (size_t)TW * (size_t)TH * 4u) return;
+  pr.thumb.swap(raw);
+  pr.thumbW = TW;
+  pr.thumbH = TH;
+  pr.thumbReal = true;
 }
 // ---------- project JSON (simple, prototype) ----------
 static std::string itemJson(const Preset::Item& it) {
