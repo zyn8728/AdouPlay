@@ -1192,6 +1192,7 @@ static void refreshOutputMirror() {
             (g_realtime ? "1" : "0") + " thumbs=" +
             std::to_string(g_thumbs.size()));
 }
+static int darkBox(const wchar_t* title, const std::wstring& msg, int mode);
 static void setOutput(bool on, bool manual) {
   if (on == g_outputOn) { if (manual && on) g_outputUserClosed = false; return; }
   if (on) {
@@ -1203,10 +1204,9 @@ static void setOutput(bool on, bool manual) {
                 L"。接上扩展屏后拖素材会自动输出");
       logOutput("open output refused: no extended monitor");
       if (manual)
-        MessageBoxW(g_main,
-            (L"没有检测到扩展显示器。\n" + displayInfoText() +
-             L"\n接上扩展屏（Win+P 选扩展）后再打开输出。").c_str(),
-            L"AdouPlay 输出", MB_OK | MB_ICONWARNING);
+        darkBox(L"AdouPlay 输出",
+            L"没有检测到扩展显示器。\n" + displayInfoText() +
+            L"\n接上扩展屏（Win+P 选扩展）后再打开输出。", 0);
       return;
     }
     initScreenModel();
@@ -1226,10 +1226,9 @@ static void setOutput(bool on, bool manual) {
       setStatus(L"屏幕块没有叠在显示器上，不输出（去屏幕管理把块拖到显示器上）");
       logOutput("open output refused: screen block overlaps no display");
       if (manual)
-        MessageBoxW(g_main,
+        darkBox(L"AdouPlay 输出",
             L"屏幕块没有叠在任何显示器上，所以不输出。\n"
-            L"去屏幕管理把屏幕块拖到显示器上再打开输出。",
-            L"AdouPlay 输出", MB_OK | MB_ICONWARNING);
+            L"去屏幕管理把屏幕块拖到显示器上再打开输出。", 0);
       return;
     }
     g_outputTarget = mappedTarget;
@@ -1243,8 +1242,8 @@ static void setOutput(bool on, bool manual) {
       DWORD err = GetLastError();
       logOutput("output window create FAILED err=" + std::to_string(err));
       setStatus(L"输出窗口创建失败，错误码 " + std::to_wstring(err));
-      MessageBoxW(g_main, L"输出窗口创建失败，详情见软件目录 output.log",
-                  L"AdouPlay 输出", MB_OK | MB_ICONERROR);
+      darkBox(L"AdouPlay 输出",
+              L"输出窗口创建失败，详情见软件目录 output.log", 0);
       return;
     }
     ShowWindow(g_output, SW_SHOWNOACTIVATE);
@@ -4237,54 +4236,98 @@ static void lockScreen() {
     g_locked = true;
   }
 }
-// simple text prompt dialog (native EDIT + OK/Cancel)
-struct PromptState { std::wstring result; bool done = false, ok = false; };
+// Dark dialogs (Zhang 2026-12-30: white system popups clash with
+// the dark UI). Input prompts and confirmations share one style:
+// dark panel, orange primary button, UI font size follows setting.
+struct PromptState {
+  std::wstring result, title, msg;
+  bool done = false, ok = false;
+  int answer = IDCANCEL;
+};
+static void drawDarkButton(HDC dc, RECT r, const wchar_t* text,
+                           bool primary, bool pressed) {
+  roundRect(dc, r, 8, primary ? kOrange : kPanel2,
+            primary ? kOrange : kFrame, 1);
+  if (pressed) frameRect(dc, r, kText, 1);
+  drawText(dc, text, r, primary ? RGB(20, 20, 20) : kText, 14,
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE, primary);
+}
 static LRESULT CALLBACK promptProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto* st = (PromptState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+  if (msg == WM_PAINT && st) {
+    PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
+    RECT c; GetClientRect(hwnd, &c);
+    fillRect(dc, c, kPanel);
+    frameRect(dc, c, kFrame, 1);
+    drawText(dc, st->title, {18, 12, c.right - 18, 40}, kText, 15,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    if (!st->msg.empty())
+      drawText(dc, st->msg, {18, 44, c.right - 18, c.bottom - 64}, kMuted,
+               14, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    EndPaint(hwnd, &ps);
+    return 0;
+  }
+  if (msg == WM_CTLCOLOREDIT) {
+    HDC dc = (HDC)wp;
+    SetTextColor(dc, kText);
+    SetBkColor(dc, RGB(44, 44, 46));
+    static HBRUSH br = CreateSolidBrush(RGB(44, 44, 46));
+    return (LRESULT)br;
+  }
+  if (msg == WM_DRAWITEM) {
+    auto* di = (DRAWITEMSTRUCT*)lp;
+    wchar_t buf[64] = L"";
+    GetWindowTextW(di->hwndItem, buf, 64);
+    drawDarkButton(di->hDC, di->rcItem, buf, di->CtlID == IDOK ||
+                   di->CtlID == IDYES, (di->itemState & ODS_SELECTED) != 0);
+    return TRUE;
+  }
   if (msg == WM_COMMAND && st) {
-    if (LOWORD(wp) == IDOK) {
+    int id = LOWORD(wp);
+    if (id == IDOK || id == IDYES || id == IDNO || id == IDCANCEL) {
       wchar_t buf[512] = L"";
-      GetDlgItemTextW(hwnd, 100, buf, 512);
-      st->result = buf; st->ok = true; st->done = true;
+      if (GetDlgItem(hwnd, 100)) GetDlgItemTextW(hwnd, 100, buf, 512);
+      st->result = buf;
+      st->ok = id == IDOK;
+      st->answer = id;
+      st->done = true;
       DestroyWindow(hwnd);
-    } else if (LOWORD(wp) == IDCANCEL) {
-      st->done = true; DestroyWindow(hwnd);
     }
     return 0;
   }
   if (msg == WM_CLOSE && st) { st->done = true; DestroyWindow(hwnd); return 0; }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
-static std::wstring promptText(const wchar_t* title,
-                               const std::wstring& initial) {
+static HWND makeDarkDialog(PromptState& st, int w, int h) {
   static bool registered = false;
   if (!registered) {
     WNDCLASSW wc{}; wc.lpfnWndProc = promptProc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"AdouPlayPrompt";
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassW(&wc);
     registered = true;
   }
-  PromptState st;
   RECT rc; GetWindowRect(g_main, &rc);
-  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AdouPlayPrompt", title,
-      WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-      rc.left + 300, rc.top + 200, 420, 150, g_main, nullptr,
+  int sc = g_uiFontPct;
+  w = w * sc / 100; h = h * sc / 100;
+  HWND dlg = CreateWindowExW(WS_EX_TOOLWINDOW, L"AdouPlayPrompt",
+      st.title.c_str(), WS_POPUP | WS_VISIBLE,
+      rc.left + ((rc.right - rc.left) - w) / 2,
+      rc.top + ((rc.bottom - rc.top) - h) / 2, w, h, g_main, nullptr,
       GetModuleHandleW(nullptr), nullptr);
-  if (!dlg) return initial;
-  SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
-  HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial.c_str(),
-      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 16, 16, 388, 30, dlg,
-      (HMENU)100, GetModuleHandleW(nullptr), nullptr);
-  CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-      220, 64, 84, 32, dlg, (HMENU)IDOK, GetModuleHandleW(nullptr), nullptr);
-  CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
-      320, 64, 84, 32, dlg, (HMENU)IDCANCEL, GetModuleHandleW(nullptr),
-      nullptr);
-  SetFocus(edit);
-  SendMessageW(edit, EM_SETSEL, 0, -1);
+  if (dlg) SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
+  return dlg;
+}
+static HWND darkButton(HWND dlg, const wchar_t* text, int id, int x, int y) {
+  int sc = g_uiFontPct;
+  HWND b = CreateWindowW(L"BUTTON", text,
+      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, x * sc / 100, y * sc / 100,
+      84 * sc / 100, 34 * sc / 100, dlg, (HMENU)(INT_PTR)id,
+      GetModuleHandleW(nullptr), nullptr);
+  return b;
+}
+static void runDarkDialog(HWND dlg, PromptState& st) {
   EnableWindow(g_main, FALSE);
   MSG m;
   while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -4294,6 +4337,40 @@ static std::wstring promptText(const wchar_t* title,
   }
   EnableWindow(g_main, TRUE);
   SetForegroundWindow(g_main);
+}
+// mode: 0 = OK only, 1 = Yes/No, 2 = Yes/No/Cancel
+static int darkBox(const wchar_t* title, const std::wstring& msg, int mode) {
+  PromptState st; st.title = title; st.msg = msg;
+  HWND dlg = makeDarkDialog(st, 440, 190);
+  if (!dlg) return IDCANCEL;
+  if (mode == 0) darkButton(dlg, L"确定", IDOK, 338, 138);
+  else if (mode == 1) {
+    darkButton(dlg, L"是", IDYES, 242, 138);
+    darkButton(dlg, L"否", IDNO, 338, 138);
+  } else {
+    darkButton(dlg, L"保存", IDYES, 146, 138);
+    darkButton(dlg, L"不保存", IDNO, 242, 138);
+    darkButton(dlg, L"取消", IDCANCEL, 338, 138);
+  }
+  runDarkDialog(dlg, st);
+  return st.answer;
+}
+static std::wstring promptText(const wchar_t* title,
+                               const std::wstring& initial) {
+  PromptState st; st.title = title;
+  HWND dlg = makeDarkDialog(st, 440, 170);
+  if (!dlg) return initial;
+  int sc = g_uiFontPct;
+  HWND edit = CreateWindowExW(0, L"EDIT", initial.c_str(),
+      WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 18 * sc / 100, 52 * sc / 100,
+      404 * sc / 100, 36 * sc / 100, dlg, (HMENU)100,
+      GetModuleHandleW(nullptr), nullptr);
+  SendMessageW(edit, WM_SETFONT, (WPARAM)font(15), TRUE);
+  darkButton(dlg, L"确定", IDOK, 242, 116);
+  darkButton(dlg, L"取消", IDCANCEL, 338, 116);
+  SetFocus(edit);
+  SendMessageW(edit, EM_SETSEL, 0, -1);
+  runDarkDialog(dlg, st);
   return st.ok ? st.result : initial;
 }
 static void addWidgetAt(int type, double lx, double ly, bool hasPoint) {
@@ -4570,8 +4647,7 @@ static void canvasRightClick(POINT pt) {
       case 4: deleteLayerAt(hit); break;
       case 5:
         if (g_layers.size() > 1 &&
-            MessageBoxW(g_main, L"删除画布上所有图层？", L"AdouPlay",
-                        MB_YESNO | MB_ICONQUESTION) != IDYES)
+            darkBox(L"AdouPlay", L"删除画布上所有图层？", 1) != IDYES)
           break;
         clearLayers();
         g_dirty = true;
@@ -4666,9 +4742,8 @@ static void presetRightClick(int idx, POINT pt) {
     g_bindShortcut = true;
     setStatus(L"按一个键绑定快捷键（Delete 清除，Esc 取消）");
   } else if (cmd == 4) {
-    if (MessageBoxW(g_main,
-                    (L"删除预案「" + g_presets[idx].name + L"」？").c_str(),
-                    L"AdouPlay", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (darkBox(L"AdouPlay",
+                L"删除预案「" + g_presets[idx].name + L"」？", 1) != IDYES)
       return;
     g_presets.erase(g_presets.begin() + idx);
     if (g_playingPreset == idx) g_playingPreset = -1;
@@ -4706,10 +4781,9 @@ static void groupRightClick(int gi, POINT pt) {
     g_groups.push_back(L"分组 " + std::to_wstring(g_groups.size() + 1));
     g_currentGroup = (int)g_groups.size() - 1;
   } else if (cmd == 3 && g_groups.size() > 1) {
-    if (MessageBoxW(g_main,
-                    (L"删除分组「" + g_groups[gi] +
-                     L"」和组内所有预案？").c_str(),
-                    L"AdouPlay", MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (darkBox(L"AdouPlay",
+                L"删除分组「" + g_groups[gi] + L"」和组内所有预案？",
+                1) != IDYES)
       return;
     for (int i = (int)g_presets.size() - 1; i >= 0; --i)
       if (g_presets[i].group == gi) {
@@ -5376,9 +5450,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE:
       if (g_dirty) {
-        int r = MessageBoxW(hwnd, L"有未保存的修改，保存工程吗？",
-                            L"AdouPlay",
-                            MB_YESNOCANCEL | MB_ICONQUESTION);
+        int r = darkBox(L"AdouPlay", L"有未保存的修改，保存工程吗？", 2);
         if (r == IDCANCEL) return 0;
         if (r == IDYES) {
           onButton(3);
@@ -6927,6 +6999,8 @@ static int runSelftest() {
               adou::gif::effectiveDwellSec(false, 0, 5) == 5,
           "gif freeze last frame, dwell by gif duration");
   }
+  check(g_uiFontPct >= 85 && g_uiFontPct <= 130,
+        "dark dialogs follow ui font size");
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
   if (g_selftestLog) {
     std::fclose(g_selftestLog);
