@@ -1212,8 +1212,12 @@ static FILE* g_selftestLog = nullptr;
 static void logLine(const std::string& s) {
   std::printf("%s\n", s.c_str());
   // Temporary CI diagnostic: workflow-command annotations are readable
-  // via the public API, step logs are not. Remove once selftest passes.
-  std::printf("::warning title=selftest::%s\n", s.c_str());
+  // via the public API, step logs are not (GitHub caps them at 10 per
+  // step, so only stage/failure lines). Remove once selftest passes.
+  if (s.rfind("stage:", 0) == 0 || s.find("WATCHDOG") != std::string::npos ||
+      s.find("FAIL") != std::string::npos ||
+      s.find("SELFTEST") != std::string::npos)
+    std::printf("::warning title=selftest::%s\n", s.c_str());
   std::fflush(stdout);
   if (g_selftestLog) {
     std::fprintf(g_selftestLog, "%s\n", s.c_str());
@@ -1318,10 +1322,11 @@ static int runSelftest() {
       }
     }
     check(started, "mpv IPC pipe connects");
+    logLine("stage: mpv queried");
     check(queried, "mpv IPC get_property sent");
     logLine("stage: mpv stop");
     mpv.stop();
-    logLine("mpv stop: ok");
+    logLine("stage: mpv stopped");
     if (dummy) DestroyWindow(dummy);
   }
   auto mons = enumMonitors();
