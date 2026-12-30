@@ -8,6 +8,8 @@ project(AdouPlayNativeUi CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+add_custom_target(diag_echo ALL
+  COMMAND ${CMAKE_COMMAND} -E echo "::error::diag-echo-test")
 add_executable(AdouPlay WIN32 src/main.cpp src/thumb_codec.cpp src/rot_output.cpp)
 # C++/WinRT projection headers live in the SDK cppwinrt folder;
 # CMake-generated VS projects do not always add it to the include path.
