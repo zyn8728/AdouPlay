@@ -23,6 +23,7 @@ add_test(NAME geometry COMMAND test_geometry)
 # as CI annotations. Remove once Build is green.
 if(MSVC)
   add_custom_target(diag_compile ALL
+    COMMAND ${CMAKE_COMMAND} -E echo "::error::diag-annotation-test"
     COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/scripts/diag.py)
 endif()
 if(MSVC)
