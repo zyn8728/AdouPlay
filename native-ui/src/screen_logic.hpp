@@ -147,12 +147,25 @@ inline double rotExtent(double rotationDeg) {
 }
 inline RotUv rotatedSrcUv(double qx, double qy, double rotationDeg) {
   double a = rotationDeg * 3.141592653589793 / 180.0;
-  double c = std::cos(a), s = std::sin(a), e = rotExtent(rotationDeg);
+  double c = std::cos(a), s = std::sin(a);
+  // Snap cardinal angles exact: cos/sin of 90/180/270 leave ~1e-16
+  // residue that can push edge points just outside [-.5,.5] under
+  // some compilers' constant folding (CI selftest failure).
+  auto snap = [](double v) {
+    if (std::abs(v) < 1e-9) return 0.0;
+    if (std::abs(v - 1) < 1e-9) return 1.0;
+    if (std::abs(v + 1) < 1e-9) return -1.0;
+    return v;
+  };
+  c = snap(c); s = snap(s);
+  double e = std::abs(c) + std::abs(s);
   double x = qx * e, y = qy * e;
   // inverse of clockwise R: p = (c*x + s*y, -s*x + c*y)
   double px = c * x + s * y, py = -s * x + c * y;
+  const double eps = 1e-9;
   RotUv r{px + 0.5, py + 0.5,
-          px >= -0.5 && px <= 0.5 && py >= -0.5 && py <= 0.5};
+          px >= -0.5 - eps && px <= 0.5 + eps && py >= -0.5 - eps &&
+              py <= 0.5 + eps};
   return r;
 }
 inline bool rotationActive(double rotationDeg) {

@@ -7184,8 +7184,15 @@ static int runSelftest() {
             "stage view contains overflow material");
       auto uv180 = adou::scr::rotatedSrcUv(-0.5, -0.5, 180);
       auto uv90 = adou::scr::rotatedSrcUv(0.5, 0, 90);
+      char rotBuf[160];
+      std::snprintf(rotBuf, sizeof rotBuf,
+                    "rot uv180=%.6f,%.6f in=%d uv90=%.6f,%.6f in=%d",
+                    uv180.u, uv180.v, (int)uv180.inside, uv90.u, uv90.v,
+                    (int)uv90.inside);
+      logLine(rotBuf);
       check(uv180.u > 0.99 && uv180.v > 0.99 && uv180.inside &&
-                uv90.u > 0.49 && uv90.u < 0.51 && uv90.v < 0.01,
+                uv90.u > 0.49 && uv90.u < 0.51 && uv90.v < 0.01 &&
+                uv90.inside,
             "rotated output 180 upside down, 90 clockwise");
       check(adou::sync::switchState(2, 1, 0, 0.5, 3.0) ==
                 adou::sync::SwitchState::HoldOld &&
