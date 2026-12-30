@@ -1622,57 +1622,26 @@ static std::vector<unsigned char> b64decode(const std::string& s) {
   return o;
 }
 static std::string thumbToJpegB64(const Preset& pr) {
-  if (!pr.thumbReal || pr.thumb.empty()) return "";
-  Gdiplus::Bitmap bmp(pr.thumbW, pr.thumbH, pr.thumbW * 4,
-                      PixelFormat32bppARGB,
-                      (BYTE*)pr.thumb.data());
-  CLSID clsid{};
-  UINT num = 0, size = 0;
-  Gdiplus::GetImageEncodersSize(&num, &size);
-  std::vector<char> buf(size);
-  auto* info = (Gdiplus::ImageCodecInfo*)buf.data();
-  Gdiplus::GetImageEncoders(num, size, info);
-  for (UINT i = 0; i < num; ++i)
-    if (wcscmp(info[i].MimeType, L"image/jpeg") == 0) clsid = info[i].Clsid;
-  IStream* stream = nullptr;
-  if (CreateStreamOnHGlobal(nullptr, TRUE, &stream) != S_OK) return "";
-  std::string out;
-  if (bmp.Save(stream, &clsid, nullptr) == Gdiplus::Ok) {
-    HGLOBAL hg = nullptr;
-    GetHGlobalFromStream(stream, &hg);
-    SIZE_T n = GlobalSize(hg);
-    auto* d = (unsigned char*)GlobalLock(hg);
-    if (d) { out = b64encode(d, n); GlobalUnlock(hg); }
-  }
-  stream->Release();
-  return out;
+  if (!pr.thumbReal || pr.thumb.empty() || pr.thumbW <= 0) return "";
+  const int TW = 160, TH = 90;
+  std::vector<unsigned char> small((size_t)TW * TH * 4, 0);
+  for (int y = 0; y < TH; ++y)
+    for (int x = 0; x < TW; ++x) {
+      int sx = x * pr.thumbW / TW, sy = y * pr.thumbH / TH;
+      const unsigned char* sp =
+          &pr.thumb[((size_t)sy * pr.thumbW + sx) * 4];
+      unsigned char* dp = &small[((size_t)y * TW + x) * 4];
+      dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+    }
+  return b64encode(small.data(), small.size());
 }
 static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
   if (b64.empty()) return;
-  auto jpg = b64decode(b64);
-  if (jpg.empty()) return;
-  HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, jpg.size());
-  if (!hg) return;
-  memcpy(GlobalLock(hg), jpg.data(), jpg.size());
-  GlobalUnlock(hg);
-  IStream* stream = nullptr;
-  if (CreateStreamOnHGlobal(hg, TRUE, &stream) != S_OK) return;
-  Gdiplus::Bitmap bmp(stream);
-  if (bmp.GetLastStatus() == Gdiplus::Ok) {
-    int w = (int)bmp.GetWidth(), h = (int)bmp.GetHeight();
-    Gdiplus::BitmapData bd{};
-    Gdiplus::Rect rc(0, 0, w, h);
-    if (bmp.LockBits(&rc, Gdiplus::ImageLockModeRead,
-                     PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
-      pr.thumb.assign((size_t)w * h * 4, 0);
-      for (int y = 0; y < h; ++y)
-        memcpy(&pr.thumb[(size_t)y * w * 4],
-               (char*)bd.Scan0 + (size_t)y * bd.Stride, w * 4);
-      bmp.UnlockBits(&bd);
-      pr.thumbW = w; pr.thumbH = h; pr.thumbReal = true;
-    }
-  }
-  stream->Release();
+  auto raw = b64decode(b64);
+  const int TW = 160, TH = 90;
+  if (raw.size() != (size_t)TW * TH * 4) return;  // old/foreign: skip
+  pr.thumb = std::move(raw);
+  pr.thumbW = TW; pr.thumbH = TH; pr.thumbReal = true;
 }
 
 // ---------- project JSON (simple, prototype) ----------
@@ -5309,11 +5278,29 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
       return 1;
     case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+      // click elsewhere commits + unfocuses any numeric edit
+      // (Zhang: orange frame stayed after clicking away); clicking
+      // the same field re-enters editing right after.
+      if (!g_editId.empty()) {
+        if (!g_editBuf.empty() && g_editBuf != L"-")
+          applyFieldNumber(g_editId,
+                           std::atof(toUtf8(g_editBuf).c_str()));
+        g_editId.clear(); g_editSelectAll = false;
+      }
       SetFocus(hwnd);
-      mainMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, false);
+      mainMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)},
+                    msg == WM_LBUTTONDBLCLK);
       return 0;
-    case WM_LBUTTONDBLCLK:
-      mainMouseDown({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
+    }
+    case WM_KILLFOCUS:
+      if (!g_editId.empty()) {
+        if (!g_editBuf.empty() && g_editBuf != L"-")
+          applyFieldNumber(g_editId,
+                           std::atof(toUtf8(g_editBuf).c_str()));
+        g_editId.clear(); g_editSelectAll = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
       return 0;
     case WM_MOUSEMOVE: {
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -6497,6 +6484,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       }
       return 0;
     case WM_LBUTTONDOWN: {
+      sdlgCommitEdit(st);  // click elsewhere commits + unfocuses
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       RECT c; GetClientRect(hwnd, &c);
       SdlgLayout L = sdlgLayout(hwnd);
