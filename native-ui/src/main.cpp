@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
@@ -424,7 +425,11 @@ static std::wstring g_editBuf;
 static int g_paramScroll = 0;
 static int g_paramContentH = 0;   // for scrollbar thumb
 static int g_presetScroll = 0;
-static int g_presetSlotW = 208;   // 调整大小 80..600, persisted in project
+static int g_presetSlotW = 208;
+static bool g_blackout = false;
+static void logOp(const std::wstring& msg);
+static int g_fadeMs = 500, g_fadeTarget = -1;
+static int g_rightWAdj = 0, g_presetHAdj = 0;  // splitter drags   // 调整大小 80..600, persisted in project
 static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
 static double g_canvasZoom = 1.0, g_canvasPanX = 0, g_canvasPanY = 0;
 static bool g_handTool = false;
@@ -557,11 +562,11 @@ static Layout layoutOf(HWND hwnd) {
   int W = c.right, H = c.bottom;
   L.top = {0, 0, W, 36};
   L.status = {0, H - 24, W, H};
-  int presetH = std::max(230, std::min(300, (int)(H * 0.30)));
+  int presetH = std::max(160, std::min(420, (int)(H * 0.30) + g_presetHAdj));
   L.presets = {0, H - 24 - presetH, W, H - 24};
   L.presetSlots = {0, L.presets.top + 30, W, L.presets.bottom};
   int midY = 36, midH = L.presets.top - midY;
-  int rightW = std::max(420, std::min(480, (int)(W * 0.29)));
+  int rightW = std::max(360, std::min(640, (int)(W * 0.29) + g_rightWAdj));
   int leftW = W - rightW - 16;
   L.canvas = {8, midY + 6, 8 + leftW, midY + midH - 6};
   int rows = std::min(videoLayerCount(), 4);
@@ -841,6 +846,8 @@ static void playPreset(int idx) {
   g_paused = false;
   g_volume = g_presets[idx].volume;
   loadItems(g_presets[idx].items);
+  if (g_fadeMs > 0) { g_fadeTarget = g_volume; g_volume = 0; }
+  logOp(L"播出预案：" + g_presets[idx].name);
   setStatus(L"播出预案：" + g_presets[idx].name);
 }
 static LRESULT CALLBACK outputProc(HWND, UINT, WPARAM, LPARAM);
@@ -971,18 +978,18 @@ static void updateThumbs() {
       if (g_output) GetClientRect(g_output, &dest);
       Rect sr;
       if (screenStageRectFwd(0, sr)) src = stageMapRect(sr);
-      vis = g_outputOn && g_output;
+      vis = g_outputOn && g_output && !g_blackout;
     } else if (t.kind == 4) {  // screens 2..n, own window each
       Rect sr;
       if (t.layerId - 1 < (int)g_extraOutputs.size() &&
           g_extraOutputs[t.layerId - 1])
         GetClientRect(g_extraOutputs[t.layerId - 1], &dest);
       if (screenStageRectFwd(t.layerId, sr)) src = stageMapRect(sr);
-      vis = g_outputOn && dest.right > dest.left;
+      vis = g_outputOn && !g_blackout && dest.right > dest.left;
     } else if (t.kind == 3) {  // clone on extended screen
       Layer* l = layerByIdFwd(t.layerId);
       Layer* shown = l ? layerByIdFwd(l->cloneOfId) : nullptr;
-      if (!l || !shown || !g_output) vis = false;
+      if (!l || !shown || !g_output || g_blackout) vis = false;
       else {
         src = stageMapRect(shown->rect);
         dest = outputMapRect(l->rect);
@@ -1372,7 +1379,7 @@ static Preset::Item layerToItem(Layer* l, int cloneOf) {
   for (int k = 0; k < 17; ++k) it.adj[k] = l->adj[k];
   return it;
 }
-static bool saveProject(const std::wstring& file) {
+static std::string projectJson() {
   std::string s = "{\n\"app\":\"AdouPlay-native-ui\",\"version\":2,\n";
   s += "\"groups\":[";
   for (size_t i = 0; i < g_groups.size(); ++i) {
@@ -1408,6 +1415,10 @@ static bool saveProject(const std::wstring& file) {
     s += "\n]}";
   }
   s += "\n]}\n";
+  return s;
+}
+static bool saveProject(const std::wstring& file) {
+  std::string s = projectJson();
   HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr,
                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
@@ -1484,32 +1495,14 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
   if (it.rect.height <= 0) it.rect.height = 540;
   return true;
 }
-static bool openProject(const std::wstring& file) {
+static bool parseProject(const std::string& s) {
   {
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-      DWORD sz = GetFileSize(h, nullptr);
-      std::string buf(sz, '\0');
-      DWORD got = 0;
-      ReadFile(h, buf.data(), sz, &got, nullptr);
-      CloseHandle(h);
-      size_t pos = buf.find("\"presetSlotW\":");
-      if (pos != std::string::npos) {
-        int v = std::atoi(buf.c_str() + pos + 14);
-        if (v >= 80 && v <= 600) g_presetSlotW = v;
-      }
+    size_t pos = s.find("\"presetSlotW\":");
+    if (pos != std::string::npos) {
+      int v = std::atoi(s.c_str() + pos + 14);
+      if (v >= 80 && v <= 600) g_presetSlotW = v;
     }
   }
-  HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return false;
-  DWORD size = GetFileSize(h, nullptr);
-  std::string s(size, '\0');
-  DWORD got = 0;
-  ReadFile(h, s.data(), size, &got, nullptr);
-  CloseHandle(h);
   loadScreenModelLines(s);
   std::vector<Preset::Item> layers;
   std::vector<Preset> presets;
@@ -1563,6 +1556,49 @@ static bool openProject(const std::wstring& file) {
   g_playingPreset = -1;
   loadItems(layers);
   return true;
+}
+static bool openProject(const std::wstring& file) {
+  HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD size = GetFileSize(h, nullptr);
+  std::string s(size, '\0');
+  DWORD got = 0;
+  ReadFile(h, s.data(), size, &got, nullptr);
+  CloseHandle(h);
+  return parseProject(s);
+}
+// Ctrl+Z/Y: project-JSON snapshot stacks, captured by timer diff
+static std::vector<std::string> g_undoStack, g_redoStack;
+static std::string g_lastJson;
+static void undoRedo(bool redo) {
+  auto& from = redo ? g_redoStack : g_undoStack;
+  auto& to = redo ? g_undoStack : g_redoStack;
+  if (from.empty()) { setStatus(redo ? L"没有可重做的" : L"没有可撤销的"); return; }
+  to.push_back(projectJson());
+  std::string s = from.back(); from.pop_back();
+  parseProject(s);
+  g_lastJson = projectJson();
+  g_dirty = true;
+  if (g_realtime) refreshOutputMirror();
+  setStatus(redo ? L"已重做" : L"已撤销");
+  InvalidateRect(g_main, nullptr, FALSE);
+}
+static void logOp(const std::wstring& msg) {
+  if (g_screenshotMode) return;
+  SYSTEMTIME st; GetLocalTime(&st);
+  wchar_t buf[64];
+  std::swprintf(buf, 64, L"%04d-%02d-%02d %02d:%02d:%02d ",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                st.wSecond);
+  std::wstring line = std::wstring(buf) + msg + L"\r\n";
+  HANDLE h = CreateFileW((exeDir() + L"\\adouplay.log").c_str(),
+      FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  std::string u = toUtf8(line);
+  DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr);
+  CloseHandle(h);
 }
 
 // ---------- painting ----------
@@ -3049,7 +3085,13 @@ static void onButton(int id, POINT pt = {0, 0}) {
     case 11: {  // 设置 (direct, no second-level page)
       int cmd = popupMenuAt(
           {{201, std::wstring(g_multiAudio ? L"✓ " : L"") + L"允许多路声音"},
+           {204, std::wstring(g_blackout ? L"✓ " : L"") + L"黑屏（大屏黑、回看保留）"},
+           {205, L"预案淡入：" + (g_fadeMs ? std::to_wstring(g_fadeMs) + L"ms" : std::wstring(L"关")) + L"（点选切换）"},
            {202, L"亮度/对比度复原"},
+           {0, L""},
+           {206, L"导出操作日志…"},
+           {207, L"批量重链缺失素材…"},
+           {208, L"立即备份工程"},
            {0, L""},
            {203, L"关于 AdouPlay 原生版"}},
           pt);
@@ -3061,6 +3103,61 @@ static void onButton(int id, POINT pt = {0, 0}) {
       } else if (cmd == 202) {
         g_brightness = g_contrast = 0;
         applyBrightnessContrast();
+      } else if (cmd == 204) {
+        g_blackout = !g_blackout;
+        updateThumbs();
+        if (g_output) InvalidateRect(g_output, nullptr, FALSE);
+        logOp(g_blackout ? L"黑屏开" : L"黑屏关");
+        setStatus(g_blackout ? L"已黑屏（大屏黑，声音照常）" : L"已退出黑屏");
+      } else if (cmd == 205) {
+        g_fadeMs = g_fadeMs == 0 ? 300 : g_fadeMs == 300 ? 500
+                   : g_fadeMs == 500 ? 1000 : 0;
+        setStatus(g_fadeMs ? L"预案淡入 " + std::to_wstring(g_fadeMs) + L"ms"
+                           : L"预案淡入已关");
+      } else if (cmd == 206) {
+        std::wstring f = pickFile(true, L"日志\0*.log\0", L"log");
+        if (!f.empty()) {
+          CopyFileW((exeDir() + L"\\adouplay.log").c_str(), f.c_str(), FALSE);
+          setStatus(L"操作日志已导出：" + fileNameOf(f));
+        }
+      } else if (cmd == 207) {
+        // batch relink: pick a folder, match missing media by file name
+        wchar_t dir[MAX_PATH]{};
+        BROWSEINFOW bi{}; bi.hwndOwner = g_main; bi.pszDisplayName = dir;
+        bi.lpszTitle = L"选择素材所在文件夹（按文件名批量重链）";
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+        if (pidl) {
+          wchar_t path[MAX_PATH]{};
+          SHGetPathFromIDListW(pidl, path);
+          CoTaskMemFree(pidl);
+          int fixed = 0;
+          auto relink = [&](std::wstring& mp) {
+            if (GetFileAttributesW(mp.c_str()) != INVALID_FILE_ATTRIBUTES)
+              return;
+            std::wstring cand = std::wstring(path) + L"\\" + fileNameOf(mp);
+            if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+              mp = cand; ++fixed;
+            }
+          };
+          for (auto& l : g_layers) if (!l->path.empty()) relink(l->path);
+          for (auto& pr : g_presets)
+            for (auto& it : pr.items) if (!it.path.empty()) relink(it.path);
+          g_dirty = true;
+          logOp(L"批量重链修复 " + std::to_wstring(fixed) + L" 个");
+          setStatus(L"批量重链完成，修复 " + std::to_wstring(fixed) + L" 个素材");
+          InvalidateRect(g_main, nullptr, FALSE);
+        }
+      } else if (cmd == 208) {
+        CreateDirectoryW((exeDir() + L"\\backup").c_str(), nullptr);
+        SYSTEMTIME st; GetLocalTime(&st);
+        wchar_t name[64];
+        std::swprintf(name, 64, L"\\backup\\Adou%02d%02d-%02d%02d.json",
+                      st.wMonth, st.wDay, st.wHour, st.wMinute);
+        if (saveProject(exeDir() + name)) {
+          logOp(L"手动备份工程");
+          setStatus(L"已备份到 backup 文件夹");
+        } else setStatus(L"备份失败");
       } else if (cmd == 203) {
         setStatus(L"AdouPlay 原生版 · MPV 播放 · 只砍网页/PDF/PPT");
       }
@@ -3077,6 +3174,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
         g_handTool = false;
         syncLayerChildren();
       }
+      if (cmd == 301) { g_rightWAdj = 0; g_presetHAdj = 0; }
       if (cmd == 301 || cmd == 303) {
         g_presetSlotW = 208;
         g_presetScroll = 0;
@@ -3158,6 +3256,21 @@ static void dragMove(POINT pt) {
     double frac = (double)(pt.x - sx) / sliderW;
     g_presetSlotW = (int)std::round(
         80 + 520 * std::max(0.0, std::min(1.0, frac)));
+    InvalidateRect(g_main, nullptr, FALSE);
+    return;
+  }
+  if (g_drag.mode == "splitright") {
+    g_rightWAdj = std::max(-120, std::min(220,
+        g_rightWAdj + (int)(g_drag.startPt.x - pt.x)));
+    g_drag.startPt = pt;
+    syncLayerChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
+    return;
+  }
+  if (g_drag.mode == "splitpreset") {
+    g_presetHAdj = std::max(-90, std::min(160,
+        g_presetHAdj + (int)(g_drag.startPt.y - pt.y)));
+    g_drag.startPt = pt;
     InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
@@ -3427,6 +3540,14 @@ static void mainMouseDown(POINT pt, bool dbl) {
       InvalidateRect(g_main, nullptr, FALSE);
       return;
     }
+  }
+  if (!dbl && pt.x >= L.canvas.right - 2 && pt.x <= L.canvas.right + 6 &&
+      pt.y > L.canvas.top && pt.y < L.canvas.bottom) {
+    beginDrag(-1, "splitright", pt); return;
+  }
+  if (!dbl && pt.y >= L.presets.top - 4 && pt.y <= L.presets.top + 4 &&
+      pt.x > 8 && pt.x < L.presets.right - 8) {
+    beginDrag(-1, "splitpreset", pt); return;
   }
   if (!dbl && pointIn(L.params, pt) && fieldClick(pt)) return;
   // transport rows: pause btn / progress bar / volume pill per video
@@ -4261,6 +4382,31 @@ static void fireEndAction(Layer* l) {
 }
 static void timerWork() {
   captureCloneFrames();
+  {  // undo snapshot diff (1s), autosave backup (60s), preset fade
+    static int tick = 0;
+    ++tick;
+    if (g_fadeTarget >= 0) {
+      int step = std::max(1, g_fadeTarget * 250 / std::max(1, g_fadeMs));
+      int nv = std::min(g_fadeTarget, g_volume + step);
+      applyVolume(nv);
+      if (nv >= g_fadeTarget) g_fadeTarget = -1;
+    }
+    if (tick % 4 == 0 && !g_screenshotMode) {
+      std::string cur = projectJson();
+      if (g_lastJson.empty()) g_lastJson = cur;
+      else if (cur != g_lastJson) {
+        g_undoStack.push_back(g_lastJson);
+        if (g_undoStack.size() > 50) g_undoStack.erase(g_undoStack.begin());
+        g_redoStack.clear();
+        g_lastJson = cur;
+      }
+    }
+    if (tick % 240 == 0 && g_dirty && !g_screenshotMode) {
+      CreateDirectoryW((exeDir() + L"\\backup").c_str(), nullptr);
+      if (saveProject(exeDir() + L"\\backup\\autosave.json"))
+        logOp(L"自动备份");
+    }
+  }
   double now = GetTickCount64() / 1000.0;
   bool fired = false;
   for (auto& lp : g_layers) {
@@ -4732,6 +4878,8 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         syncLayerChildren(); InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (ctrl && wp == 'Z') { undoRedo(false); return 0; }
+      if (ctrl && wp == 'Y') { undoRedo(true); return 0; }
       if (ctrl && wp == 'D') { cloneSelected(); return 0; }
       if (ctrl && wp == 'C') {
         Layer* l = selLayer();
@@ -6441,6 +6589,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       g_paramScroll = 0;
       ok = combineBmpVertical(out, pt, out) && ok;
       ok = combineBmpVertical(out, pbc, out) && ok;
+      std::wstring pc = exeDir() + L"\\..\\screenshot-canvas.bmp";
+      std::wstring pp = exeDir() + L"\\..\\screenshot-presets.bmp";
+      // canvas/preset crops from the scroll-0 main shot (pt crop source
+      // was `out` before compositing; re-save a clean main frame)
+      g_paramScroll = 0;
+      std::wstring pm = exeDir() + L"\\..\\screenshot-main.bmp";
+      ok = saveBmp(g_main, pm) && ok;
+      ok = cropBmp(pm, pc, L.canvas) && ok;
+      ok = cropBmp(pm, pp, L.presets) && ok;
+      ok = combineBmpVertical(out, pc, out) && ok;
+      ok = combineBmpVertical(out, pp, out) && ok;
     }
     // screen-management capture goes next to the package (stage/),
     // never inside the zip; composite appended below main shot
