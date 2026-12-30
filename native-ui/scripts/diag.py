@@ -17,7 +17,7 @@ args = [cl, "/nologo", "/c", "/EHsc", "/std:c++17", "/utf-8",
         "/Fo" + os.path.join(os.environ.get("TEMP", "."), "diag.obj")]
 for i in incs:
     args.append("/I" + i)
-args.append(os.path.join(os.path.dirname(__file__), "..", "src", "main.cpp"))
+args.append(os.path.join(os.path.dirname(__file__), "..", "src", "rot_output.cpp"))
 r = subprocess.run(args, capture_output=True, text=True, errors="replace")
 out = r.stdout + r.stderr
 print(out[-4000:])

@@ -8,7 +8,11 @@ project(AdouPlayNativeUi CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+add_custom_target(diag_rot
+  COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/scripts/diag.py
+  COMMENT "diag rot_output compile (annotations)")
 add_executable(AdouPlay WIN32 src/main.cpp src/thumb_codec.cpp src/rot_output.cpp)
+add_dependencies(AdouPlay diag_rot)
 target_compile_definitions(AdouPlay PRIVATE UNICODE _UNICODE NOMINMAX)
 if(MSVC)
   target_compile_options(AdouPlay PRIVATE /utf-8 /W3 /bigobj /O1)
