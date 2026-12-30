@@ -536,11 +536,11 @@ static Layout layoutOf(HWND hwnd) {
   int W = c.right, H = c.bottom;
   L.top = {0, 0, W, 36};
   L.status = {0, H - 24, W, H};
-  int presetH = std::max(220, std::min(340, (int)(H * 0.36)));
+  int presetH = std::max(230, std::min(300, (int)(H * 0.30)));
   L.presets = {0, H - 24 - presetH, W, H - 24};
   L.presetSlots = {0, L.presets.top + 30, W, L.presets.bottom};
   int midY = 36, midH = L.presets.top - midY;
-  int rightW = std::max(400, std::min(520, (int)(W * 0.305)));
+  int rightW = std::max(420, std::min(480, (int)(W * 0.29)));
   int leftW = W - rightW - 16;
   L.canvas = {8, midY + 6, 8 + leftW, midY + midH - 6};
   int rows = std::min(videoLayerCount(), 4);
@@ -1954,8 +1954,8 @@ static void paintMain(HWND hwnd, HDC dc) {
              screenBtn);
   }
   // separators between top groups
-  int W = client.right;
-  (void)W;
+  for (int sx : {161, 297, 463, 589})
+    line(dc, sx, 9, sx, 27, RGB(70, 70, 76));
   // project name right of centre, before lock
   std::wstring proj = g_projectPath.empty() ? L"未命名工程"
                                             : fileNameOf(g_projectPath);
