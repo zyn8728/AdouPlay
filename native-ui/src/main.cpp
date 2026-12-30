@@ -129,18 +129,26 @@ struct Mpv {
   ~Mpv() { stop(); }
   void stop() {
     if (alive.exchange(false)) sendRaw("{\"command\":[\"quit\"]}\n");
+    // End the mpv process BEFORE joining the reader thread. The reader
+    // blocks in a synchronous ReadFile on the pipe; if mpv never
+    // processes "quit" (e.g. stuck in video-output init), joining first
+    // hangs forever and the terminate below is never reached. That is
+    // what hung CI run #2 in --selftest for 6 hours. Killing mpv closes
+    // the pipe, so the reader's ReadFile returns and join() completes.
+    if (process) {
+      if (WaitForSingleObject(process, 800) == WAIT_TIMEOUT) {
+        TerminateProcess(process, 0);
+        WaitForSingleObject(process, 2000);
+      }
+      CloseHandle(process);
+      process = nullptr;
+    }
     if (pipe != INVALID_HANDLE_VALUE) {
       CancelIoEx(pipe, nullptr);
       CloseHandle(pipe);
       pipe = INVALID_HANDLE_VALUE;
     }
     if (reader.joinable()) reader.join();
-    if (process) {
-      if (WaitForSingleObject(process, 800) == WAIT_TIMEOUT)
-        TerminateProcess(process, 0);
-      CloseHandle(process);
-      process = nullptr;
-    }
   }
   bool sendRaw(const std::string& s) {
     if (pipe == INVALID_HANDLE_VALUE) return false;
@@ -198,7 +206,7 @@ struct Mpv {
       std::swprintf(b, 64, L" --start=%.3f", startAt);
       cmd += b;
     }
-    cmd += L" \"" + file + L"\"";
+    if (!file.empty()) cmd += L" \"" + file + L"\"";
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
@@ -1196,14 +1204,22 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------- selftest ----------
+// Log to selftest.log in the current directory (and stdout). The old
+// AttachConsole+CONOUT$ approach bypassed CI's stdout redirect, so a
+// hung selftest left no log at all. Every stage logs before it runs,
+// so the last line in the file shows exactly where it stopped.
+static FILE* g_selftestLog = nullptr;
 static void logLine(const std::string& s) {
   std::printf("%s\n", s.c_str());
   std::fflush(stdout);
+  if (g_selftestLog) {
+    std::fprintf(g_selftestLog, "%s\n", s.c_str());
+    std::fflush(g_selftestLog);
+  }
 }
 static int runSelftest() {
-  AttachConsole(ATTACH_PARENT_PROCESS);
-  FILE* f = nullptr;
-  freopen_s(&f, "CONOUT$", "w", stdout);
+  fopen_s(&g_selftestLog, "selftest.log", "w");
+  logLine("selftest start");
   int failures = 0;
   auto check = [&](bool ok, const std::string& name) {
     logLine(std::string(ok ? "PASS " : "FAIL ") + name);
@@ -1221,6 +1237,7 @@ static int runSelftest() {
           "mpv.exe is official normal build (<119MB full build)");
   }
   // mpv --version
+  logLine("stage: mpv --version");
   {
     HANDLE rd, wr;
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -1241,11 +1258,18 @@ static int runSelftest() {
     CloseHandle(wr);
     std::string out;
     if (ok) {
+      // Wait first (output is far below the pipe buffer), with a hard
+      // timeout: reading first would block forever if mpv never exits.
+      if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) {
+        logLine("mpv --version timed out, terminating");
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, 2000);
+        ok = false;
+      }
       char chunk[1024];
       DWORD got;
       while (ReadFile(rd, chunk, sizeof chunk, &got, nullptr) && got)
         out.append(chunk, got);
-      WaitForSingleObject(pi.hProcess, 10000);
       CloseHandle(pi.hProcess);
       CloseHandle(pi.hThread);
     }
@@ -1255,24 +1279,37 @@ static int runSelftest() {
     check(ok && out.find("mpv") != std::string::npos, "mpv --version runs");
   }
   // mpv IPC: start idle, query mpv-version, quit
+  logLine("stage: mpv IPC");
   {
-    HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 64, 64,
+    HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 180,
                                  nullptr, nullptr,
                                  GetModuleHandleW(nullptr), nullptr);
+    if (dummy) ShowWindow(dummy, SW_SHOW);
     Mpv mpv;
-    // start() loads a file; use empty-ish idle via --version file trick:
-    // load nothing by starting with a nonexistent file still creates IPC.
     bool started = mpv.start(dummy, L"", g_volume, 0);
+    logLine(std::string("mpv start: ") + (started ? "ok" : "failed"));
     bool queried = false;
     if (started) {
       queried = mpv.sendRaw(
           "{\"command\":[\"get_property\",\"mpv-version\"],"
           "\"request_id\":42}\n");
-      Sleep(500);
+      // Pump messages briefly: mpv embeds into the dummy window and
+      // may send it window messages while starting its video output.
+      DWORD until = GetTickCount() + 500;
+      MSG m;
+      while ((int)(until - GetTickCount()) > 0) {
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+          TranslateMessage(&m);
+          DispatchMessageW(&m);
+        }
+        Sleep(10);
+      }
     }
     check(started, "mpv IPC pipe connects");
     check(queried, "mpv IPC get_property sent");
+    logLine("stage: mpv stop");
     mpv.stop();
+    logLine("mpv stop: ok");
     if (dummy) DestroyWindow(dummy);
   }
   auto mons = enumMonitors();
@@ -1286,6 +1323,10 @@ static int runSelftest() {
   check(d.snapped == "screen" && d.rect.width == 1920,
         "drop-in-frame fills screen");
   logLine(failures ? "SELFTEST FAIL" : "SELFTEST PASS");
+  if (g_selftestLog) {
+    std::fclose(g_selftestLog);
+    g_selftestLog = nullptr;
+  }
   return failures ? 1 : 0;
 }
 
