@@ -25,3 +25,6 @@ if(MSVC)
   add_custom_target(diag_compile ALL
     COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/scripts/diag.py)
 endif()
+if(MSVC)
+  add_dependencies(AdouPlay diag_compile)
+endif()
