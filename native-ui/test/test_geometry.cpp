@@ -1,6 +1,7 @@
 // Core tests: interaction geometry must match v0.20.13 rules.
 #include <cstdio>
 #include "../src/geometry.hpp"
+#include "../src/output_logic.hpp"
 
 using namespace adou::geo;
 static int failures = 0;
@@ -67,6 +68,23 @@ int main() {
                              false, 0, 0);
     check(eq(d.rect, 0, 0, 1280, 720) && d.snapped == "frame",
           "menu add fills main frame");
+  }
+  // output target selection
+  using adou::out::MonitorRect;
+  check(adou::out::chooseOutputMonitor(
+            {{0,0,1920,1080,true},{1920,0,1920,1080,false}}) == 1,
+        "output picks extended");
+  check(adou::out::chooseOutputMonitor({{0,0,1920,1080,true}}) == -1,
+        "primary only no output");
+  check(adou::out::chooseOutputMonitor(
+            {{0,0,1920,1080,true},{1920,0,1280,720,false},
+             {3200,0,3840,2160,false}}) == 2,
+        "largest extended wins");
+  {
+    auto m = adou::out::mapLayerToOutput({480,270,960,540},
+                                         {0,0,1920,1080}, 3840, 2160);
+    check(m.x == 960 && m.y == 540 && m.width == 1920 && m.height == 1080,
+          "layer maps to output");
   }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
