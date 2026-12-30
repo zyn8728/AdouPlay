@@ -1,13 +1,3 @@
-// AdouPlay native-ui prototype (Zhang approved 2026-12-29).
-// MPV + native Win32 shell. No Electron, no WebView2, no browser:
-// only system DLLs + bundled official mpv.exe.
-// Interaction rules align with v0.20.13 (see geometry.hpp):
-// drop in frame fills screen / outside lands on mouse, orange frame,
-// drag + edge resize (opposite edge fixed), edge/centre snapping with
-// guide lines, single-click preset only selects, double-click / play
-// badge plays, Space pause, progress drag seek, close output returns
-// the display to desktop (never black-cover).
-// Prototype scope only; webpage/PDF/PPT are cut by decision.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -43,17 +33,13 @@
 #include "gif_logic.hpp"
 #include "thumb_codec.hpp"
 #include "rot_output.hpp"
-
 using adou::geo::Rect;
 using adou::geo::SnapResult;
-
 static const wchar_t* kMainClass = L"AdouPlayNativeUi";
 static const wchar_t* kLayerClass = L"AdouPlayNativeLayer";
 static const wchar_t* kOutputClass = L"AdouPlayNativeOutput";
 static const wchar_t* kOutputChildClass = L"AdouPlayNativeOutputChild";
 static const wchar_t* kStageClass = L"AdouPlayNativeStage";
-
-// ---------- small helpers ----------
 static std::string toUtf8(const std::wstring& w) {
   if (w.empty()) return {};
   int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0,
@@ -131,8 +117,6 @@ static std::string jsonEscape(const std::string& s) {
   }
   return o;
 }
-
-// ---------- mpv instance (one per video layer / output mirror) ----------
 struct Mpv {
   HANDLE process = nullptr;
   HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -141,7 +125,6 @@ struct Mpv {
   std::atomic<double> timePos{0}, duration{0};
   std::atomic<bool> paused{false};
   std::wstring pipeName;
-
   ~Mpv() { stop(); }
   void stop() {
     bool wasAlive = alive.exchange(false);
@@ -154,17 +137,12 @@ struct Mpv {
       CloseHandle(process);
       process = nullptr;
     }
-    // Reader polls `alive` and cancels its overlapped read itself, so
-    // join() is bounded. Close the pipe only after it has exited.
     if (reader.joinable()) reader.join();
     if (pipe != INVALID_HANDLE_VALUE) {
       CloseHandle(pipe);
       pipe = INVALID_HANDLE_VALUE;
     }
   }
-  // The pipe is opened overlapped: with a synchronous handle, a
-  // WriteFile from the UI thread blocks behind the reader thread's
-  // pending ReadFile on the same handle (that hung CI selftest).
   bool sendRaw(const std::string& s) {
     if (pipe == INVALID_HANDLE_VALUE) return false;
     OVERLAPPED ov{};
@@ -241,8 +219,6 @@ struct Mpv {
         L" --input-default-bindings=no --input-vo-keyboard=no"
         L" --cursor-autohide=no --video-sync=display-resample"
         L" --demuxer-max-bytes=32MiB --demuxer-max-back-bytes=8MiB";
-    // Output instances are muted: sound comes from the canvas
-    // instance only, otherwise every video echoes twice.
     if (muted) cmd += L" --mute=yes --volume=0";
     else cmd += L" --mute=no --volume=" + std::to_wstring(volume);
     if (startAt > 0.05) {
@@ -262,7 +238,6 @@ struct Mpv {
       return false;
     process = pi.hProcess;
     CloseHandle(pi.hThread);
-    // connect IPC pipe (mpv creates it)
     for (int i = 0; i < 100; ++i) {
       pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
                          nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED,
@@ -289,7 +264,6 @@ struct Mpv {
       DWORD got = 0;
       bool ok = ReadFile(pipe, chunk, sizeof chunk, &got, &ov);
       if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        // Poll `alive` so stop() can end this thread promptly.
         while (alive &&
                WaitForSingleObject(ov.hEvent, 200) == WAIT_TIMEOUT) {
         }
@@ -334,14 +308,9 @@ struct Mpv {
     }
   }
 };
-
-// ---------- app state ----------
 enum EndAction { EA_LOOP = 0, EA_FREEZE, EA_NEXT, EA_JUMP };
-// Animated GIF state: GDI+ multi-frame. Canvas/output mirror the
-// stage, so one animation clock keeps every view on the same frame;
-// clones copy the source startTick and stay frame-synced.
 struct GifAnim {
-  std::vector<int> delays;  // ms per frame; size>1 = animated
+  std::vector<int> delays;
   double startTick = 0;
   int curFrame = -1;
   bool frozen = false;
@@ -357,7 +326,7 @@ static void initGifAnim(Gdiplus::Image* img, const std::wstring& path,
   UINT count = img->GetFrameCount(&dim);
   if (count <= 1) return;
   gif.delays.assign(count, 100);
-  UINT sz = img->GetPropertyItemSize(0x5100 /*FrameDelay*/);
+  UINT sz = img->GetPropertyItemSize(0x5100 );
   if (sz) {
     std::vector<unsigned char> buf(sz);
     auto* item = (Gdiplus::PropertyItem*)buf.data();
@@ -365,8 +334,8 @@ static void initGifAnim(Gdiplus::Image* img, const std::wstring& path,
         item->value) {
       auto* vals = (long*)item->value;
       for (UINT i = 0; i < count && i < item->length / 4; ++i) {
-        int ms = (int)vals[i] * 10;  // GIF delay unit is 1/100s
-        gif.delays[i] = ms < 20 ? 100 : ms;  // browsers clamp tiny delays
+        int ms = (int)vals[i] * 10;
+        gif.delays[i] = ms < 20 ? 100 : ms;
       }
     }
   }
@@ -390,25 +359,25 @@ struct Layer {
   Rect rect{0, 0, 960, 540};
   bool video = false, image = false, audio = false;
   bool widget = false;
-  int widgetType = 0;  // 0字幕 1时钟 2倒计时 3正计时 4文字
+  int widgetType = 0;
   std::wstring text;
   double widgetDur = 300, widgetStartTick = 0, widgetPauseAccum = 0;
   int fontSize = 48, colorIdx = 0;
   int cloneOfId = -1;
   bool locked = false, keepRatio = false, continueProgress = false;
-  bool alphaChannel = true, missing = false;  // 透明通道默认开
+  bool alphaChannel = true, missing = false;
   int rotation = 0;
   double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
-  double trimIn = 0, trimOut = 0;  // seconds, trimOut 0 = to end
+  double trimIn = 0, trimOut = 0;
   int endAction = EA_LOOP, jumpPreset = -1;
   double dwellSec = 5, shownTick = 0;
-  int playMode = 0;  // 0正常 1循环 2播完定格
-  int volume = 80, prevVolume = 80;  // per-layer, independently set
+  int playMode = 0;
+  int volume = 80, prevVolume = 80;
   bool volumeTouched = false;
   double adj[17] = {};
   double savedPos = 0;
   bool endFired = false;
-  std::vector<float> peaks;  // music waveform
+  std::vector<float> peaks;
   HBITMAP cloneBmp = nullptr;
   HWND child = nullptr;
   std::unique_ptr<Mpv> mpv;
@@ -424,9 +393,9 @@ struct Preset {
     std::wstring path; Rect rect;
     bool widget = false; int widgetType = 0; std::wstring text;
     double widgetDur = 300; int fontSize = 48, colorIdx = 0;
-    int cloneOf = -1;  // index within items
+    int cloneOf = -1;
     bool locked = false, keepRatio = false, continueProgress = false;
-    bool alphaChannel = true;  // 透明通道默认开
+    bool alphaChannel = true;
     int rotation = 0;
     double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
     double trimIn = 0, trimOut = 0;
@@ -434,35 +403,27 @@ struct Preset {
     double dwellSec = 5;
     int playMode = 0;
     int volume = 80;
-    bool volumeTouched = false;  // adjusted layer stays audible
+    bool volumeTouched = false;
     double adj[17] = {};
   };
   std::vector<Item> items;
-  // real-picture thumbnail (BGRA), grabbed from the stage on
-  // save/update and refreshed live for the playing preset;
-  // thumbReal=false -> minimap fallback (Zhang 2026-12-30)
   std::vector<unsigned char> thumb;
   int thumbW = 0, thumbH = 0;
   bool thumbReal = false;
 };
 struct MonitorInfo { RECT rc; bool primary; std::wstring name; };
-
 static HWND g_main = nullptr, g_output = nullptr;
 static std::vector<std::unique_ptr<Layer>> g_layers;
-// Seamless preset switch: previous layers kept on stage (topmost,
-// muted) until new videos show first frame -- no black flash.
 static std::vector<std::unique_ptr<Layer>> g_retiringLayers;
 static double g_retiringSince = 0;
 static std::vector<Preset> g_presets;
 static int g_selected = -1, g_selectedPreset = -1, g_playingPreset = -1;
 static bool g_paused = false, g_outputOn = false;
-// User pressed 关闭输出: do not auto-reopen on next drag/play.
-// Playing auto-outputs like v0.20.13 unless the user closed it.
 static bool g_outputUserClosed = false;
 static int g_volume = 80;
 static std::wstring g_status = L"拖视频/图片进画布开始";
 static int g_monitorCount = 0;
-static std::wstring g_outputTarget;  // e.g. \\.\DISPLAY2 1920x1080
+static std::wstring g_outputTarget;
 struct OutputLayer {
   int layerId = -1;
   std::wstring path;
@@ -474,7 +435,7 @@ struct OutputLayer {
   int cloneOfId = -1;
   int rotation = 0;
   double cropT = 0, cropB = 0, cropL = 0, cropR = 0;
-  bool alphaChannel = true, keepRatio = false;  // 透明通道默认开
+  bool alphaChannel = true, keepRatio = false;
   double adj[17] = {};
   int volume = 80;
   std::unique_ptr<Gdiplus::Image> img;
@@ -487,7 +448,7 @@ struct OutputLayer {
 static std::vector<std::unique_ptr<OutputLayer>> g_outputLayers;
 static std::wstring g_projectPath;
 static bool g_screenshotMode = false;
-static bool g_realtime = true;       // 实时 / 预编
+static bool g_realtime = true;
 static std::vector<std::wstring> g_groups = {L"分组 1"};
 static int g_currentGroup = 0;
 static int g_nextLayerId = 1;
@@ -495,43 +456,38 @@ static int g_selAdj = 0;
 static std::string g_editId;
 static std::wstring g_editBuf;
 static int g_paramScroll = 0;
-static int g_paramContentH = 0;   // for scrollbar thumb
+static int g_paramContentH = 0;
 static int g_presetScroll = 0;
 static int g_presetSlotW = 208;
 static bool g_blackout = false;
 static void logOp(const std::wstring& msg);
 static int g_fadeMs = 500, g_fadeTarget = -1;
 static int g_rightWAdj = 0, g_presetHAdj = 0;
-static int g_layoutMode = 0;  // 0 default 1 params-left 2 presets-top 3 both
-static int g_moduleDrag = -1;  // 0 canvas 1 params 2 presets
+static int g_layoutMode = 0;
+static int g_moduleDrag = -1;
 static POINT g_moduleDragPt{};
-static int g_dimOutside = 50;  // canvas outside screen frame: 0..100
-static bool g_editSelectAll = false, g_caretOn = true;  // splitter drags   // 调整大小 80..600, persisted in project
-static int g_brightness = 0, g_contrast = 0;  // top-bar, -100..100
+static int g_dimOutside = 50;
+static bool g_editSelectAll = false, g_caretOn = true;
+static int g_brightness = 0, g_contrast = 0;
 static double g_canvasZoom = 1.0, g_canvasPanX = 0, g_canvasPanY = 0;
 static bool g_handTool = false;
 static bool g_multiAudio = false;
-static int g_uiFontPct = 100;  // software UI font size: 85/100/115/130
+static int g_uiFontPct = 100;
 static int g_prevVolume = 80;
-static int g_hoverLayer = -1;     // progress-row hover highlight
+static int g_hoverLayer = -1;
 static bool g_bindShortcut = false;
 static bool g_locked = false;
 static HWND g_lockWnd = nullptr;
 static HTHUMBNAIL g_thumb = nullptr;
-// Single-decode stage (2026-12-30): realtime video layers decode once
-// in this hidden stage window; canvas / 回看 / extended screen are DWM
-// thumbnail mirrors of it, so the three views cannot drift apart.
 static HWND g_stage = nullptr;
 static int g_stageW = 1920, g_stageH = 1080;
 struct Thumb {
   HTHUMBNAIL h = nullptr;
   HWND dest = nullptr;
-  int kind = 0;  // 0 canvas in-frame 2 output 3 clone out 4 extra out
-                 // 5 canvas outside-frame strip (dimmed)
+  int kind = 0;
   int layerId = -1;
   int sub = 0;
 };
-// screen index -> stage sub-rect actually output (overlap portion)
 static std::vector<std::pair<int, Rect>> g_outputSrc;
 static std::vector<int> g_extraScreenIdx;
 static int g_firstOutScreen = 0;
@@ -545,11 +501,8 @@ static bool g_dirty = false;
 static std::wstring g_clipPath;
 static std::vector<std::pair<std::wstring,double>> g_savedPos;
 static Rect g_clipRect{0,0,0,0};
-
-// stage (actual screen frame on canvas), prototype single screen
 static Rect kStage{0, 0, 1920, 1080};
-static double g_stageShiftX = 0, g_stageShiftY = 0;  // pending origin fix  // actual stage, screen-mgmt editable
-
+static double g_stageShiftX = 0, g_stageShiftY = 0;
 static std::vector<MonitorInfo> enumMonitors() {
   std::vector<MonitorInfo> out;
   EnumDisplayMonitors(nullptr, nullptr,
@@ -582,7 +535,6 @@ static bool extendedMonitor(RECT& rc) {
   rc = mons[i].rc;
   return true;
 }
-// Diagnostics the user can send back: exe-dir output.log, appended.
 static void logOutput(const std::string& line) {
   std::wstring path = exeDir() + L"\\output.log";
   HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ,
@@ -629,16 +581,11 @@ static std::wstring displayInfoText() {
          std::to_wstring(m.rc.right - m.rc.left) + L"×" +
          std::to_wstring(m.rc.bottom - m.rc.top);
 }
-
-// layout rects (client coords) — proportions follow v0.20.13
-// (ui-real-0213.png): canvas module top-left (~69% wide, progress
-// rows inside its bottom), right column 回看 + mini progress +
-// 参数设置， presets one full row across the bottom, status last.
 struct Layout {
   RECT top, canvas, canvasPic, transport, monitor, monitorPic,
        miniProgress, params, presets, presetSlots, status;
-  RECT progress{}, volume{};  // first transport row bar / volume pill
-  double scale = 1, ox = 0, oy = 0;  // canvas logical -> client
+  RECT progress{}, volume{};
+  double scale = 1, ox = 0, oy = 0;
 };
 static int videoLayerCount() {
   int n = 0;
@@ -665,8 +612,6 @@ static Layout layoutOf(HWND hwnd) {
   int leftW = W - rightW - 16;
   L.canvas = paramsLeft ? RECT{8 + rightW + 8, midY + 6, W - 8, midY + midH - 6}
                         : RECT{8, midY + 6, 8 + leftW, midY + midH - 6};
-  // No 回看 (Zhang 2026-12-30): canvas grows, params take the whole
-  // right column, progress rows live at the top of params.
   L.transport = {0, 0, 0, 0};
   L.canvasPic = {L.canvas.left + 8, L.canvas.top + 30,
                  L.canvas.right - 8, L.canvas.bottom - 8};
@@ -676,10 +621,6 @@ static Layout layoutOf(HWND hwnd) {
   L.miniProgress = {0, 0, 0, 0};
   L.params = paramsLeft ? RECT{8, midY + 6, 8 + rightW, midY + midH - 6}
                         : RECT{rx, midY + 6, W - 8, midY + midH - 6};
-  // Fit + centre the actual screen frames in the canvas (Zhang
-  // 2026-12-30: frame stuck top-left with empty space right). The
-  // union of screen stage rects is centred; zoom scales around the
-  // canvas centre, pan offsets from there. Fit = zoom 1, pan 0.
   Rect view = kStage;
   {
     auto frames = screenFramesFwd();
@@ -719,7 +660,6 @@ static void invalidateParams() {
   Layout L = layoutOf(g_main);
   InvalidateRect(g_main, &L.params, FALSE);
 }
-// 框外变暗 slider at canvas top-right (default 50)
 static RECT dimSliderRect(const Layout& L) {
   return {L.canvas.right - 196, L.canvas.top + 4, L.canvas.right - 44,
           L.canvas.top + 28};
@@ -765,15 +705,12 @@ static void syncLayerChildren() {
       continue;
     }
     RECT r = layerClientRect(L, l->rect);
-    // inset 3px so the orange frame drawn by parent stays visible
     MoveWindow(l->child, r.left + 3, r.top + 3,
                std::max(10, (int)(r.right - r.left - 6)),
                std::max(10, (int)(r.bottom - r.top - 6)), FALSE);
   }
   updateThumbs();
 }
-
-// ---------- layers / output / presets ----------
 static LRESULT CALLBACK layerProc(HWND, UINT, WPARAM, LPARAM);
 static void startLayerMpv(Layer* l);
 static void applyLayerParams(Layer* l);
@@ -799,14 +736,11 @@ static bool screenStageRectFwd(int i, Rect& r);
 static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd();
 static std::string screenModelJson();
 static void loadScreenModelLines(const std::string& buf);
-static std::vector<HWND> g_extraOutputs;  // screens 2..n, one window each
-// Rotated screens render via GPU rotation (DWM mirror cannot
-// rotate); keyed by screen index, first + extra outputs alike.
+static std::vector<HWND> g_extraOutputs;
 static std::map<int, std::unique_ptr<adou::rot::Renderer>> g_rotOut;
 static double screenRotationFwd(int i);
 static std::vector<int> syncRotOutputs();
 static void setOutput(bool on, bool manual = true);
-
 static std::unique_ptr<Layer> makeLayer(const std::wstring& path,
                                         const Rect& rect) {
   auto l = std::make_unique<Layer>();
@@ -850,9 +784,6 @@ static void startLayerMpv(Layer* l) {
 }
 static void addMedia(const std::wstring& path, bool hasPoint, double px,
                      double py) {
-  // Drop onto an existing media layer replaces it in place (Zhang
-  // 2026-12-30): position/size/layer settings kept, no stacking.
-  // Drop on blank canvas adds a new layer as before.
   if (hasPoint) {
     for (int i = (int)g_layers.size() - 1; i >= 0; --i) {
       Layer* old = g_layers[i].get();
@@ -861,7 +792,7 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
           py < old->rect.y || py > old->rect.y + old->rect.height)
         continue;
       auto l = makeLayer(path, old->rect);
-      l->id = old->id;  // clones keep pointing at the replaced layer
+      l->id = old->id;
       l->locked = old->locked; l->keepRatio = old->keepRatio;
       l->continueProgress = old->continueProgress;
       l->alphaChannel = old->alphaChannel; l->rotation = old->rotation;
@@ -872,13 +803,11 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
       l->volume = old->volume; l->prevVolume = old->prevVolume;
       l->volumeTouched = old->volumeTouched;
       for (int k = 0; k < 17; ++k) l->adj[k] = old->adj[k];
-      // trim resets: new media has its own duration
       if (old->mpv) old->mpv->stop();
       if (old->child) DestroyWindow(old->child);
       Layer* raw = l.get();
       g_layers[i] = std::move(l);
       g_selected = i;
-      // clones follow the new media, same animation clock
       for (auto& c : g_layers)
         if (c->cloneOfId == raw->id && c.get() != raw) {
           c->path = path; c->video = raw->video; c->image = raw->image;
@@ -908,7 +837,7 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
   auto drop = adou::geo::rectForNewMedia(kStage, {kStage}, others, hasPoint,
                                          px, py);
   if (isAudioExt(lowerExt(path)) && hasPoint)
-    drop.rect = {px - 320, py - 160, 640, 320};  // music 2:1 at mouse
+    drop.rect = {px - 320, py - 160, 640, 320};
   auto l = makeLayer(path, drop.rect);
   Layer* raw = l.get();
   g_layers.push_back(std::move(l));
@@ -921,8 +850,6 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
                                       : L"（落在鼠标位置）"));
   if (g_realtime) {
     ensureOutputAuto(L"add media");
-    // Image/widget: stage repaint only. Rebuilding mirrors here
-    // re-registered every thumbnail and the picture flashed.
     if (raw->video) refreshOutputMirror();
     else if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
   }
@@ -959,7 +886,6 @@ static void clearLayers() {
   destroyLayers(g_layers);
   g_selected = -1;
 }
-// Release the held old picture once new videos have first frames.
 static void checkRetiringLayers() {
   if (g_retiringLayers.empty()) return;
   int videos = 0, ready = 0, missing = 0;
@@ -977,7 +903,7 @@ static void checkRetiringLayers() {
   if (state == adou::sync::SwitchState::HoldOld) return;
   if (state == adou::sync::SwitchState::KeepOldBroken) {
     setStatus(L"新预案素材缺失，保留旧画面不黑屏");
-    g_retiringSince = GetTickCount64() / 1000.0;  // re-check later
+    g_retiringSince = GetTickCount64() / 1000.0;
     return;
   }
   destroyLayers(g_retiringLayers);
@@ -987,14 +913,13 @@ static void checkRetiringLayers() {
 }
 static void loadItems(const std::vector<Preset::Item>& items) {
   if (g_realtime && !g_layers.empty() && g_stage) {
-    // Hold old picture on stage until new first frames arrive.
-    destroyLayers(g_retiringLayers);  // rapid switch: oldest goes
+    destroyLayers(g_retiringLayers);
     g_retiringLayers = std::move(g_layers);
     g_layers.clear();
     g_selected = -1;
     g_retiringSince = GetTickCount64() / 1000.0;
     for (auto& l : g_retiringLayers)
-      if (l->mpv) l->mpv->setVolume(0);  // old sound fades out now
+      if (l->mpv) l->mpv->setVolume(0);
   } else {
     destroyLayers(g_retiringLayers);
     clearLayers();
@@ -1032,7 +957,6 @@ static void loadItems(const std::vector<Preset::Item>& items) {
   }
   syncLayerChildren();
   for (auto& l : g_layers) startLayerMpv(l.get());
-  // Old children above new (black) children until first frames.
   for (auto& l : g_retiringLayers)
     if (l->child)
       SetWindowPos(l->child, HWND_TOP, 0, 0, 0, 0,
@@ -1074,10 +998,6 @@ static bool capturePresetThumb(Preset& pr) {
   DeleteDC(mem);
   ReleaseDC(g_stage, dc);
   if (!ok || got != TH || !adou::scr::thumbUsable(px.data(), TW, TH)) {
-    // Stage grab missed the video surface (black). Compose the
-    // thumbnail from the layers themselves: video frames via mpv
-    // screenshot-to-file, images/widgets drawn directly. No
-    // colour-bar placeholder (Zhang 2026-12-30).
     HDC sdc = GetDC(nullptr);
     HDC mem2 = CreateCompatibleDC(sdc);
     HBITMAP bmp2 = CreateCompatibleBitmap(sdc, TW, TH);
@@ -1172,7 +1092,7 @@ static void savePreset() {
     p.items.push_back(it);
   }
   g_presets.push_back(std::move(p));
-  capturePresetThumb(g_presets.back());  // real picture, not minimap
+  capturePresetThumb(g_presets.back());
   g_selectedPreset = (int)g_presets.size() - 1;
   setStatus(L"已保存预案：" + g_presets.back().name);
   InvalidateRect(g_main, nullptr, FALSE);
@@ -1199,10 +1119,6 @@ static RECT outputMapRect(const Rect& r) {
   auto m = adou::out::mapLayerToOutput(r, kStage, c.right, c.bottom);
   return {m.x, m.y, m.x + m.width, m.y + m.height};
 }
-// Stage view includes material beyond the stage frame so the
-// overflow exists in the stage composition (canvas dim strips and
-// rotated capture mirror it; without this it was clipped = vanished
-// at dim 50, Zhang 2026-12-30). Equals kStage when nothing exceeds.
 static Rect stageViewRectFwd() {
   std::vector<Rect> rects;
   for (auto& l : g_layers) rects.push_back(l->rect);
@@ -1216,9 +1132,6 @@ static RECT stageMapRect(const Rect& r) {
                                        g_stageW, g_stageH);
   return {m.x, m.y, m.x + m.width, m.y + m.height};
 }
-// Start/update GPU rotation for rotated output screens; returns
-// screen indices handled (those skip the DWM mirror). Capture
-// failure -> not handled, DWM mirror stays (unrotated, never black).
 static std::vector<int> syncRotOutputs() {
   std::vector<int> handled;
   if (!g_outputOn || !g_stage || g_screenshotMode) {
@@ -1276,23 +1189,18 @@ static void ensureStage() {
               std::to_string(GetLastError()));
   }
 }
-// Stage sits exactly behind the output window when output is on
-// (same size, so the extended screen gets full resolution), else
-// exactly behind the main window. It is never meant to be seen
-// directly: canvas / 回看 / output mirror it via DWM thumbnails.
 static void placeStage() {
   if (!g_stage || !g_main) return;
   RECT rc;
   if (g_outputOn && g_output) GetWindowRect(g_output, &rc);
   else {
     GetWindowRect(g_main, &rc);
-    InflateRect(&rc, -4, -4);  // never peek out around the main window
+    InflateRect(&rc, -4, -4);
   }
   g_stageW = std::max(320, (int)(rc.right - rc.left));
   g_stageH = std::max(180, (int)(rc.bottom - rc.top));
   SetWindowPos(g_stage, HWND_BOTTOM, rc.left, rc.top, g_stageW, g_stageH,
                SWP_NOACTIVATE | SWP_SHOWWINDOW);
-  // snapshot (preedit live) children live on the stage too
   for (auto& o : g_outputLayers) {
     if (!o->child) continue;
     RECT r = stageMapRect(o->rect);
@@ -1319,17 +1227,10 @@ static void addThumb(HWND dest, int kind, int layerId) {
   }
   g_thumbs.push_back({h, dest, kind, layerId, 0});
 }
-// Rebuild all mirrors. Registration order decides stacking inside a
-// destination: output whole first, clones above it; canvas layers in
-// layer order, 回看 last (different area).
 static void rebuildThumbs() {
   if (!g_stage || g_screenshotMode) return;
-  // Desired mirror set; if unchanged, keep existing thumbnails.
-  // Re-registering on every add made the picture flash (2026-12-30).
   struct Want { HWND dest; int kind; int layerId; int sub; };
   std::vector<Want> want;
-  // Rotated screens: GPU-rotated render replaces the DWM mirror
-  // (mirror cannot rotate; clones are inside the stage picture).
   std::vector<int> rotHandled = syncRotOutputs();
   auto isRot = [&](int scr) {
     return std::find(rotHandled.begin(), rotHandled.end(), scr) !=
@@ -1374,14 +1275,14 @@ static void rebuildThumbs() {
 }
 static Layer* layerByIdFwd(int id);
 static void updateThumbs() {
-  syncRotOutputs();  // angle/src/blackout follow without rebuild
+  syncRotOutputs();
   if (g_thumbs.empty() || !g_main) return;
   Layout L = layoutOf(g_main);
   for (auto& t : g_thumbs) {
     RECT dest{}, src{0, 0, g_stageW, g_stageH};
     bool vis = true;
     int opacity = 255;
-    if (t.kind == 0 || t.kind == 5) {  // canvas layer mirror
+    if (t.kind == 0 || t.kind == 5) {
       Layer* l = layerByIdFwd(t.layerId);
       if (!l || l->missing) { vis = false; }
       else {
@@ -1391,7 +1292,6 @@ static void updateThumbs() {
           src = stageMapRect(shown->rect);
           RECT r = layerClientRect(L, l->rect);
           dest = {r.left + 3, r.top + 3, r.right - 3, r.bottom - 3};
-          // clip: in-frame part full bright; outside strips dimmed
           POINT fa = toClient(L, kStage.x, kStage.y);
           POINT fb = toClient(L, kStage.x + kStage.width,
                               kStage.y + kStage.height);
@@ -1405,7 +1305,7 @@ static void updateThumbs() {
             if (t.kind == 0) {
               if (!hasIn) vis = false; else clip = in;
             } else {
-              opacity = adou::scr::dimOpacity(g_dimOutside);  // 50 -> half, visible
+              opacity = adou::scr::dimOpacity(g_dimOutside);
               if (!hasIn) clip = (t.sub == 0) ? area : RECT{0,0,0,0};
               else if (t.sub == 0)
                 clip = {area.left, area.top, area.right, in.top};
@@ -1434,13 +1334,13 @@ static void updateThumbs() {
           }
         }
       }
-    } else if (t.kind == 2) {  // screen 1 overlapping portion
+    } else if (t.kind == 2) {
       if (g_output) GetClientRect(g_output, &dest);
       Rect sr;
       if (outputSrcRectFwd(g_firstOutScreen, sr)) src = stageMapRect(sr);
       else vis = false;
       vis = vis && g_outputOn && g_output && !g_blackout;
-    } else if (t.kind == 4) {  // screens 2..n, own window each
+    } else if (t.kind == 4) {
       Rect sr;
       for (size_t ei = 0; ei < g_extraOutputs.size(); ++ei)
         if (ei < g_extraScreenIdx.size() &&
@@ -1449,7 +1349,7 @@ static void updateThumbs() {
       if (outputSrcRectFwd(t.layerId, sr)) src = stageMapRect(sr);
       else vis = false;
       vis = vis && g_outputOn && !g_blackout && dest.right > dest.left;
-    } else if (t.kind == 3) {  // clone on extended screen
+    } else if (t.kind == 3) {
       Layer* l = layerByIdFwd(t.layerId);
       Layer* shown = l ? layerByIdFwd(l->cloneOfId) : nullptr;
       if (!l || !shown || !g_output || g_blackout) vis = false;
@@ -1472,16 +1372,11 @@ static void updateThumbs() {
   }
 }
 static void syncOutputPositions() {
-  // Dragging in realtime moves the one stage child; every mirror
-  // follows the same frame. No output mpv to reposition any more.
   syncLayerChildren();
   if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
   if (g_output) InvalidateRect(g_output, nullptr, FALSE);
   updateThumbs();
 }
-// Realtime: output is a mirror of the stage, nothing to rebuild per
-// layer. Only called in 实时 / when playing; 预编 edits never reach
-// the live snapshot on the stage.
 static void refreshOutputMirror() {
   ensureStage();
   placeStage();
@@ -1510,8 +1405,6 @@ static void setOutput(bool on, bool manual) {
       return;
     }
     initScreenModel();
-    // Output only where the screen block overlaps a display; no
-    // overlap = no output (was: fell back to extended fullscreen).
     g_outputSrc.clear();
     RECT rc; std::wstring mappedTarget; Rect src0;
     int firstScreen = -1;
@@ -1556,8 +1449,6 @@ static void setOutput(bool on, bool manual) {
               toUtf8(g_outputTarget));
     g_outputOn = true;
     if (manual) g_outputUserClosed = false;
-    // one output window per additional screen (same single decode,
-    // DWM mirror cropped to that screen's stage portion)
     g_extraScreenIdx.clear();
     for (int i = 0; i < screenCountFwd(); ++i) {
       if (i == firstScreen) continue;
@@ -1582,9 +1473,6 @@ static void setOutput(bool on, bool manual) {
     setStatus(L"输出已打开 → " + g_outputTarget + L"（" +
               displayInfoText() + L"）");
   } else {
-    // close output window only: display returns to desktop, no black
-    // cover. The stage decode keeps running behind the main window so
-    // canvas stays live and reopening is instant, same frame.
     clearThumbs();
     for (auto& kv : g_rotOut) kv.second->stop();
     g_rotOut.clear();
@@ -1601,15 +1489,11 @@ static void setOutput(bool on, bool manual) {
   }
   InvalidateRect(g_main, nullptr, FALSE);
 }
-// v0.20.13: playing auto-outputs, no 播出 button. Auto-open on
-// drag-in / preset play unless the user explicitly closed output.
 static void ensureOutputAuto(const wchar_t* why) {
   if (g_outputOn || g_outputUserClosed) return;
   logOutput(std::string("ensure output auto: ") + toUtf8(why));
   setOutput(true, false);
 }
-
-// ---------- layer parameters -> mpv ----------
 static const wchar_t* kAdjNames[17] = {
     L"曝光", L"鲜明度", L"高光", L"阴影", L"对比度", L"亮度", L"黑点",
     L"饱和度", L"自然饱和度", L"色温", L"色调", L"锐度", L"清晰度",
@@ -1650,7 +1534,7 @@ static std::string vfForLayer(Layer* l) {
                   1.5708 - adj(14) / 100.0 * 0.9);
     f.push_back(b);
   }
-  if (adj(16) > 0) {  // feather approximation: soft edge blur
+  if (adj(16) > 0) {
     std::snprintf(b, sizeof b, "boxblur=%d:1", std::max(1, (int)(adj(16) / 10)));
     f.push_back(b);
   }
@@ -1663,7 +1547,6 @@ static std::string vfForLayer(Layer* l) {
 }
 static void applyLayerParams(Layer* l) {
   if (!l) return;
-  // opacity from 透明度 adjustment (0 = opaque)
   if (l->child) {
     int alpha = (int)std::round(255 * std::max(0.0, std::min(100.0, 100 + l->adj[15])) / 100.0);
     LONG ex = GetWindowLongW(l->child, GWL_EXSTYLE);
@@ -1685,7 +1568,6 @@ static void applyLayerParams(Layer* l) {
   l->mpv->setPropStr("alpha", l->alphaChannel ? "yes" : "no");
   l->mpv->setPropStr("keepaspect", l->keepRatio ? "yes" : "no");
 }
-// ---------- music waveform (Media Foundation decode) ----------
 static void loadWaveform(Layer* l) {
   std::wstring path = l->path;
   std::thread([l, path] {
@@ -1743,7 +1625,6 @@ static void loadWaveform(Layer* l) {
     MFShutdown();
   }).detach();
 }
-// ---------- widgets ----------
 static std::wstring widgetDisplayText(Layer* l) {
   SYSTEMTIME st; GetLocalTime(&st);
   wchar_t b[128];
@@ -1782,7 +1663,6 @@ static Layer* layerById(int id) {
   return nullptr;
 }
 static Layer* layerByIdFwd(int id) { return layerById(id); }
-// clone: paste source frame, no extra decode
 static HBITMAP captureWindowBmp(HWND child) {
   RECT r; GetClientRect(child, &r);
   int w = std::max(1, (int)r.right), h = std::max(1, (int)r.bottom);
@@ -1796,9 +1676,6 @@ static HBITMAP captureWindowBmp(HWND child) {
   ReleaseDC(child, dc);
   return bmp;
 }
-// Realtime clones are DWM mirrors of the source region (same frame,
-// no capture, no decode). Bitmap capture is only for 预编 canvas
-// clones and the live snapshot's clones on the stage.
 static void captureCloneFrames() {
   if (g_realtime) return;
   for (auto& l : g_layers) {
@@ -1818,8 +1695,6 @@ static void captureCloneFrames() {
       }
   }
 }
-
-// Preset thumbnail <-> JPEG base64 for project JSON (small file).
 static std::string thumbToJpegB64(const Preset& pr) {
   if (!pr.thumbReal || pr.thumb.empty()) return "";
   return thumbEncodeB64(pr.thumb.data(), pr.thumbW, pr.thumbH);
@@ -1828,7 +1703,6 @@ static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
   if (thumbDecodeB64(b64, pr.thumb, pr.thumbW, pr.thumbH))
     pr.thumbReal = true;
 }
-// ---------- project JSON (simple, prototype) ----------
 static std::string itemJson(const Preset::Item& it) {
   char b[1024];
   std::snprintf(b, sizeof b,
@@ -1959,7 +1833,7 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
   it.keepRatio = num("\"keepRatio\":") != 0;
   it.continueProgress = num("\"cont\":") != 0;
   it.alphaChannel = line.find("\"alphaCh\":") == std::string::npos
-                      ? true : num("\"alphaCh\":") != 0;  // old projects: default on
+                      ? true : num("\"alphaCh\":") != 0;
   it.rotation = (int)num("\"rot\":");
   it.cropT = num("\"cropT\":"); it.cropB = num("\"cropB\":");
   it.cropL = num("\"cropL\":"); it.cropR = num("\"cropR\":");
@@ -2073,8 +1947,6 @@ static bool parseProject(const std::string& s) {
       else layers.push_back(it);
     }
   }
-  // existing project with negative stage origin (-480): content
-  // shifts with the stage so picture stays in the frame
   for (auto& it : layers) { it.rect.x += g_stageShiftX; it.rect.y += g_stageShiftY; }
   for (auto& pr : presets)
     for (auto& it : pr.items) { it.rect.x += g_stageShiftX; it.rect.y += g_stageShiftY; }
@@ -2096,7 +1968,6 @@ static bool openProject(const std::wstring& file) {
   CloseHandle(h);
   return parseProject(s);
 }
-// Ctrl+Z/Y: project-JSON snapshot stacks, captured by timer diff
 static std::vector<std::string> g_undoStack, g_redoStack;
 static std::string g_lastJson;
 static void undoRedo(bool redo) {
@@ -2128,8 +1999,6 @@ static void logOp(const std::wstring& msg) {
   DWORD w; WriteFile(h, u.data(), (DWORD)u.size(), &w, nullptr);
   CloseHandle(h);
 }
-
-// ---------- painting ----------
 static const COLORREF kBg = RGB(26, 26, 26), kPanel = RGB(38, 38, 38),
     kPanel2 = RGB(46, 46, 46), kLine = RGB(21, 21, 21),
     kText = RGB(221, 221, 221), kMuted = RGB(154, 154, 154),
@@ -2194,7 +2063,6 @@ static void line(HDC dc, int x1, int y1, int x2, int y2, COLORREF c,
   LineTo(dc, x2, y2);
   SelectObject(dc, op);
 }
-// One set of line icons (v0.20.13 top bar), drawn in a 16x16 box.
 enum Icon { IC_NONE, IC_FOLDER, IC_GEAR, IC_LAYOUT, IC_MONITOR, IC_OUTPUT,
             IC_SUN, IC_CONTRAST, IC_LOCK, IC_HAND, IC_FIT, IC_PLUS,
             IC_MINUS, IC_PLAY, IC_PAUSE, IC_SPEAKER, IC_MUTE, IC_GRID,
@@ -2296,8 +2164,6 @@ struct Button { RECT rc; const wchar_t* label; int id; Icon icon; };
 static std::vector<Button> topButtons(const Layout& L) {
   std::vector<Button> bs;
   int W = L.top.right;
-  // left group: 文件 设置 布局 | 屏幕管理 输出 | 亮度 0 对比度 0
-  // (no capsules/boxes, 14px, line icons, thin separators drawn apart)
   struct Item { const wchar_t* label; int id; Icon icon; int w; };
   Item items[] = {{L"文件", 10, IC_FOLDER, 62},
                   {L"设置", 11, IC_GEAR, 62},
@@ -2309,11 +2175,9 @@ static std::vector<Button> topButtons(const Layout& L) {
     bs.push_back({{x, 4, x + it.w, 32}, it.label, it.id, it.icon});
     x += it.w + 6;
   }
-  // brightness / contrast numeric fields (ids 20/21)
   bs.push_back({{x + 4, 4, x + 118, 32}, L"亮度", 20, IC_SUN});
   x += 126;
   bs.push_back({{x, 4, x + 118, 32}, L"对比度", 21, IC_CONTRAST});
-  // right: lock + window controls (frameless top bar)
   bs.push_back({{W - 148, 4, W - 116, 32}, L"", 9, IC_LOCK});
   bs.push_back({{W - 108, 4, W - 76, 32}, L"—", 30, IC_NONE});
   bs.push_back({{W - 72, 4, W - 40, 32}, L"▢", 31, IC_NONE});
@@ -2345,8 +2209,6 @@ static RECT presetSlotRect(const Layout& L, int idx) {
 }
 static SnapResult g_snap;
 static bool g_dragging = false;
-
-// ---------- parameter panel (Apple-style, one panel, lines) ----------
 struct Field { RECT rc; std::string id; };
 static std::vector<Field> g_fields;
 static std::wstring fmtNum(double v, int dec = 0) {
@@ -2355,8 +2217,6 @@ static std::wstring fmtNum(double v, int dec = 0) {
   else std::swprintf(b, 64, L"%.0f", v);
   return b;
 }
-// Editing value with visible caret / select-all highlight so the
-// user can see which field is being edited (Zhang 2026-12-30).
 static void drawEditValue(HDC dc, const std::wstring& text, RECT rc,
                           bool editing, COLORREF c, int px = 12) {
   if (editing && g_editSelectAll && !text.empty()) {
@@ -2382,10 +2242,6 @@ static Layer* selLayer() {
 static std::vector<Layer*> videoLayers();
 static std::wstring fmtClock(double);
 static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
-  // v0.20.13 metrics (renderer styles.css final overrides): label 64px,
-  // row 26px pitch 31, capsule fields #2c2c2e radius 999, switches
-  // 36x21, volume capsule 27, trim track 42, adjust circles 46 in a
-  // horizontal strip, ruler 36 with -100/+100 ends.
   g_fields.clear();
   roundRect(dc, L.params, 8, kPanel, kLine, 1);
   int viewH = L.params.bottom - L.params.top - 12;
@@ -2415,7 +2271,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     roundRect(dc, rc, kRowH / 2, kCapsule,
               editing ? kOrange : kCapsule, editing ? 2 : 1);
   };
-  // numeric cell: muted tag left, value right (5 digits visible)
   auto numCell = [&](const std::string& id, const wchar_t* tag, double v,
                      RECT rc, int dec = 0) {
     bool editing = g_editId == id;
@@ -2460,8 +2315,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   drawText(dc, L"参数设置", {x, y, x + w, y + 20}, kOrange, 13,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
   y += 26;
-  // Progress rows inside params, above 媒体名称 (Zhang 2026-12-30):
-  // one row per video, own pause / seek bar / time / volume.
   g_progressRows.clear();
   {
     auto vids = videoLayers();
@@ -2586,7 +2439,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   nameKeyEnd(l->widget ? L"小工具" : fileNameOf(l->path), l->missing, key,
              endVal, "endaction");
   divider();
-  // 基础参数 section, lock at row right
   drawText(dc, L"· 基础参数 ·", {x, y, x + 120, y + kRowH}, kLabel, 13,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
   RECT lockRc{x + w - 28, y, x + w, y + kRowH};
@@ -2594,7 +2446,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
            l->locked ? kOrange : kHint);
   g_fields.push_back({lockRc, "lock"});
   y += kPitch;
-  // 延续进度 [switch] 开  透明通道 [switch] 关 — one row, 36x21
   label(L"延续进度");
   int sx = switchAt("continue", l->continueProgress, fx, 36, 21);
   drawText(dc, l->continueProgress ? L"开" : L"关",
@@ -2608,7 +2459,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   static const wchar_t* kPlayModes[] = {L"正常播放", L"循环播放",
                                         L"播完定格"};
   selectRow("playmode", L"播放模式", kPlayModes[l->playMode % 3]);
-  // volume orange-gradient capsule, speaker left, number inside right
   label(L"音量");
   RECT vol{fx, y, fx + fw, y + 27};
   pill(dc, vol, RGB(58, 58, 60));
@@ -2635,7 +2485,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE, true);
   g_fields.push_back({vol, "paramvolume"});
   y += kPitch + 1;
-  // 位置 / 大小: X Y W H numcells one row
   label(L"位置 / 大小");
   {
     int cellW = (fw - 15) / 4;
@@ -2648,7 +2497,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
                y + kRowH});
   }
   y += kPitch;
-  // 旋转: tick slider + value° (+停留 for image/widget)
   label(L"旋转");
   {
     int valW = 58, dwellW = (l->image || l->widget) ? 92 : 0;
@@ -2673,7 +2521,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
               {x + w - dwellW + 6, y, x + w, y + kRowH});
   }
   y += kPitch;
-  // 裁剪 / 拉伸: small switch (on=stretch) + 上下左右 + reset circle
   label(L"裁剪 / 拉伸");
   {
     int ex = switchAt("stretch", !l->keepRatio, fx, 32, 19);
@@ -2708,7 +2555,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     y += kPitch;
     selectRow("color", L"颜色", L"颜色 " + std::to_wstring(l->colorIdx + 1));
   }
-  // 视频裁切 subhead: icon + title, centred hint, red pill 复原
   auto subhead = [&](Icon ic, const wchar_t* title,
                      const std::wstring& hint, const std::string& resetId) {
     y += 4;
@@ -2738,7 +2584,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     HRGN rgn = CreateRoundRectRgn(strip.left, strip.top, strip.right + 1,
                                   strip.bottom + 1, 24, 24);
     SelectClipRgn(dc, rgn);
-    // one colour only: grey-green; trimmed ends are the same hue, darker
     fillRect(dc, strip, RGB(96, 116, 102));
     if (a > strip.left)
       fillRect(dc, {strip.left, strip.top, a, strip.bottom},
@@ -2764,7 +2609,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   }
   g_fields.push_back({strip, "trimstrip"});
   y += 47;
-  // 从 [input] 到 [input] 剪后 x.xx
   drawText(dc, L"从", {x, y, x + 18, y + kRowH}, kLabel, 12);
   {
     auto trimInput = [&](const std::string& id, double v, int ix) {
@@ -2789,7 +2633,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   }
   y += kPitch;
   divider();
-  // 调整: 17 circles horizontal strip, selected centred, value inside
   subhead(IC_ADJUST, L"调整",
           L"← 左右滑 → 共 17 项 · 第 " +
               std::to_wstring(g_selAdj + 1) +
@@ -2799,8 +2642,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     static const wchar_t* kAdjIcons[17] = {
         L"◐", L"✦", L"☀", L"◑", L"◐", L"☀", L"●", L"", L"",
         L"🌡", L"💧", L"△", L"◎", L"≋", L"◉", L"◌", L"🪶"};
-    // exactly 7 circles visible; slide sideways for the rest,
-    // selected stays centred (Zhang 2026-12-30)
     const int cellW = std::max(40, w / 7);
     const int circD = std::min(46, cellW - 10);
     const int stripW = 7 * cellW;
@@ -2816,7 +2657,7 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
       if (cx < x0 - cellW || cx > x0 + stripW + cellW) continue;
       int cy = y + circD / 2;
       bool sel = i == g_selAdj, changed = l->adj[i] != 0;
-      if (sel) {  // yellow dot above selected
+      if (sel) {
         HBRUSH br = CreateSolidBrush(kYellow);
         HGDIOBJ ob = SelectObject(dc, br);
         HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -2846,7 +2687,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
                  {cx - circD / 2, cy - 10, cx + circD / 2, cy + 10},
                  kLabel, 15, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
       } else if (i == 7 || i == 8) {
-        // rainbow / rainbow-stripes (saturation / vibrance)
         static const COLORREF kRain[6] = {RGB(255, 69, 58),
             RGB(255, 159, 10), RGB(255, 214, 10), RGB(48, 209, 88),
             RGB(100, 210, 255), RGB(191, 90, 242)};
@@ -2862,7 +2702,7 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
             HGDIOBJ p2 = SelectObject(dc, GetStockObject(NULL_PEN));
             Pie(dc, cx - circD / 2, cy - circD / 2, cx + circD / 2,
                 cy + circD / 2,
-                cx + (int)(circD * cos(sIdx * 1.047)), 
+                cx + (int)(circD * cos(sIdx * 1.047)),
                 cy - (int)(circD * sin(sIdx * 1.047)),
                 cx + (int)(circD * cos((sIdx + 1) * 1.047)),
                 cy - (int)(circD * sin((sIdx + 1) * 1.047)));
@@ -2900,7 +2740,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     RestoreDC(dc, save2);
     y += stripH + 4;
   }
-  // ruler: -100 [ticks, yellow centre, yellow handle bar+dot] +100
   drawText(dc, L"-100", {x, y, x + 32, y + 36}, kHint, 11);
   drawText(dc, L"+100", {x + w - 32, y, x + w, y + 36}, kHint, 11,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -2925,7 +2764,6 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   y += 42;
   g_paramContentH = y + g_paramScroll - y0;
   RestoreDC(dc, saved);
-  // scrollbar
   if (g_paramContentH > viewH) {
     RECT track{L.params.right - 9, L.params.top + 6, L.params.right - 4,
                L.params.bottom - 6};
@@ -2960,7 +2798,6 @@ static void paintMain(HWND hwnd, HDC dc) {
   RECT client;
   GetClientRect(hwnd, &client);
   fillRect(dc, client, kBg);
-  // ---- top bar: brand, line-icon items, separators, no boxes ----
   fillRect(dc, L.top, kPanel);
   line(dc, 0, 35, client.right, 35, kLine);
   drawText(dc, L"AdouPlay", {12, 4, 92, 32}, kText, 14,
@@ -2999,22 +2836,18 @@ static void paintMain(HWND hwnd, HDC dc) {
                  DT_SINGLELINE,
              screenBtn);
   }
-  // separators between top groups
   for (int sx : {161, 297, 463, 589})
     line(dc, sx, 9, sx, 27, RGB(70, 70, 76));
-  // project name right of centre, before lock
   std::wstring proj = g_projectPath.empty() ? L"未命名工程"
                                             : fileNameOf(g_projectPath);
   drawText(dc, proj, {client.right - 300, 4, client.right - 156, 32},
            kMuted, 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  // ---- canvas module ----
   roundRect(dc, L.canvas, 8, kPanel, kLine, 1);
   drawIcon(dc, IC_GRID, L.canvas.left + 18, L.canvas.top + 15, kMuted);
   if (g_dirty)
     drawText(dc, L"● 已修改，未保存到预案",
              {L.canvas.left + 32, L.canvas.top + 2, L.canvas.left + 220,
               L.canvas.top + 28}, kOrange, 12);
-  // mode tabs centred over canvas (green realtime pill, like v0.20.13)
   for (int i = 0; i < 2; ++i) {
     bool rt = i == 0;
     RECT r = modeTabRect(L, rt);
@@ -3028,7 +2861,6 @@ static void paintMain(HWND hwnd, HDC dc) {
   POINT sa = toClient(L, kStage.x, kStage.y);
   POINT sb = toClient(L, kStage.x + kStage.width, kStage.y + kStage.height);
   RECT stage{sa.x, sa.y, sb.x, sb.y};
-  // dashed orange screen frame, no black backing
   {
     HPEN pen = CreatePen(PS_DASH, 1, kOrange);
     HGDIOBJ op = SelectObject(dc, pen);
@@ -3130,7 +2962,6 @@ static void paintMain(HWND hwnd, HDC dc) {
       g.DrawImage(l->img.get(), (INT)ir.left, (INT)ir.top,
                   (INT)(ir.right - ir.left), (INT)(ir.bottom - ir.top));
     } else if (!l->child) {
-      // demo / no-child placeholder: colour-bar-ish tile, name on top
       static const COLORREF bars[] = {RGB(200, 40, 40), RGB(40, 200, 80),
           RGB(40, 80, 220), RGB(220, 40, 200), RGB(40, 200, 220),
           RGB(230, 200, 40)};
@@ -3197,13 +3028,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     DeleteObject(pen);
   }
   RestoreDC(dc, saved);
-  // Outside-frame dim (Zhang 2026-12-30, original meaning): only
-  // the parts of MATERIAL that extend beyond the stage screen
-  // frame are dimmed -- not the whole area outside the frame.
-  // Video mirrors already dim their outside strips in updateThumbs
-  // (kind 5); here image/widget/audio/demo layers get the same
-  // treatment: dim strips = layer rect minus stage frame.
-  // 0 = not dim, 50 default, 100 = outside part not shown.
   if (g_dimOutside > 0) {
     Gdiplus::Graphics g(dc);
     Gdiplus::SolidBrush br(Gdiplus::Color(
@@ -3212,7 +3036,7 @@ static void paintMain(HWND hwnd, HDC dc) {
     IntersectClipRect(dc, L.canvasPic.left, L.canvasPic.top,
                       L.canvasPic.right, L.canvasPic.bottom);
     for (auto& lp : g_layers) {
-      if (lp->video && lp->cloneOfId < 0) continue;  // mirror strips
+      if (lp->video && lp->cloneOfId < 0) continue;
       RECT r = layerClientRect(L, lp->rect);
       RECT in;
       if (!IntersectRect(&in, &r, &stage)) {
@@ -3237,14 +3061,12 @@ static void paintMain(HWND hwnd, HDC dc) {
                         (INT)(in.bottom - in.top));
     }
     RestoreDC(dc, saved3);
-    // redraw frame + label above the dim
     HPEN pen = CreatePen(PS_DASH, 1, kOrange);
     HGDIOBJ op2 = SelectObject(dc, pen);
     HGDIOBJ ob2 = SelectObject(dc, GetStockObject(NULL_BRUSH));
     Rectangle(dc, stage.left, stage.top, stage.right, stage.bottom);
     SelectObject(dc, op2); SelectObject(dc, ob2); DeleteObject(pen);
   }
-  // 框外 slider, canvas top-right: 0 不暗 / 50 默认 / 100 不显示框外
   {
     RECT sr = dimSliderRect(L);
     drawText(dc, L"框外", {sr.left - 40, sr.top, sr.left - 4, sr.bottom},
@@ -3262,7 +3084,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     drawText(dc, std::to_wstring(g_dimOutside),
              {sr.right + 4, sr.top, sr.right + 40, sr.bottom}, kText, 12);
   }
-  // canvas zoom toolbar, bottom-right vertical pill
   {
     RECT bar{L.canvasPic.right - 44, L.canvasPic.bottom - 158,
              L.canvasPic.right - 4, L.canvasPic.bottom - 4};
@@ -3277,7 +3098,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     }
   }
   paintParams(hwnd, dc, L);
-  // ---- presets ----
   fillRect(dc, L.presets, kPanel);
   line(dc, 0, L.presets.top, client.right, L.presets.top, kLine);
   drawText(dc, L"预案", {12, L.presets.top + 3, 52, L.presets.top + 27},
@@ -3294,7 +3114,6 @@ static void paintMain(HWND hwnd, HDC dc) {
   }
   drawText(dc, L"＋", {gx, L.presets.top + 3, gx + 28, L.presets.top + 27},
            kText, 16, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-  // 调整大小 slider + 快捷键设置 (plain text, no pill, centred knob)
   int sliderW = 220;
   int sx = client.right - 150 - sliderW;
   drawText(dc, L"调整大小", {sx - 118, L.presets.top + 3, sx - 52,
@@ -3342,8 +3161,6 @@ static void paintMain(HWND hwnd, HDC dc) {
                     g_presets[i].thumbH, g_presets[i].thumb.data(),
                     (BITMAPINFO*)&bi, DIB_RGB_COLORS, SRCCOPY);
     } else {
-      // No real frame yet: dark slot, never colour bars. The
-      // playing preset re-grabs on the timer; saving re-grabs too.
       fillRect(dc, pic, RGB(24, 24, 28));
       drawText(dc, L"抓帧中…", pic, kMuted, 13,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -3355,7 +3172,7 @@ static void paintMain(HWND hwnd, HDC dc) {
       if (!it.widget && GetFileAttributesW(it.path.c_str()) ==
                             INVALID_FILE_ATTRIBUTES)
         miss = true;
-    if (g_screenshotMode) miss = (i == 4);  // demo: only 缺失预案
+    if (g_screenshotMode) miss = (i == 4);
     {
       HPEN pen = CreatePen(PS_SOLID, (sel || playing || miss) ? 2 : 1,
                            miss ? RGB(255, 60, 60)
@@ -3368,7 +3185,6 @@ static void paintMain(HWND hwnd, HDC dc) {
       SelectObject(dc, ob);
       DeleteObject(pen);
     }
-    // status icons top-left
     std::wstring icons;
     bool hasAudio = false, hasMusic = false;
     int endAct = -1;
@@ -3408,7 +3224,6 @@ static void paintMain(HWND hwnd, HDC dc) {
                                  pic.bottom - 4}, RGB(255, 255, 255), 12,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     }
-    // number + name row
     wchar_t num[8];
     std::swprintf(num, 8, L"%02d", i + 1);
     roundRect(dc, {r.left + 6, r.bottom - 24, r.left + 36, r.bottom - 6}, 4,
@@ -3418,7 +3233,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     drawText(dc, g_presets[i].name,
              {r.left + 42, r.bottom - 26, r.right - 44, r.bottom - 4},
              playing ? kOrange : kText, 13);
-    // play badge bottom-right above name row
     RECT badge{r.right - 42, r.bottom - 72, r.right - 10, r.bottom - 40};
     HBRUSH br = CreateSolidBrush(playing ? kModeGreen : RGB(20, 20, 22));
     HGDIOBJ ob = SelectObject(dc, br);
@@ -3438,7 +3252,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     drawText(dc, L"＋ 保存预案", plus, kMuted, 15,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   }
-  // empty dashed slots fill the rest of the grid (like v0.20.13)
   int cols = presetCols(L);
   int total = (int)vis.size() + 1;
   for (int idx = total; idx < total + cols * 2; ++idx) {
@@ -3453,7 +3266,6 @@ static void paintMain(HWND hwnd, HDC dc) {
     DeleteObject(pen);
   }
   RestoreDC(dc, saved2);
-  // ---- status bar ----
   fillRect(dc, L.status, RGB(22, 22, 24));
   drawText(dc, L"版本 0.20.13 原生版", {12, L.status.top, 170, L.status.bottom},
            kMuted, 12);
@@ -3472,7 +3284,7 @@ static void paintMain(HWND hwnd, HDC dc) {
   GetLocalTime(&st);
   wchar_t tb[32];
   std::swprintf(tb, 32, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
-  if (g_moduleDrag >= 0) {  // dock preview
+  if (g_moduleDrag >= 0) {
     RECT zone = g_moduleDrag == 2
         ? (g_moduleDragPt.y < client.bottom / 2
                ? RECT{8, 42, client.right - 8, 42 + (L.presets.bottom - L.presets.top)}
@@ -3482,7 +3294,7 @@ static void paintMain(HWND hwnd, HDC dc) {
                ? RECT{8, L.canvas.top, 8 + (L.params.right - L.params.left), L.canvas.bottom}
                : RECT{client.right - 8 - (L.params.right - L.params.left),
                       L.canvas.top, client.right - 8, L.canvas.bottom});
-    if (g_moduleDrag == 0) {  // canvas takes the wide side
+    if (g_moduleDrag == 0) {
       zone = g_moduleDragPt.x < client.right / 2
           ? RECT{8, L.canvas.top, 8 + (L.canvas.right - L.canvas.left), L.canvas.bottom}
           : RECT{client.right - 8 - (L.canvas.right - L.canvas.left),
@@ -3496,11 +3308,9 @@ static void paintMain(HWND hwnd, HDC dc) {
                      L.status.bottom}, kMuted, 12,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 }
-
-// ---------- interaction ----------
 struct DragState {
   int layer = -1;
-  std::string mode;  // move | resize-xx | progress | volume
+  std::string mode;
   POINT startPt{};
   Rect orig{};
   RECT origRect{};
@@ -3509,18 +3319,12 @@ static DragState g_drag;
 static bool fieldClick(POINT pt);
 static void togglePause() {
   g_paused = !g_paused;
-  // one decode per layer: pausing it pauses canvas/回看/扩展屏 together.
-  // In 预编 this pauses only the editing canvas; live snapshot runs on.
   for (auto& l : g_layers)
     if (l->mpv && !l->audio) l->mpv->setPaused(g_paused);
   setStatus(g_paused ? L"已暂停" : L"播放中");
 }
-// Per-layer volume (Zhang 2026-12-30): each video row / the params
-// pill adjusts only that layer. Default single main audio stays:
-// first video audible; touching another layer's volume makes it
-// audible at its own level.
 static bool layerAudible(Layer* l) {
-  if (!g_realtime && l->video) return false;  // snapshot owns sound
+  if (!g_realtime && l->video) return false;
   if (g_multiAudio || l->audio || !l->video) return true;
   if (l->volumeTouched) return true;
   for (auto& o : g_layers)
@@ -3540,12 +3344,12 @@ static void setLayerVolume(Layer* l, int v) {
   if (v > 0) l->prevVolume = v;
   l->volume = v;
   l->volumeTouched = true;
-  g_fadeTarget = -1;  // manual adjust wins over preset fade
+  g_fadeTarget = -1;
   g_volume = v;
   refreshVolumes();
   InvalidateRect(g_main, nullptr, FALSE);
 }
-static void applyVolume(int v) {  // selected layer, else first video
+static void applyVolume(int v) {
   Layer* l = selLayer();
   if (!l) for (auto& o : g_layers) if (o->video) { l = o.get(); break; }
   setLayerVolume(l, v);
@@ -3562,7 +3366,7 @@ static void seekLayer(Layer* m, double frac) {
   double end = m->trimOut > 0 ? m->trimOut : dur;
   double t = m->trimIn + (end - m->trimIn) *
              std::max(0.0, std::min(1.0, frac));
-  m->mpv->seek(t);  // single decode: all three views seek together
+  m->mpv->seek(t);
   InvalidateRect(g_main, nullptr, FALSE);
 }
 static void seekMain(double frac) { seekLayer(mainLayer(), frac); }
@@ -3590,9 +3394,6 @@ static void openScreenMgmt();
 static void setMode(bool realtime);
 static void lockScreen();
 static std::wstring promptText(const wchar_t*, const std::wstring&);
-// Dark owner-draw menus (Zhang 2026-12-30: UI统一, no white system
-// menus). darkifyMenu converts any popup menu in place before it is
-// shown; mainProc draws items with the same palette/font as the UI.
 struct MenuItemData {
   std::wstring text;
   bool checked = false, grayed = false, separator = false, popup = false;
@@ -3649,7 +3450,7 @@ static int popupMenuAt(const std::vector<std::pair<UINT, std::wstring>>& items,
 }
 static void onButton(int id, POINT pt = {0, 0}) {
   switch (id) {
-    case 0: {  // add media
+    case 0: {
       std::wstring f = pickFile(false,
           L"媒体文件\0*.mp4;*.mkv;*.mov;*.avi;*.webm;*.png;*.jpg;*.jpeg;"
           L"*.gif;*.bmp;*.mp3;*.wav;*.flac\0所有文件\0*.*\0", nullptr);
@@ -3686,7 +3487,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
     case 7: setMode(true); break;
     case 8: setMode(false); break;
     case 9: lockScreen(); break;
-    case 10: {  // 文件
+    case 10: {
       int cmd = popupMenuAt({{101, L"新建工程"}, {102, L"打开工程…"},
                              {103, L"保存工程"}, {104, L"另存为…"},
                              {0, L""}, {105, L"添加素材…"},
@@ -3715,10 +3516,10 @@ static void onButton(int id, POINT pt = {0, 0}) {
       else if (cmd == 106) savePreset();
       break;
     }
-    case 11: {  // 设置: grouped submenus, tidy (Zhang 2026-12-30)
+    case 11: {
       auto chk = [](bool on) { return std::wstring(on ? L"✓ " : L""); };
       HMENU menu = CreatePopupMenu();
-      HMENU play = CreatePopupMenu();  // 播放
+      HMENU play = CreatePopupMenu();
       HMENU fade = CreatePopupMenu();
       AppendMenuW(fade, MF_STRING, 213, (chk(g_fadeMs == 0) + L"关").c_str());
       AppendMenuW(fade, MF_STRING, 214, (chk(g_fadeMs == 300) + L"300ms").c_str());
@@ -3730,21 +3531,21 @@ static void onButton(int id, POINT pt = {0, 0}) {
       AppendMenuW(play, MF_STRING, 204,
                   (chk(g_blackout) + L"黑屏（大屏黑、画布保留）").c_str());
       AppendMenuW(menu, MF_POPUP, (UINT_PTR)play, L"播放");
-      HMENU sound = CreatePopupMenu();  // 声音
+      HMENU sound = CreatePopupMenu();
       AppendMenuW(sound, MF_STRING, 201,
                   (chk(g_multiAudio) + L"允许多路声音").c_str());
       AppendMenuW(menu, MF_POPUP, (UINT_PTR)sound, L"声音");
-      HMENU pic = CreatePopupMenu();  // 画面
+      HMENU pic = CreatePopupMenu();
       AppendMenuW(pic, MF_STRING, 202, L"亮度/对比度复原");
       AppendMenuW(menu, MF_POPUP, (UINT_PTR)pic, L"画面");
-      HMENU font = CreatePopupMenu();  // 字体
+      HMENU font = CreatePopupMenu();
       AppendMenuW(font, MF_STRING, 209, (chk(g_uiFontPct == 85) + L"小").c_str());
       AppendMenuW(font, MF_STRING, 210, (chk(g_uiFontPct == 100) + L"中").c_str());
       AppendMenuW(font, MF_STRING, 211, (chk(g_uiFontPct == 115) + L"大").c_str());
       AppendMenuW(font, MF_STRING, 212, (chk(g_uiFontPct == 130) + L"特大").c_str());
       AppendMenuW(menu, MF_POPUP, (UINT_PTR)font, L"字体大小");
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-      HMENU proj = CreatePopupMenu();  // 工程
+      HMENU proj = CreatePopupMenu();
       AppendMenuW(proj, MF_STRING, 206, L"导出操作日志…");
       AppendMenuW(proj, MF_STRING, 207, L"批量重链缺失素材…");
       AppendMenuW(proj, MF_STRING, 208, L"立即备份工程");
@@ -3764,7 +3565,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
       } else if (cmd >= 209 && cmd <= 212) {
         g_uiFontPct = cmd == 209 ? 85 : cmd == 210 ? 100
                       : cmd == 211 ? 115 : 130;
-        {  // persist locally so restart keeps it
+        {
           HANDLE h = CreateFileW((exeDir() + L"\\adouplay-ui.txt").c_str(),
               GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -3799,7 +3600,6 @@ static void onButton(int id, POINT pt = {0, 0}) {
           setStatus(L"操作日志已导出：" + fileNameOf(f));
         }
       } else if (cmd == 207) {
-        // batch relink: pick a folder, match missing media by file name
         wchar_t dir[MAX_PATH]{};
         BROWSEINFOW bi{}; bi.hwndOwner = g_main; bi.pszDisplayName = dir;
         bi.lpszTitle = L"选择素材所在文件夹（按文件名批量重链）";
@@ -3841,7 +3641,7 @@ static void onButton(int id, POINT pt = {0, 0}) {
       }
       break;
     }
-    case 12: {  // 布局
+    case 12: {
       int cmd = popupMenuAt({{301, L"恢复默认布局"},
                              {302, L"画布缩放复位"},
                              {303, L"预案大小复位（208）"}},
@@ -3881,7 +3681,6 @@ static void onButton(int id, POINT pt = {0, 0}) {
     case 32: SendMessageW(g_main, WM_CLOSE, 0, 0); break;
   }
 }
-// hit test layer handles/edges/interior in client coords
 static std::string hitLayer(const Layout& L, int idx, POINT pt) {
   RECT r = layerClientRect(L, g_layers[idx]->rect);
   const int e = 7;
@@ -3911,7 +3710,7 @@ static void beginDrag(int layer, const std::string& mode, POINT pt) {
   SetCapture(g_main);
 }
 static void dragMove(POINT pt) {
-  {  // coalesce queued mouse moves: only the latest position matters
+  {
     MSG m;
     while (PeekMessageW(&m, g_main, WM_MOUSEMOVE, WM_MOUSEMOVE,
                         PM_REMOVE))
@@ -4021,9 +3820,9 @@ static void dragMove(POINT pt) {
   g_snap = adou::geo::snapLayerRect(r, g_drag.mode, others, {kStage}, 12);
   g_layers[g_drag.layer]->rect = g_snap.rect;
   syncLayerChildren();
-  if (g_realtime) syncOutputPositions();  // mirrors follow same frame
-  invalidateCanvas();  // canvas only, not the whole window
-  invalidateParams();  // position numbers follow
+  if (g_realtime) syncOutputPositions();
+  invalidateCanvas();
+  invalidateParams();
 }
 static void endDrag() {
   if (g_moduleDrag >= 0) {
@@ -4031,13 +3830,13 @@ static void endDrag() {
     POINT pt = g_moduleDragPt;
     bool left = pt.x < c.right / 3, right = pt.x > c.right * 2 / 3;
     bool top = pt.y < c.bottom / 3, bottom = pt.y > c.bottom * 2 / 3;
-    if (g_moduleDrag == 1) {  // params
+    if (g_moduleDrag == 1) {
       if (left) g_layoutMode |= 1;
       else if (right) g_layoutMode &= ~1;
-    } else if (g_moduleDrag == 0) {  // canvas
+    } else if (g_moduleDrag == 0) {
       if (right) g_layoutMode |= 1;
       else if (left) g_layoutMode &= ~1;
-    } else {  // presets
+    } else {
       if (top) g_layoutMode |= 2;
       else if (bottom) g_layoutMode &= ~2;
     }
@@ -4059,7 +3858,6 @@ static void endDrag() {
 static bool pointIn(const RECT& r, POINT p) {
   return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
 }
-// ---------- parameter field interaction ----------
 static void afterParamChange(Layer* l) {
   g_dirty = true;
   applyLayerParams(l);
@@ -4203,7 +4001,6 @@ static bool fieldClick(POINT pt) {
         l->endAction = EA_JUMP;
         l->jumpPreset = cmd - 100;
       }
-      // sole auto-save exception: end action writes back to preset
       if (g_playingPreset >= 0 &&
           g_playingPreset < (int)g_presets.size()) {
         auto& items = g_presets[g_playingPreset].items;
@@ -4246,7 +4043,6 @@ static bool fieldClick(POINT pt) {
         double t = dur * (double)(pt.x - f.rc.left) /
                    std::max(1L, f.rc.right - f.rc.left);
         double out = l->trimOut > 0 ? l->trimOut : dur;
-        // trim handles snap to playhead and both ends
         double play = l->mpv ? l->mpv->timePos.load() : -1;
         for (double t2 : {0.0, dur, play})
           if (t2 >= 0 && std::abs(t - t2) <= 0.15) t = t2;
@@ -4265,7 +4061,6 @@ static bool fieldClick(POINT pt) {
   }
   return false;
 }
-
 static void mainMouseDown(POINT pt, bool dbl) {
   Layout L = layoutOf(g_main);
   for (auto& b : topButtons(L))
@@ -4289,7 +4084,7 @@ static void mainMouseDown(POINT pt, bool dbl) {
   if (!dbl && pointIn(dimSliderRect(L), pt)) {
     beginDrag(-1, "dim", pt); dragMove(pt); return;
   }
-  if (!dbl) {  // module headers drag to dock (canvas/params/presets)
+  if (!dbl) {
     RECT ch{L.canvas.left, L.canvas.top, L.canvas.left + 180, L.canvas.top + 28};
     RECT ph{L.params.left, L.params.top, L.params.left + 180, L.params.top + 28};
     RECT rh{L.presets.left, L.presets.top, L.presets.left + 160, L.presets.top + 28};
@@ -4315,7 +4110,6 @@ static void mainMouseDown(POINT pt, bool dbl) {
     return;
   }
   if (!dbl && pointIn(L.params, pt) && fieldClick(pt)) return;
-  // progress rows in params (above media name): pause/seek/volume
   {
     auto vids = videoLayers();
     for (size_t vi = 0; vi < g_progressRows.size() && vi < vids.size();
@@ -4351,7 +4145,6 @@ static void mainMouseDown(POINT pt, bool dbl) {
       return;
     }
   }
-  // preset title row: 调整大小 slider / 快捷键设置
   {
     RECT client;
     GetClientRect(g_main, &client);
@@ -4373,7 +4166,6 @@ static void mainMouseDown(POINT pt, bool dbl) {
       return;
     }
   }
-  // group tabs
   {
     int gx = 58;
     for (size_t gi = 0; gi < g_groups.size(); ++gi) {
@@ -4393,8 +4185,6 @@ static void mainMouseDown(POINT pt, bool dbl) {
       return;
     }
   }
-  // presets: single click selects only (实时) / loads (预编);
-  // double click / play badge plays (实时) or loads (预编)
   {
     auto vis = visiblePresets();
     for (size_t vi = 0; vi < vis.size(); ++vi) {
@@ -4429,7 +4219,6 @@ static void mainMouseDown(POINT pt, bool dbl) {
     RECT plus = presetSlotRect(L, (int)vis.size());
     if (pointIn(plus, pt)) { if (!dbl) savePreset(); return; }
   }
-  // layers topmost first
   for (int i = (int)g_layers.size() - 1; i >= 0; --i) {
     std::string mode = hitLayer(L, i, pt);
     if (!mode.empty()) {
@@ -4468,14 +4257,9 @@ static void mainMouseDown(POINT pt, bool dbl) {
     InvalidateRect(g_main, nullptr, FALSE);
   }
 }
-
-// ---------- menus / mode / lock / groups ----------
 static void openScreenMgmt();
 static std::wstring promptText(const wchar_t* title,
                                const std::wstring& initial);
-// Move one layer's decode between stage (realtime) and canvas
-// (preedit editing), restarting mpv at the same position. Views
-// never get their own decoder in realtime.
 static void moveLayerDecode(Layer* l, bool toStage) {
   if (!l || !l->video || l->cloneOfId >= 0) return;
   double at = l->mpv ? l->mpv->timePos.load() : l->trimIn;
@@ -4495,10 +4279,6 @@ static void moveLayerDecode(Layer* l, bool toStage) {
   if (paused) l->mpv->setPaused(true);
   applyLayerParams(l);
 }
-// Entering 预编: freeze the live picture into a snapshot decoding on
-// the stage (output/回看 keep showing it, sound stays with it), then
-// move canvas decodes onto the canvas for editing. This is the only
-// time two decodes of a file exist, because contents differ.
 static void snapshotLiveToStage() {
   ensureStage();
   clearOutputLayers();
@@ -4559,15 +4339,15 @@ static void snapshotLiveToStage() {
 static void setMode(bool realtime) {
   if (g_realtime == realtime) return;
   if (!realtime) {
-    snapshotLiveToStage();  // live keeps playing, untouched
+    snapshotLiveToStage();
     g_realtime = false;
     for (auto& l : g_layers) moveLayerDecode(l.get(), false);
-    refreshVolumes();  // canvas muted in preedit, snapshot owns sound
-    rebuildThumbs();        // 回看/output mirror snapshot stage
+    refreshVolumes();
+    rebuildThumbs();
     setStatus(L"预编模式：编辑不影响直播输出");
   } else {
     g_realtime = true;
-    clearOutputLayers();    // snapshot done, canvas becomes live
+    clearOutputLayers();
     ensureStage();
     for (auto& l : g_layers) moveLayerDecode(l.get(), true);
     refreshVolumes();
@@ -4635,9 +4415,6 @@ static void lockScreen() {
     g_locked = true;
   }
 }
-// Dark dialogs (Zhang 2026-12-30: white system popups clash with
-// the dark UI). Input prompts and confirmations share one style:
-// dark panel, orange primary button, UI font size follows setting.
 struct PromptState {
   std::wstring result, title, msg;
   bool done = false, ok = false;
@@ -4717,8 +4494,6 @@ static HWND makeDarkDialog(PromptState& st, int w, int h) {
   RECT rc; GetWindowRect(g_main, &rc);
   int sc = g_uiFontPct;
   w = w * sc / 100; h = h * sc / 100;
-  // centred on the main window, clamped inside the work area so a
-  // dialog never lands half off-screen (Zhang: 弹框奇奇怪怪)
   RECT wa{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
   int dx = rc.left + ((rc.right - rc.left) - w) / 2;
   int dy = rc.top + ((rc.bottom - rc.top) - h) / 2;
@@ -4750,7 +4525,6 @@ static void runDarkDialog(HWND dlg, PromptState& st) {
   EnableWindow(g_main, TRUE);
   SetForegroundWindow(g_main);
 }
-// mode: 0 = OK only, 1 = Yes/No, 2 = Yes/No/Cancel
 static int darkBox(const wchar_t* title, const std::wstring& msg, int mode) {
   PromptState st; st.title = title; st.msg = msg;
   HWND dlg = makeDarkDialog(st, 440, 190);
@@ -4809,8 +4583,6 @@ static void addWidgetAt(int type, double lx, double ly, bool hasPoint) {
   InvalidateRect(g_main, nullptr, FALSE);
 }
 static void addWidget(int type) { addWidgetAt(type, 0, 0, false); }
-// Clone shares the source decode/progress (video/audio/image frame);
-// widget clone is an independent copy so its text can differ.
 static void cloneSelected() {
   Layer* src = selLayer();
   if (!src) return;
@@ -4837,7 +4609,6 @@ static void cloneSelected() {
                                                        : src->id;
   if (src->image) {
     l->img.reset(Gdiplus::Image::FromFile(src->path.c_str()));
-    // clone shares the source animation clock: same frame, always
     initGifAnim(l->img.get(), src->path, l->gif, src->gif.startTick);
     l->gif.frozen = src->gif.frozen;
   }
@@ -4861,7 +4632,6 @@ static void eraseLayerRaw(int idx) {
 static void deleteLayerAt(int idx) {
   if (idx < 0 || idx >= (int)g_layers.size()) return;
   int id = g_layers[idx]->id;
-  // clones of a deleted source would show nothing: delete them too
   for (int i = (int)g_layers.size() - 1; i >= 0; --i)
     if (i != idx && g_layers[i]->cloneOfId == id) {
       eraseLayerRaw(i);
@@ -4874,8 +4644,6 @@ static void deleteLayerAt(int idx) {
   else rebuildThumbs();
   InvalidateRect(g_main, nullptr, FALSE);
 }
-// Sole autosave exception: end action / dwell edits write back to
-// the playing preset's matching item only.
 static void autosaveEndAction(int layerIdx) {
   if (!g_realtime || g_playingPreset < 0 ||
       g_playingPreset >= (int)g_presets.size())
@@ -4913,7 +4681,6 @@ static void canvasRightClick(POINT pt) {
     AppendMenuW(menu, MF_STRING | (hit == 0 ? MF_GRAYED : 0), 8,
                 L"下移一层");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    // 播完/到时动作 submenu with current checkmark; 跳指定 lists presets
     HMENU endSub = CreatePopupMenu();
     auto chk = [&](int a) {
       return MF_STRING | (l->endAction == a ? MF_CHECKED : 0);
@@ -4988,7 +4755,7 @@ static void canvasRightClick(POINT pt) {
   if (cmd >= 20 && cmd <= 24) {
     double lx, ly;
     toLogical(L, pt.x, pt.y, lx, ly);
-    addWidgetAt(cmd - 20, lx, ly, true);  // lands where clicked
+    addWidgetAt(cmd - 20, lx, ly, true);
     return;
   }
   if (cmd == 25) { onButton(0); return; }
@@ -5032,7 +4799,6 @@ static void canvasRightClick(POINT pt) {
           std::swap(g_layers[hit], g_layers[other]);
           g_selected = other;
           g_dirty = true;
-          // stage child z-order follows layer order
           for (auto& lp : g_layers)
             if (lp->child && g_stage &&
                 GetParent(lp->child) == g_stage)
@@ -5217,8 +4983,6 @@ static void groupRightClick(int gi, POINT pt) {
   g_dirty = true;
   InvalidateRect(g_main, nullptr, FALSE);
 }
-
-// ---------- timer work: end actions, clone, missing, 回看 ----------
 static void fireEndAction(Layer* l) {
   if (l->endFired) return;
   l->endFired = true;
@@ -5234,7 +4998,7 @@ static void fireEndAction(Layer* l) {
       break;
     case EA_FREEZE:
       if (l->mpv) l->mpv->setPaused(true);
-      l->gif.frozen = true;  // GIF holds its last frame
+      l->gif.frozen = true;
       break;
     case EA_NEXT:
       if (!g_presets.empty() && g_realtime)
@@ -5249,7 +5013,7 @@ static void fireEndAction(Layer* l) {
 }
 static void timerWork() {
   captureCloneFrames();
-  {  // undo snapshot diff (1s), autosave backup (60s), preset fade
+  {
     static int tick = 0;
     ++tick;
     if (g_fadeTarget >= 0) {
@@ -5306,9 +5070,7 @@ static void timerWork() {
   if (g_output) InvalidateRect(g_output, nullptr, FALSE);
 }
 static void updateThumb() { updateThumbs(); }
-
 static LRESULT CALLBACK layerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-  // Forward drags that land on the mpv child frame area to main logic.
   if (msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP) {
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ClientToScreen(hwnd, &pt);
@@ -5319,8 +5081,6 @@ static LRESULT CALLBACK layerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_RBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
-    // video area is covered by this child in 预编/audio: right-click
-    // must still reach the layer menu (was dead before).
     POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     ClientToScreen(hwnd, &pt);
     ScreenToClient(g_main, &pt);
@@ -5341,8 +5101,6 @@ static LRESULT CALLBACK outputChildProc(HWND hwnd, UINT msg, WPARAM wp,
 static LRESULT CALLBACK outputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_PAINT: {
-      // Black base only: the picture is the DWM mirror of the stage
-      // (same decode as canvas/回看), composited above this.
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd, &ps);
       RECT c; GetClientRect(hwnd, &c);
@@ -5373,9 +5131,6 @@ static LRESULT CALLBACK outputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
-// Stage paint: images/widgets under the mpv children. Realtime draws
-// canvas layers; 预编 draws the live snapshot. Video/clone areas are
-// covered by mpv children / DWM clone mirrors.
 static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_PAINT) {
     PAINTSTRUCT ps;
@@ -5423,8 +5178,6 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (l->image)
           drawImage(l->img.get(), l->gif, l->rect, l->keepRatio);
       }
-      // held old picture during seamless switch (under old mpv
-      // children, above new layers)
       for (auto& l : g_retiringLayers) {
         if (l->widget)
           drawWidget(l->rect, l->widgetType, l->text, l->widgetDur,
@@ -5467,10 +5220,10 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
       DragAcceptFiles(hwnd, TRUE);
       SetTimer(hwnd, 1, 250, nullptr);
-      SetTimer(hwnd, 2, 50, nullptr);  // GIF animation clock
+      SetTimer(hwnd, 2, 50, nullptr);
       return 0;
     case WM_TIMER:
-      if (wp == 2) {  // 50ms: seamless switch release + GIF clock
+      if (wp == 2) {
         checkRetiringLayers();
         static double last = 0;
         double now = GetTickCount64() / 1000.0;
@@ -5491,7 +5244,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       g_caretOn = !g_caretOn;
-      {  // playing preset thumbnail: real picture, low frequency
+      {
         static int tick = 0;
         if (++tick % 8 == 0 && g_playingPreset >= 0 &&
             g_playingPreset < (int)g_presets.size() && g_realtime &&
@@ -5500,8 +5253,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       timerWork();
       updateThumb();
-      {  // stage repaint only when image/widget content changes;
-         // repainting every 250ms made dragged-in images flash
+      {
         static std::wstring sig;
         std::wstring cur;
         for (auto& l : g_layers)
@@ -5518,8 +5270,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           if (g_stage) InvalidateRect(g_stage, nullptr, FALSE);
         }
       }
-      {  // progress/time/status only: full repaint every 250ms
-         // made dragging and typing stutter
+      {
         Layout L = layoutOf(hwnd);
         InvalidateRect(hwnd, &L.params, FALSE);
         InvalidateRect(hwnd, &L.status, FALSE);
@@ -5608,9 +5359,6 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 1;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK: {
-      // click elsewhere commits + unfocuses any numeric edit
-      // (Zhang: orange frame stayed after clicking away); clicking
-      // the same field re-enters editing right after.
       if (!g_editId.empty()) {
         if (!g_editBuf.empty() && g_editBuf != L"-")
           applyFieldNumber(g_editId,
@@ -5675,7 +5423,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         Layout L = layoutOf(hwnd);
         for (auto& btn : topButtons(L))
           if (pointIn(btn.rc, pt)) return HTCLIENT;
-        return HTCAPTION;  // blank top bar drags the window
+        return HTCAPTION;
       }
       return HTCLIENT;
     }
@@ -5749,7 +5497,6 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
-      // preset shortcut keys
       if (wp > 32 && wp < 127) {
         wchar_t key = towupper((wchar_t)wp);
         for (size_t i = 0; i < g_presets.size(); ++i)
@@ -5831,7 +5578,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DROPFILES: {
       HDROP drop = (HDROP)wp;
       POINT pt;
-      DragQueryPoint(drop, &pt);  // client coords
+      DragQueryPoint(drop, &pt);
       Layout L = layoutOf(hwnd);
       double lx, ly;
       toLogical(L, pt.x, pt.y, lx, ly);
@@ -5956,29 +5703,19 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
-
-// ---------- screen management (v0.20.13 original design) ----------
-// Left column: 显示器 (top) / 屏幕 (bottom), ＋ add, eye, delete.
-// ① 屏幕映射到显示器: display thin frames (name outside/above) with
-//    every screen's mapping block on them (may span displays).
-// ② 实际舞台: every screen's stage block. Left/right edited
-//    independently, neither follows the other (Zhang 2026-12-22).
-// Params below follow the selected object; 显示标识 / 放大 in the
-// header; 应用 applies without closing, 确认 applies+closes,
-// 取消/Esc/✕ reverts everything since open.
 struct DisplayCfg {
   std::wstring name; RECT rc{}; bool primary = false;
-  int physW = 1920, physH = 1080;      // 物理尺寸 (editable)
-  double planeX = 0, planeY = 0;       // position on mapping plane
-  bool visible = true;                 // eye toggle
-  bool forceShow = false;              // eye forced empty frame on
-  bool bound = true;                   // bound to a GPU output (rc)
+  int physW = 1920, physH = 1080;
+  double planeX = 0, planeY = 0;
+  bool visible = true;
+  bool forceShow = false;
+  bool bound = true;
 };
 struct ScreenCfg {
   std::wstring name;
-  int displayIdx = 0;                  // derived on apply, -1 unmapped
-  Rect mapRect{0, 0, 1920, 1080};      // mapping plane coords
-  Rect stageRect{0, 0, 1920, 1080};    // actual stage coords
+  int displayIdx = 0;
+  Rect mapRect{0, 0, 1920, 1080};
+  Rect stageRect{0, 0, 1920, 1080};
   double rotation = 0;
 };
 static std::vector<DisplayCfg> g_displays;
@@ -5991,8 +5728,6 @@ static Rect stageUnion(const std::vector<ScreenCfg>& screens) {
   for (auto& s : screens) u = adou::scr::unionRect(u, s.stageRect);
   return (u.width > 0 && u.height > 0) ? u : Rect{0, 0, 1920, 1080};
 }
-// Shift screens (+layers/presets when asked) so stage union starts
-// at 0,0. Stage position never shows negative origin (-480 bug).
 static void normalizeStageOrigin(bool shiftContent) {
   if (g_screens.empty()) return;
   std::vector<Rect> rects;
@@ -6050,8 +5785,6 @@ static void initScreenModel() {
   g_screens.push_back(sc);
   kStage = stageUnion(g_screens);
 }
-// Output pixel rect for screen i: its mapping block scaled from the
-// display it mostly covers (res/phys). One window per screen.
 static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
                                 Rect* srcStage) {
   if (i < 0 || i >= (int)g_screens.size() || g_displays.empty())
@@ -6060,7 +5793,7 @@ static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
   int best = -1; double bestArea = 0;
   for (size_t j = 0; j < g_displays.size(); ++j) {
     auto& d = g_displays[j];
-    if (!d.bound || d.primary) continue;  // primary not for output
+    if (!d.bound || d.primary) continue;
     Rect pr = displayPlaneRect(d);
     double ix = std::max(0.0, std::min(sc.mapRect.x + sc.mapRect.width,
                                        pr.x + pr.width) -
@@ -6070,7 +5803,7 @@ static bool screenOutputRectFor(int i, RECT& out, std::wstring& target,
                                   std::max(sc.mapRect.y, pr.y));
     if (ix * iy > bestArea) { bestArea = ix * iy; best = (int)j; }
   }
-  if (best < 0) return false;  // no overlap: does not output
+  if (best < 0) return false;
   auto& d = g_displays[best];
   Rect inter = adou::scr::intersectRect(sc.mapRect, displayPlaneRect(d));
   if (inter.width <= 0 || inter.height <= 0) return false;
@@ -6204,23 +5937,19 @@ static double screenRotationFwd(int i) {
   if (i < 0 || i >= (int)g_screens.size()) return 0;
   return g_screens[i].rotation;
 }
-
 struct ScreenDlgState {
   std::vector<DisplayCfg> displays;
   std::vector<ScreenCfg> screens;
   int selDisplay = 0, selScreen = 0;
-  bool focusScreen = true;   // params follow last-selected kind
-  double zoomMap = 1, zoomStage = 1;  // 1 = fit
+  bool focusScreen = true;
+  double zoomMap = 1, zoomStage = 1;
   bool maximized = false;
   RECT restoreRc{};
-  // drag: kind 0 none 1 screen-map 2 screen-stage 3 display
   int dragKind = 0, dragIdx = -1;
-  std::string dragMode;      // move / resize-e ...
+  std::string dragMode;
   POINT dragStart{}; Rect dragOrig{}; double dragScale = 1;
   bool rotating = false;
-  // snapping (all boxes): guides in plane/stage coords, zone 1=map 2=stage
   SnapResult snap; int snapZone = 0;
-  // inline numeric editing (params + 物理尺寸 in the list)
   int editField = -1; std::wstring editBuf;
   bool editSelectAll = false; bool caretOn = true;
   std::wstring toast;
@@ -6233,7 +5962,6 @@ static const COLORREF kScreenColors[] = {
 static COLORREF screenColor(int i) {
   return kScreenColors[((i % 6) + 6) % 6];
 }
-// layout: header 52, left col 216, two zones, params 168, footer 56
 struct SdlgLayout {
   RECT left, mapHead, stageHead, mapZone, stageZone, mapParams,
       stageParams, footer;
@@ -6274,8 +6002,6 @@ static RECT zoneRect(const ZoneView& v, const Rect& r) {
 }
 static bool displayShown(const ScreenDlgState& st, int i) {
   auto& d = st.displays[i];
-  // Only the primary display frame is hidden (not recommended for
-  // output); every other display frame shows, empty or not.
   return adou::scr::displayShownInMap(d.primary, d.visible, d.forceShow);
 }
 static Rect mapBounds(const ScreenDlgState& st) {
@@ -6289,7 +6015,6 @@ static Rect mapBounds(const ScreenDlgState& st) {
 static void applyScreenModel(const ScreenDlgState& st) {
   g_displays = st.displays;
   g_screens = st.screens;
-  // derive each screen's display from where its block sits
   for (size_t i = 0; i < g_screens.size(); ++i) {
     RECT r; std::wstring t;
     g_screens[i].displayIdx = -1;
@@ -6303,7 +6028,7 @@ static void applyScreenModel(const ScreenDlgState& st) {
     }
     (void)r; (void)t;
   }
-  normalizeStageOrigin(true);  // origin 0,0; layers shift with stage
+  normalizeStageOrigin(true);
   logOutput("screen model applied screens=" +
             std::to_string(g_screens.size()) + " displays=" +
             std::to_string(g_displays.size()));
@@ -6341,12 +6066,11 @@ static void showIdentify() {
     }
   }
 }
-// numeric fields: id encodes target; values read/written by kind
 enum SField {
   SF_NONE = -1, SF_PHYS_W = 0, SF_PHYS_H, SF_DISP_X, SF_DISP_Y,
   SF_MAP_X, SF_MAP_Y, SF_MAP_W, SF_MAP_H, SF_ROT,
   SF_STAGE_X, SF_STAGE_Y, SF_STAGE_W, SF_STAGE_H,
-  SF_LIST_PHYS_W = 100,  // + display index * 2
+  SF_LIST_PHYS_W = 100,
 };
 struct SFieldRect { RECT rc; int id; };
 static std::vector<SFieldRect> g_sfields;
@@ -6493,7 +6217,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
   RECT c; GetClientRect(hwnd, &c);
   fillRect(dc, c, kBg);
   SdlgLayout L = sdlgLayout(hwnd);
-  // header
   drawText(dc, L"屏幕管理", {16, 10, 130, 44}, kText, 18,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
   drawText(dc, L"新显示器点 ＋ 手动添加；左边是屏幕映射到显示器上占的位置，"
@@ -6510,7 +6233,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   drawText(dc, L"✕", closeBtn, kMuted, 16,
            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  // left column
   int y = L.left.top;
   auto groupHead = [&](const wchar_t* label) {
     drawText(dc, label, {16, y, 160, y + 28}, kText, 14,
@@ -6569,7 +6291,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
              11);
     y += 58;
   }
-  // zone headers with zoom controls
   auto zoneHead = [&](const RECT& h, const wchar_t* title,
                       const wchar_t* hint) {
     drawText(dc, title, {h.left, h.top, h.left + 220, h.bottom}, kText, 13,
@@ -6589,19 +6310,17 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
   zoneHead(L.stageHead, L"② 实际舞台", L"实际舞台屏幕大小/位置/旋转");
   roundRect(dc, L.mapZone, 8, RGB(22, 22, 26), RGB(60, 60, 66), 1);
   roundRect(dc, L.stageZone, 8, RGB(22, 22, 26), RGB(60, 60, 66), 1);
-  // dot grid
   for (const RECT* z : {&L.mapZone, &L.stageZone})
     for (int gy = z->top + 18; gy < z->bottom - 6; gy += 22)
       for (int gx = z->left + 18; gx < z->right - 6; gx += 22)
         SetPixel(dc, gx, gy, RGB(58, 58, 66));
-  // ① displays: thin frame, name outside/above; then all screen blocks
   ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
   for (size_t i = 0; i < st->displays.size(); ++i) {
     auto& d = st->displays[i];
-    if (!displayShown(*st, (int)i)) continue;  // primary frame hidden
+    if (!displayShown(*st, (int)i)) continue;
     RECT r = zoneRect(mv, displayPlaneRect(d));
     bool sel = (int)i == st->selDisplay && !st->focusScreen;
-    frameRect(dc, r, sel ? kOrange : RGB(64, 160, 255), 2);  // blue frame
+    frameRect(dc, r, sel ? kOrange : RGB(64, 160, 255), 2);
     drawText(dc, d.name + L" · 物理 " + std::to_wstring(d.physW) + L"×" +
                      std::to_wstring(d.physH),
              {r.left, r.top - 20, r.right, r.top - 2},
@@ -6623,7 +6342,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if ((int)i == st->selScreen && st->focusScreen) drawHandles(dc, r, col);
   }
-  // ② actual stage: all blocks, rotated outline for the selected
   Rect sb = stageUnion(st->screens);
   ZoneView sv = zoneView(L.stageZone, sb, st->zoomStage);
   for (size_t i = 0; i < st->screens.size(); ++i) {
@@ -6665,7 +6383,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
       SelectObject(dc, o2); DeleteObject(kb);
     }
   }
-  // snap guides (orange, same as canvas) in the dragged zone
   if (st->dragKind && (st->snap.hasGuideX || st->snap.hasGuideY)) {
     bool stage = st->snapZone == 2;
     const ZoneView& v = stage ? sv : mv;
@@ -6682,7 +6399,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
     }
     SelectObject(dc, old); DeleteObject(pen);
   }
-  // params: left follows selection, right always actual stage
   roundRect(dc, L.mapParams, 8, kPanel, RGB(60, 60, 66), 1);
   roundRect(dc, L.stageParams, 8, kPanel, RGB(60, 60, 66), 1);
   int px = L.mapParams.left + 14, pw = L.mapParams.right - L.mapParams.left - 28;
@@ -6760,7 +6476,6 @@ static void paintScreenDlg(HWND hwnd, HDC dc) {
                      fmtNum(fp.height) + L"（左右各改各的）",
              {qx, qy + 130, qx + qw, qy + 152}, kOrange, 11);
   }
-  // footer
   drawText(dc, st->toast.empty()
                    ? L"删除在列表每一项右边；取消撤销本次修改（自动检测的显示器保留）。"
                    : st->toast,
@@ -6797,7 +6512,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       HBITMAP bmp = CreateCompatibleBitmap(dc, std::max(1L, c.right),
                                            std::max(1L, c.bottom));
       HGDIOBJ ob = SelectObject(mem, bmp);
-      paintScreenDlg(hwnd, mem);  // double-buffered: no flicker
+      paintScreenDlg(hwnd, mem);
       BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
       SelectObject(mem, ob); DeleteObject(bmp); DeleteDC(mem);
       EndPaint(hwnd, &ps);
@@ -6845,11 +6560,10 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       }
       return 0;
     case WM_LBUTTONDOWN: {
-      sdlgCommitEdit(st);  // click elsewhere commits + unfocuses
+      sdlgCommitEdit(st);
       POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
       RECT c; GetClientRect(hwnd, &c);
       SdlgLayout L = sdlgLayout(hwnd);
-      // header buttons
       RECT idBtn{c.right - 292, 12, c.right - 196, 42};
       RECT maxBtn{c.right - 186, 12, c.right - 90, 42};
       RECT closeBtn{c.right - 44, 12, c.right - 12, 42};
@@ -6877,7 +6591,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         redraw(); return 0;
       }
-      // footer buttons
       for (int i = 0; i < 3; ++i) {
         RECT r{c.right - 332 + i * 108, L.footer.top + 4,
                c.right - 332 + i * 108 + 96, L.footer.bottom - 4};
@@ -6889,7 +6602,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         } else { st->done = true; DestroyWindow(hwnd); }
         redraw(); return 0;
       }
-      // zoom buttons
       for (int zone = 0; zone < 2; ++zone) {
         RECT h = zone ? L.stageHead : L.mapHead;
         for (int i = 0; i < 3; ++i) {
@@ -6904,7 +6616,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
           redraw(); return 0;
         }
       }
-      // numeric fields (params + list 物理尺寸)
       for (auto& f : g_sfields) {
         if (!pointIn(f.rc, pt)) continue;
         sdlgCommitEdit(st);
@@ -6914,17 +6625,15 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         st->editField = f.id;
         st->editBuf = fmtNum(sfieldValue(st, f.id));
-        st->editSelectAll = true;  // click: select all + caret
+        st->editSelectAll = true;
         st->caretOn = true;
         SetFocus(hwnd);
         redraw(); return 0;
       }
       sdlgCommitEdit(st);
-      // left column
       int y = L.left.top;
       RECT plusD{184, y + 1, 212, y + 29};
       if (pointIn(plusD, pt)) {
-        // add display: first GPU output not already bound
         auto mons = enumMonitors();
         bool added = false;
         for (auto& m : mons) {
@@ -6974,7 +6683,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
             st->displays[i].forceShow = false;
           } else {
             st->displays[i].visible = true;
-            st->displays[i].forceShow = true;  // eye brings empty frame
+            st->displays[i].forceShow = true;
           }
           st->selDisplay = (int)i; st->focusScreen = false;
         } else {
@@ -7016,7 +6725,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
         }
         redraw(); return 0;
       }
-      // 显卡输出 field: dropdown to pick the GPU output
       if (!st->focusScreen && st->selDisplay >= 0 &&
           st->selDisplay < (int)st->displays.size()) {
         int pw = L.mapParams.right - L.mapParams.left - 28;
@@ -7075,7 +6783,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
           redraw(); return 0;
         }
       }
-      // name field click renames the selected screen/display
       {
         int pw2 = L.mapParams.right - L.mapParams.left - 28;
         RECT nr{L.mapParams.left + 14 + 76, L.mapParams.top + 40,
@@ -7096,7 +6803,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
           redraw(); return 0;
         }
       }
-      // zone blocks: topmost (last drawn) first
       ZoneView mv = zoneView(L.mapZone, mapBounds(*st), st->zoomMap);
       ZoneView sv = zoneView(L.stageZone, stageUnion(st->screens),
                              st->zoomStage);
@@ -7168,7 +6874,7 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
                      3.141592653589793;
         double ra = std::lround(ang);
         for (double t : {0.0, 90.0, -90.0, 180.0, -180.0})
-          if (std::abs(ra - t) <= 4) ra = t;  // rotation snap
+          if (std::abs(ra - t) <= 4) ra = t;
         st->screens[st->selScreen].rotation = ra;
         redraw(); return 0;
       }
@@ -7178,9 +6884,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
       Rect nr = adou::geo::dragLayerRect(st->dragOrig, st->dragMode, dx, dy);
       nr.width = std::max(16.0, nr.width);
       nr.height = std::max(16.0, nr.height);
-      // All boxes snap: mapping block <-> other screens + display
-      // frames; stage block <-> other stage blocks; display frame
-      // <-> other displays + screen blocks. Edge/centre, guides.
       {
         std::vector<Rect> refs;
         if (st->dragKind == 1) {
@@ -7198,8 +6901,6 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
               refs.push_back(displayPlaneRect(st->displays[i]));
           for (auto& sc : st->screens) refs.push_back(sc.mapRect);
         }
-        // same screen-feel as canvas (12 units at canvas scale):
-        // ~7 screen px in this zone, clamped so it never sticks hard
         double thr = std::max(12.0, std::min(96.0,
             7.0 / std::max(0.01, st->dragScale)));
         st->snap = adou::geo::snapLayerRect(nr, st->dragMode, refs, {}, thr);
@@ -7248,9 +6949,6 @@ static void registerScreenDlgClass() {
   RegisterClassW(&wc);
   registered = true;
 }
-// Demo state for --screenshot-screen (CI capture only), shaped like
-// the v0.20.13 screenshot: one display carrying two 960-wide screens,
-// stage sizes differ from mapping (independent editing).
 static ScreenDlgState demoScreenState() {
   ScreenDlgState st;
   DisplayCfg d1; d1.name = L"显示器 1"; d1.primary = false;
@@ -7261,15 +6959,13 @@ static ScreenDlgState demoScreenState() {
   st.displays = {d1, d2};
   ScreenCfg s1; s1.name = L"屏幕 1"; s1.displayIdx = 0;
   s1.mapRect = {0, 0, 960, 1080}; s1.stageRect = {0, 0, 1920, 1080};
-  s1.rotation = 180;  // demo: output picture upside down
+  s1.rotation = 180;
   ScreenCfg s2; s2.name = L"屏幕 2"; s2.displayIdx = 0;
   s2.mapRect = {960, 0, 960, 1080}; s2.stageRect = {1920, 0, 960, 1080};
   st.screens = {s1, s2};
   st.selDisplay = 0; st.selScreen = 1; st.focusScreen = true;
   st.editField = SF_STAGE_X; st.editBuf = L"1920";
   st.editSelectAll = true; st.caretOn = true;
-  // demo snap guides for screenshot: screen 2 left edge snapped to
-  // screen 1 right edge / display centre line x=960, centre y=540
   st.dragKind = 1; st.dragIdx = 1; st.snapZone = 1;
   st.snap.hasGuideX = true; st.snap.guideX = 960;
   st.snap.hasGuideY = true; st.snap.guideY = 540;
@@ -7281,7 +6977,7 @@ static void openScreenMgmt() {
   ScreenDlgState st;
   st.displays = g_displays;
   st.screens = g_screens;
-  if (st.screens.empty()) {  // stage screen must exist to map
+  if (st.screens.empty()) {
     ScreenCfg sc; sc.name = L"屏幕 1";
     for (auto& d : st.displays)
       if (!d.primary && d.bound) {
@@ -7298,7 +6994,7 @@ static void openScreenMgmt() {
       WS_OVERLAPPEDWINDOW | WS_VISIBLE, rc.left + 40, rc.top + 40,
       1400, 860, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!dlg) { g_sdlg = nullptr; return; }
-  SetTimer(dlg, 7, 500, nullptr);  // caret blink
+  SetTimer(dlg, 7, 500, nullptr);
   EnableWindow(g_main, FALSE);
   MSG m;
   while (!st.done && GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -7308,12 +7004,6 @@ static void openScreenMgmt() {
   SetForegroundWindow(g_main);
   g_sdlg = nullptr;
 }
-
-// ---------- selftest ----------
-// Log to selftest.log in the current directory (and stdout). The old
-// AttachConsole+CONOUT$ approach bypassed CI's stdout redirect, so a
-// hung selftest left no log at all. Every stage logs before it runs,
-// so the last line in the file shows exactly where it stopped.
 static FILE* g_selftestLog = nullptr;
 static void logLine(const std::string& s) {
   std::printf("%s\n", s.c_str());
@@ -7324,9 +7014,6 @@ static void logLine(const std::string& s) {
   }
 }
 static int runSelftest() {
-  // Watchdog: selftest must never hang CI (run #2 hung 6h, run #3 also
-  // stalled in this step). If any stage blocks, exit nonzero after 45s;
-  // the stage log shows where. Selftest mode only, no UI behaviour.
   std::thread([] {
     Sleep(45000);
     logLine("SELFTEST WATCHDOG: timed out after 45s");
@@ -7351,7 +7038,6 @@ static int runSelftest() {
     check(size > 1000000 && size < 119000000,
           "mpv.exe is official normal build (<119MB full build)");
   }
-  // mpv --version
   logLine("stage: mpv --version");
   {
     HANDLE rd, wr;
@@ -7373,8 +7059,6 @@ static int runSelftest() {
     CloseHandle(wr);
     std::string out;
     if (ok) {
-      // Wait first (output is far below the pipe buffer), with a hard
-      // timeout: reading first would block forever if mpv never exits.
       if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) {
         logLine("mpv --version timed out, terminating");
         TerminateProcess(pi.hProcess, 0);
@@ -7393,7 +7077,6 @@ static int runSelftest() {
     logLine("mpv version: " + out.substr(0, nl));
     check(ok && out.find("mpv") != std::string::npos, "mpv --version runs");
   }
-  // mpv IPC: start idle, query mpv-version, quit
   logLine("stage: mpv IPC");
   {
     HWND dummy = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 320, 180,
@@ -7408,8 +7091,6 @@ static int runSelftest() {
       queried = mpv.sendRaw(
           "{\"command\":[\"get_property\",\"mpv-version\"],"
           "\"request_id\":42}\n");
-      // Pump messages briefly: mpv embeds into the dummy window and
-      // may send it window messages while starting its video output.
       DWORD until = GetTickCount() + 500;
       MSG m;
       while ((int)(until - GetTickCount()) > 0) {
@@ -7434,8 +7115,6 @@ static int runSelftest() {
   RECT ext;
   logLine(std::string("extended monitor: ") +
           (extendedMonitor(ext) ? "yes" : "no"));
-  // geometry sanity (same rules as core tests)
-  // output target selection: extended wins, primary-only = none
   using adou::out::MonitorRect;
   check(adou::out::chooseOutputMonitor(
             {{0,0,1920,1080,true},{1920,0,1920,1080,false}}) == 1,
@@ -7545,8 +7224,6 @@ static int runSelftest() {
       check(adou::scr::thumbUsable(black.data(), 320, 180),
             "lit thumbnail grab usable");
     }
-    // screen-management snapping: map block to display edge,
-    // stage block to other stage block, display frame to screen
     {
       auto a = adou::geo::snapLayerRect({970, 10, 960, 1080}, "move",
           {{0, 0, 960, 1080}}, {{0, 0, 1920, 1080}}, 48);
@@ -7580,7 +7257,7 @@ static int runSelftest() {
   }
   check(g_uiFontPct >= 85 && g_uiFontPct <= 130,
         "dark dialogs follow ui font size");
-  {  // button/control audit assertions (Zhang: click every button)
+  {
     {
       const unsigned char raw[] = {0, 1, 2, 250, 251, 252, 253};
       auto dec = thumbB64Decode(thumbB64Encode(raw, sizeof raw));
@@ -7598,7 +7275,7 @@ static int runSelftest() {
               !isNumberField("lock"),
           "numeric fields incl brightness are editable + blur-commit");
   }
-  {  // Zhang 2026-12-30: 7 adjust circles, grey-green trim, alpha on
+  {
     Layer dl; Preset::Item di;
     check(dl.alphaChannel && di.alphaChannel,
           "alpha channel on by default");
@@ -7621,8 +7298,6 @@ static int runSelftest() {
   }
   return failures ? 1 : 0;
 }
-
-// ---------- screenshot mode (CI UI capture, demo content only) ----------
 static bool saveBmp(HWND hwnd, const std::wstring& file,
                     void (*paint)(HWND, HDC) = paintMain) {
   RECT c;
@@ -7663,10 +7338,6 @@ static bool saveBmp(HWND hwnd, const std::wstring& file,
   ReleaseDC(hwnd, dc);
   return ok;
 }
-
-
-// Vertical composite of two 32bpp BMPs (main UI over screen mgmt)
-// so one CI screenshot.bmp carries both; package contains no bmp.
 static bool combineBmpVertical(const std::wstring& top,
                                const std::wstring& bottom,
                                const std::wstring& out) {
@@ -7711,9 +7382,6 @@ static bool combineBmpVertical(const std::wstring& top,
   CloseHandle(h);
   return ok;
 }
-
-
-// Crop a rectangle out of a 32bpp BMP (params panel close-ups).
 static bool cropBmp(const std::wstring& in, const std::wstring& out,
                     RECT rc) {
   HANDLE fh = CreateFileW(in.c_str(), GENERIC_READ, FILE_SHARE_READ,
@@ -7753,8 +7421,6 @@ static bool cropBmp(const std::wstring& in, const std::wstring& out,
   CloseHandle(h);
   return ok;
 }
-
-// Open the real screen-management window with demo data and capture it.
 static bool saveScreenScreenshot(const std::wstring& file) {
   registerScreenDlgClass();
   ScreenDlgState st = demoScreenState();
@@ -7775,23 +7441,19 @@ static bool saveScreenScreenshot(const std::wstring& file) {
   g_sdlg = nullptr;
   return ok;
 }
-
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
   std::wstring args = cmdLine ? cmdLine : L"";
-  // Per-monitor DPI: extended screen coordinates must be physical
-  // pixels even when main/extended scaling differ.
   {
     using SetCtxFn = BOOL(WINAPI*)(HANDLE);
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     auto fn = u32 ? (SetCtxFn)GetProcAddress(
                         u32, "SetProcessDpiAwarenessContext") : nullptr;
-    if (!fn || !fn((HANDLE)-4 /*PER_MONITOR_AWARE_V2*/))
+    if (!fn || !fn((HANDLE)-4 ))
       SetProcessDPIAware();
   }
   Gdiplus::GdiplusStartupInput gdiInput;
   ULONG_PTR gdiToken = 0;
   Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
-
   WNDCLASSW wc{};
   wc.style = CS_DBLCLKS;
   wc.lpfnWndProc = mainProc;
@@ -7826,13 +7488,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
   sc.lpszClassName = kStageClass;
   sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   RegisterClassW(&sc);
-
   if (args.find(L"--selftest") != std::wstring::npos) {
     int rc = runSelftest();
     Gdiplus::GdiplusShutdown(gdiToken);
     return rc;
   }
-  {  // local UI font size survives restart
+  {
     HANDLE h = CreateFileW((exeDir() + L"\\adouplay-ui.txt").c_str(),
         GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -7850,22 +7511,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       args.find(L"--screenshot-screen") != std::wstring::npos;
   g_screenshotMode = screenShotOnly ||
                      args.find(L"--screenshot") != std::wstring::npos;
-  if (g_screenshotMode) g_uiFontPct = 115;  // demo large UI font
-
+  if (g_screenshotMode) g_uiFontPct = 115;
   g_main = CreateWindowExW(0, kMainClass, L"AdouPlay",
       WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX |
           WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
       CW_USEDEFAULT, CW_USEDEFAULT, 1600, 950, nullptr, nullptr, inst,
       nullptr);
   if (!g_main) return 1;
-  {  // dark window border instead of the light system frame
+  {
     using DwmSetFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     auto fn = dwm ? (DwmSetFn)GetProcAddress(
                         dwm, "DwmSetWindowAttribute") : nullptr;
     if (fn) {
       COLORREF bc = RGB(26, 26, 28);
-      fn(g_main, 34 /*DWMWA_BORDER_COLOR*/, &bc, sizeof bc);
+      fn(g_main, 34 , &bc, sizeof bc);
     }
   }
   ShowWindow(g_main, g_screenshotMode ? SW_SHOW : show);
@@ -7877,7 +7537,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     setStatus(L"拖视频/图片进画布开始 · " + displayInfoText() +
               L"（拖入自动输出到扩展屏）");
   }
-
   if (screenShotOnly) {
     bool ok = saveScreenScreenshot(exeDir() + L"\\screenshot-screen.bmp");
     DestroyWindow(g_main);
@@ -7885,8 +7544,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     return ok ? 0 : 2;
   }
   if (g_screenshotMode) {
-    // demo content for CI screenshot only (no real media), shaped like
-    // the v0.20.13 reference: two videos, a white image, 5 presets.
     auto addDemo = [&](const wchar_t* path, Rect r, bool video, bool image) {
       auto d = std::make_unique<Layer>();
       d->path = path;
@@ -7920,7 +7577,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       it2.path = L"白底图.png";
       it2.rect = {1500, 760, 560, 340};
       pr.items.push_back(it2);
-      if (i < 4) {  // demo real-picture thumb (synthetic scene)
+      if (i < 4) {
         pr.thumbW = 320; pr.thumbH = 180; pr.thumbReal = true;
         pr.thumb.assign((size_t)320 * 180 * 4, 0);
         for (int yy = 0; yy < 180; ++yy)
@@ -7951,8 +7608,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
     std::wstring out = exeDir() + L"\\screenshot.bmp";
     bool ok = saveBmp(g_main, out);
-    // params panel close-ups: upper half (scroll 0) + lower half
-    // (scrolled to bottom), cropped to the panel, appended in order
     {
       Layout L = layoutOf(g_main);
       std::wstring pt = exeDir() + L"\\..\\screenshot-params-top.bmp";
@@ -7968,8 +7623,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       ok = combineBmpVertical(out, pbc, out) && ok;
       std::wstring pc = exeDir() + L"\\..\\screenshot-canvas.bmp";
       std::wstring pp = exeDir() + L"\\..\\screenshot-presets.bmp";
-      // canvas/preset crops from the scroll-0 main shot (pt crop source
-      // was `out` before compositing; re-save a clean main frame)
       g_paramScroll = 0;
       std::wstring pm = exeDir() + L"\\..\\screenshot-main.bmp";
       ok = saveBmp(g_main, pm) && ok;
@@ -7978,12 +7631,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       ok = combineBmpVertical(out, pc, out) && ok;
       ok = combineBmpVertical(out, pp, out) && ok;
     }
-    // screen-management capture goes next to the package (stage/),
-    // never inside the zip; composite appended below main shot
     std::wstring screenBmp = exeDir() + L"\\..\\screenshot-screen.bmp";
     ok = saveScreenScreenshot(screenBmp) && ok;
     ok = combineBmpVertical(out, screenBmp, out) && ok;
-    // dark dialog demo segment (real dialog window, centred)
     {
       PromptState pst; pst.title = L"小工具文字";
       HWND dlg = makeDarkDialog(pst, 440, 170);
@@ -8028,7 +7678,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     Gdiplus::GdiplusShutdown(gdiToken);
     return ok ? 0 : 2;
   }
-
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
