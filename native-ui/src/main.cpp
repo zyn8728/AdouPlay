@@ -963,27 +963,37 @@ static void loadItems(const std::vector<Preset::Item>& items) {
 }
 static bool capturePresetThumb(Preset& pr) {
   if (!g_stage || g_screenshotMode || g_layers.empty()) return false;
-  const int TW = 320, TH = 180;
+  const int TW = 320;
+  const int TH = 180;
   HDC dc = GetDC(g_stage);
-  HDC full = CreateCompatibleDC(dc);
-  HBITMAP fb = CreateCompatibleBitmap(dc, g_stageW, g_stageH);
-  HGDIOBJ of = SelectObject(full, fb);
-  BOOL ok = PrintWindow(g_stage, full, PW_CLIENTONLY | 0x00000002);
-  HDC small = CreateCompatibleDC(dc);
-  HBITMAP sb = CreateCompatibleBitmap(dc, TW, TH);
-  HGDIOBJ os = SelectObject(small, sb);
-  SetStretchBltMode(small, HALFTONE);
-  StretchBlt(small, 0, 0, TW, TH, full, 0, 0, g_stageW, g_stageH, SRCCOPY);
-  BITMAPINFOHEADER bi{};
-  bi.biSize = sizeof bi; bi.biWidth = TW; bi.biHeight = -TH;
-  bi.biPlanes = 1; bi.biBitCount = 32; bi.biCompression = BI_RGB;
-  std::vector<unsigned char> px((size_t)TW * TH * 4);
-  GetDIBits(small, sb, 0, TH, px.data(), (BITMAPINFO*)&bi, DIB_RGB_COLORS);
-  SelectObject(full, of); SelectObject(small, os);
-  DeleteObject(fb); DeleteObject(sb);
-  DeleteDC(full); DeleteDC(small); ReleaseDC(g_stage, dc);
-  if (!ok || !adou::scr::thumbUsable(px.data(), TW, TH)) return false;
-  pr.thumb = std::move(px); pr.thumbW = TW; pr.thumbH = TH;
+  if (!dc) return false;
+  HDC mem = CreateCompatibleDC(dc);
+  HBITMAP bmp = CreateCompatibleBitmap(dc, TW, TH);
+  HGDIOBJ old = SelectObject(mem, bmp);
+  SetStretchBltMode(mem, HALFTONE);
+  BOOL ok = StretchBlt(mem, 0, 0, TW, TH, dc, 0, 0, g_stageW,
+                       g_stageH, SRCCOPY);
+  BITMAPINFO info;
+  std::memset(&info, 0, sizeof info);
+  info.bmiHeader.biSize = (DWORD)sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = TW;
+  info.bmiHeader.biHeight = -TH;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  std::vector<unsigned char> px;
+  px.resize((size_t)TW * (size_t)TH * 4u);
+  int got = GetDIBits(mem, bmp, 0, (UINT)TH, px.data(), &info,
+                      DIB_RGB_COLORS);
+  SelectObject(mem, old);
+  DeleteObject(bmp);
+  DeleteDC(mem);
+  ReleaseDC(g_stage, dc);
+  if (!ok || got != TH) return false;
+  if (!adou::scr::thumbUsable(px.data(), TW, TH)) return false;
+  pr.thumb.swap(px);
+  pr.thumbW = TW;
+  pr.thumbH = TH;
   pr.thumbReal = true;
   return true;
 }
