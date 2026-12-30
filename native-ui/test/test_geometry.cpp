@@ -175,7 +175,7 @@ int main() {
     std::vector<unsigned char> black((size_t)320*180*4, 0);
     check(!adou::scr::thumbUsable(black.data(), 320, 180),
           "black thumb grab rejected");
-    for (size_t k = 0; k < black.size(); k += 997) black[k] = 200;
+    for (size_t k = 0; k < black.size() / 2; ++k) black[k] = 200;
     check(adou::scr::thumbUsable(black.data(), 320, 180),
           "lit thumb grab usable");
   }

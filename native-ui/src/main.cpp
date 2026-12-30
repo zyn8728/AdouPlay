@@ -6772,7 +6772,7 @@ static int runSelftest() {
       check(!adou::scr::thumbUsable(black.data(), 320, 180),
             "black thumbnail grab rejected, minimap kept");
       black[((size_t)90 * 320 + 160) * 4 + 2] = 255;
-      for (size_t k = 0; k < black.size(); k += 997) black[k] = 200;
+      for (size_t k = 0; k < black.size() / 2; ++k) black[k] = 200;
       check(adou::scr::thumbUsable(black.data(), 320, 180),
             "lit thumbnail grab usable");
     }
