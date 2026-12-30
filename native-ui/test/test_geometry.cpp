@@ -2,6 +2,7 @@
 #include <cstdio>
 #include "../src/geometry.hpp"
 #include "../src/output_logic.hpp"
+#include "../src/sync_logic.hpp"
 
 using namespace adou::geo;
 static int failures = 0;
@@ -86,6 +87,14 @@ int main() {
     check(m.x == 960 && m.y == 540 && m.width == 1920 && m.height == 1080,
           "layer maps to output");
   }
+  // single decode: realtime video decodes once on stage, views mirror
+  check(adou::sync::decodeSite(true, true) == adou::sync::DecodeSite::Stage,
+        "realtime video single stage decode");
+  check(adou::sync::decodeSite(false, true) == adou::sync::DecodeSite::Canvas,
+        "preedit canvas decodes separately");
+  check(adou::sync::realtimeDecoders(3, 0) == 3, "3 videos 3 decoders not 9");
+  check(adou::sync::realtimeDecoders(4, 1) == 3, "clone adds no decoder");
+  check(!adou::sync::cloneDecodes(), "clone never decodes");
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }
