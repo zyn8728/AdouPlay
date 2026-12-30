@@ -216,9 +216,11 @@ struct Mpv {
     sendRaw(b);
   }
   void setVolume(int v) {
-    char b[128];
+    char b[192];
     std::snprintf(b, sizeof b,
-                  "{\"command\":[\"set_property\",\"volume\",%d]}\n", v);
+                  "{\"command\":[\"set_property\",\"mute\",%s]}\n"
+                  "{\"command\":[\"set_property\",\"volume\",%d]}\n",
+                  v > 0 ? "false" : "true", v);
     sendRaw(b);
   }
   bool start(HWND wid, const std::wstring& file, int volume, double startAt,
@@ -241,7 +243,7 @@ struct Mpv {
     // Output instances are muted: sound comes from the canvas
     // instance only, otherwise every video echoes twice.
     if (muted) cmd += L" --mute=yes --volume=0";
-    else cmd += L" --volume=" + std::to_wstring(volume);
+    else cmd += L" --mute=no --volume=" + std::to_wstring(volume);
     if (startAt > 0.05) {
       wchar_t b[64];
       std::swprintf(b, 64, L" --start=%.3f", startAt);
@@ -431,6 +433,7 @@ struct Preset {
     double dwellSec = 5;
     int playMode = 0;
     int volume = 80;
+    bool volumeTouched = false;  // adjusted layer stays audible
     double adj[17] = {};
   };
   std::vector<Item> items;
@@ -957,6 +960,7 @@ static void loadItems(const std::vector<Preset::Item>& items) {
     l->endAction = it.endAction; l->jumpPreset = it.jumpPreset;
     l->dwellSec = it.dwellSec; l->playMode = it.playMode;
     l->volume = it.volume; l->prevVolume = it.volume ? it.volume : 80;
+    l->volumeTouched = it.volumeTouched;
     for (int k = 0; k < 17; ++k) l->adj[k] = it.adj[k];
     if (it.widget) { l->video = l->image = l->audio = false; }
     ids.push_back(l->id);
@@ -1084,6 +1088,8 @@ static void savePreset() {
   Preset p;
   p.group = g_currentGroup;
   p.volume = g_volume;
+  for (auto& l : g_layers)
+    if (l->video && l->cloneOfId < 0) { p.volume = l->volume; break; }
   p.name = stemOf(g_layers[0]->path);
   if (p.name.empty())
     p.name = L"预案 " + std::to_wstring(g_presets.size() + 1);
@@ -1101,8 +1107,7 @@ static void savePreset() {
     it.cropR = l->cropR; it.trimIn = l->trimIn; it.trimOut = l->trimOut;
     it.endAction = l->endAction; it.jumpPreset = l->jumpPreset;
     it.dwellSec = l->dwellSec; it.playMode = l->playMode;
-  it.volume = l->volume;
-    it.volume = l->volume;
+  it.volume = l->volume; it.volumeTouched = l->volumeTouched;
     for (int k = 0; k < 17; ++k) it.adj[k] = l->adj[k];
     if (l->cloneOfId >= 0)
       for (size_t j = 0; j < g_layers.size(); ++j)
@@ -1122,7 +1127,10 @@ static void playPreset(int idx) {
   g_paused = false;
   g_volume = g_presets[idx].volume;
   loadItems(g_presets[idx].items);
-  if (g_fadeMs > 0) { g_fadeTarget = g_volume; g_volume = 0; }
+  if (g_fadeMs > 0 && g_volume > 0) {
+    g_fadeTarget = g_volume; g_volume = 0;
+    for (auto& l : g_layers) if (l->mpv) l->mpv->setVolume(0);
+  } else { g_fadeTarget = -1; refreshVolumes(); }
   logOp(L"播出预案：" + g_presets[idx].name);
   setStatus(L"播出预案：" + g_presets[idx].name);
 }
@@ -1702,13 +1710,14 @@ static std::string itemJson(const Preset::Item& it) {
       ",\"cloneOf\":%d,\"locked\":%d,\"keepRatio\":%d,\"cont\":%d"
       ",\"alphaCh\":%d,\"rot\":%d,\"cropT\":%.0f,\"cropB\":%.0f"
       ",\"cropL\":%.0f,\"cropR\":%.0f,\"trimIn\":%.2f,\"trimOut\":%.2f"
-      ",\"end\":%d,\"jump\":%d,\"dwell\":%.1f,\"playMode\":%d,\"lvol\":%d,\"adj\":[",
+      ",\"end\":%d,\"jump\":%d,\"dwell\":%.1f,\"playMode\":%d,\"lvol\":%d,\"lvolt\":%d,\"adj\":[",
       it.rect.x, it.rect.y, it.rect.width, it.rect.height,
       it.widget ? 1 : 0, it.widgetType, it.widgetDur, it.fontSize,
       it.colorIdx, it.cloneOf, it.locked ? 1 : 0, it.keepRatio ? 1 : 0,
       it.continueProgress ? 1 : 0, it.alphaChannel ? 1 : 0, it.rotation,
       it.cropT, it.cropB, it.cropL, it.cropR, it.trimIn, it.trimOut,
-      it.endAction, it.jumpPreset, it.dwellSec, it.playMode, it.volume);
+      it.endAction, it.jumpPreset, it.dwellSec, it.playMode, it.volume,
+      it.volumeTouched ? 1 : 0);
   std::string out = "{\"path\":\"" + jsonEscape(toUtf8(it.path)) +
                     "\",\"text\":\"" + jsonEscape(toUtf8(it.text)) +
                     "\"" + b;
@@ -1733,6 +1742,7 @@ static Preset::Item layerToItem(Layer* l, int cloneOf) {
   it.cropR = l->cropR; it.trimIn = l->trimIn; it.trimOut = l->trimOut;
   it.endAction = l->endAction; it.jumpPreset = l->jumpPreset;
   it.dwellSec = l->dwellSec; it.playMode = l->playMode;
+  it.volume = l->volume; it.volumeTouched = l->volumeTouched;
   for (int k = 0; k < 17; ++k) it.adj[k] = l->adj[k];
   return it;
 }
@@ -1831,7 +1841,8 @@ static bool parseLayerLine(const std::string& line, Preset::Item& it) {
                       ? -1 : (int)num("\"jump\":");
   it.dwellSec = num("\"dwell\":") ? num("\"dwell\":") : 5;
   it.playMode = (int)num("\"playMode\":");
-  { double lv = num("\"lvol\":"); it.volume = lv ? (int)lv : 80; }
+  { double lv = num("\"lvol\":"); it.volume = lv ? (int)lv : 80;
+    it.volumeTouched = num("\"lvolt\":") != 0 || it.volume != 80; }
   {
     size_t ap = line.find("\"adj\":[");
     if (ap != std::string::npos) {
@@ -3394,6 +3405,7 @@ static void setLayerVolume(Layer* l, int v) {
   if (v > 0) l->prevVolume = v;
   l->volume = v;
   l->volumeTouched = true;
+  g_fadeTarget = -1;  // manual adjust wins over preset fade
   g_volume = v;
   refreshVolumes();
   InvalidateRect(g_main, nullptr, FALSE);
@@ -4391,7 +4403,7 @@ static void setMode(bool realtime) {
     snapshotLiveToStage();  // live keeps playing, untouched
     g_realtime = false;
     for (auto& l : g_layers) moveLayerDecode(l.get(), false);
-    applyVolume(g_volume);  // canvas muted, snapshot owns sound
+    refreshVolumes();  // canvas muted in preedit, snapshot owns sound
     rebuildThumbs();        // 回看/output mirror snapshot stage
     setStatus(L"预编模式：编辑不影响直播输出");
   } else {
@@ -4399,7 +4411,7 @@ static void setMode(bool realtime) {
     clearOutputLayers();    // snapshot done, canvas becomes live
     ensureStage();
     for (auto& l : g_layers) moveLayerDecode(l.get(), true);
-    applyVolume(g_volume);
+    refreshVolumes();
     ensureOutputAuto(L"back to realtime");
     refreshOutputMirror();
     setStatus(L"实时模式：画布框内 = 扩展屏（同一画面）");
