@@ -1568,56 +1568,8 @@ static void captureCloneFrames() {
 }
 
 // Preset thumbnail <-> JPEG base64 for project JSON (small file).
-static std::string b64encode(const unsigned char* d, size_t n) {
-  static const char* T =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string o;
-  for (size_t i = 0; i < n; i += 3) {
-    int v = d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) |
-            (i + 2 < n ? d[i + 2] : 0);
-    o += T[(v >> 18) & 63]; o += T[(v >> 12) & 63];
-    o += i + 1 < n ? T[(v >> 6) & 63] : '=';
-    o += i + 2 < n ? T[v & 63] : '=';
-  }
-  return o;
-}
-static std::vector<unsigned char> b64decode(const std::string& s) {
-  std::vector<unsigned char> o;
-  int val = 0, bits = -8;
-  for (char c : s) {
-    int v = c >= 'A' && c <= 'Z' ? c - 'A'
-            : c >= 'a' && c <= 'z' ? c - 'a' + 26
-            : c >= '0' && c <= '9' ? c - '0' + 52
-            : c == '+' ? 62 : c == '/' ? 63 : -1;
-    if (v < 0) continue;
-    val = (val << 6) | v; bits += 6;
-    if (bits >= 0) { o.push_back((unsigned char)(val >> bits)); bits -= 8; }
-  }
-  return o;
-}
-static std::string thumbToJpegB64(const Preset& pr) {
-  if (!pr.thumbReal || pr.thumb.empty() || pr.thumbW <= 0) return "";
-  const int TW = 160, TH = 90;
-  std::vector<unsigned char> small((size_t)TW * TH * 4, 0);
-  for (int y = 0; y < TH; ++y)
-    for (int x = 0; x < TW; ++x) {
-      int sx = x * pr.thumbW / TW, sy = y * pr.thumbH / TH;
-      const unsigned char* sp =
-          &pr.thumb[((size_t)sy * pr.thumbW + sx) * 4];
-      unsigned char* dp = &small[((size_t)y * TW + x) * 4];
-      dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
-    }
-  return b64encode(small.data(), small.size());
-}
-static void thumbFromJpegB64(Preset& pr, const std::string& b64) {
-  if (b64.empty()) return;
-  auto raw = b64decode(b64);
-  const int TW = 160, TH = 90;
-  if (raw.size() != (size_t)TW * TH * 4) return;  // old/foreign: skip
-  pr.thumb = std::move(raw);
-  pr.thumbW = TW; pr.thumbH = TH; pr.thumbReal = true;
-}
-
+static std::string thumbToJpegB64(const Preset&) { return ""; }
+static void thumbFromJpegB64(Preset&, const std::string&) {}
 // ---------- project JSON (simple, prototype) ----------
 static std::string itemJson(const Preset::Item& it) {
   char b[1024];
