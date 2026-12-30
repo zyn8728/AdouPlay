@@ -667,6 +667,9 @@ static bool screenOutputRect(RECT& out, std::wstring& target);
 static bool screenOutputRectFor(int i, RECT& out, std::wstring& target);
 static int screenCountFwd();
 static bool screenStageRectFwd(int i, Rect& r);
+static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd();
+static std::string screenModelJson();
+static void loadScreenModelLines(const std::string& buf);
 static std::vector<HWND> g_extraOutputs;  // screens 2..n, one window each
 static void setOutput(bool on, bool manual = true);
 
@@ -1377,6 +1380,7 @@ static bool saveProject(const std::wstring& file) {
   s += "],\n\"presetSlotW\":" + std::to_string(g_presetSlotW) + ",\n";
   s += "\"stage\":{\"w\":" + std::to_string((int)kStage.width) +
        ",\"h\":" + std::to_string((int)kStage.height) + "},\n";
+  s += screenModelJson();
   s += "\"layers\":[\n";
   for (size_t i = 0; i < g_layers.size(); ++i) {
     if (i) s += ",\n";
@@ -1504,6 +1508,7 @@ static bool openProject(const std::wstring& file) {
   DWORD got = 0;
   ReadFile(h, s.data(), size, &got, nullptr);
   CloseHandle(h);
+  loadScreenModelLines(s);
   std::vector<Preset::Item> layers;
   std::vector<Preset> presets;
   bool inPresets = false;
@@ -2194,11 +2199,32 @@ static void paintMain(HWND hwnd, HDC dc) {
     SelectObject(dc, ob);
     DeleteObject(pen);
   }
-  roundRect(dc, {stage.left + 2, stage.top + 2, stage.left + 62,
-                 stage.top + 22}, 4, kOrange, kOrange, 1);
-  drawText(dc, L"屏幕 1", {stage.left + 2, stage.top + 2, stage.left + 62,
-                           stage.top + 22}, RGB(255, 255, 255), 11,
-           DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+  {
+    static const COLORREF cols[] = {kOrange, RGB(64,160,255),
+        RGB(88,200,120), RGB(200,110,255), RGB(255,90,90),
+        RGB(240,210,80)};
+    auto frames = screenFramesFwd();
+    if (frames.empty()) frames.push_back({kStage, L"屏幕 1"});
+    for (size_t i = 0; i < frames.size(); ++i) {
+      POINT fa = toClient(L, frames[i].first.x, frames[i].first.y);
+      POINT fb = toClient(L, frames[i].first.x + frames[i].first.width,
+                          frames[i].first.y + frames[i].first.height);
+      RECT fr{fa.x, fa.y, fb.x, fb.y};
+      if (i > 0) {
+        HPEN pen = CreatePen(PS_DASH, 1, cols[i % 6]);
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, fr.left, fr.top, fr.right, fr.bottom);
+        SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
+      }
+      roundRect(dc, {fr.left + 2, fr.top + 2, fr.left + 62, fr.top + 22},
+                4, cols[i % 6], cols[i % 6], 1);
+      drawText(dc, frames[i].second,
+               {fr.left + 2, fr.top + 2, fr.left + 62, fr.top + 22},
+               RGB(255, 255, 255), 11,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    }
+  }
   int saved = SaveDC(dc);
   IntersectClipRect(dc, L.canvasPic.left, L.canvasPic.top, L.canvasPic.right,
                     L.canvasPic.bottom);
@@ -4630,6 +4656,105 @@ static bool screenOutputRect(RECT& out, std::wstring& target) {
   return screenOutputRectFor(0, out, target);
 }
 static int screenCountFwd() { return (int)g_screens.size(); }
+static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd() {
+  std::vector<std::pair<Rect, std::wstring>> out;
+  for (auto& s : g_screens) out.push_back({s.stageRect, s.name});
+  return out;
+}
+static std::string screenModelJson() {
+  initScreenModel();
+  std::string s;
+  char b[512];
+  for (auto& d : g_displays) {
+    std::snprintf(b, sizeof b,
+        "\"displayCfg\":{\"name\":\"%s\",\"rc\":[%ld,%ld,%ld,%ld],"
+        "\"primary\":%d,\"physW\":%d,\"physH\":%d,\"planeX\":%.0f,"
+        "\"planeY\":%.0f,\"visible\":%d,\"bound\":%d},\n",
+        jsonEscape(toUtf8(d.name)).c_str(), d.rc.left, d.rc.top,
+        d.rc.right, d.rc.bottom, d.primary ? 1 : 0, d.physW, d.physH,
+        d.planeX, d.planeY, d.visible ? 1 : 0, d.bound ? 1 : 0);
+    s += b;
+  }
+  for (auto& sc : g_screens) {
+    std::snprintf(b, sizeof b,
+        "\"screenCfg\":{\"name\":\"%s\",\"map\":[%.0f,%.0f,%.0f,%.0f],"
+        "\"stage\":[%.0f,%.0f,%.0f,%.0f],\"rotation\":%.0f},\n",
+        jsonEscape(toUtf8(sc.name)).c_str(), sc.mapRect.x, sc.mapRect.y,
+        sc.mapRect.width, sc.mapRect.height, sc.stageRect.x,
+        sc.stageRect.y, sc.stageRect.width, sc.stageRect.height,
+        sc.rotation);
+    s += b;
+  }
+  return s;
+}
+static void loadScreenModelLines(const std::string& buf) {
+  if (buf.find("\"screenCfg\"") == std::string::npos) return;
+  std::vector<DisplayCfg> displays;
+  std::vector<ScreenCfg> screens;
+  size_t pos = 0;
+  auto numAfter = [](const std::string& line, const char* key) {
+    size_t q = line.find(key);
+    return q == std::string::npos
+               ? 0.0 : std::atof(line.c_str() + q + std::strlen(key));
+  };
+  auto nameOf = [](const std::string& line) {
+    size_t q = line.find("\"name\":\"");
+    if (q == std::string::npos) return std::wstring();
+    q += 8;
+    size_t e = line.find('"', q);
+    return toWide(line.substr(q, e - q));
+  };
+  auto arr4 = [](const std::string& line, const char* key, double* v) {
+    size_t q = line.find(key);
+    if (q == std::string::npos) return;
+    const char* cur = line.c_str() + q + std::strlen(key);
+    for (int i = 0; i < 4; ++i) {
+      char* endp = nullptr;
+      v[i] = std::strtod(cur, &endp);
+      if (endp == cur) break;
+      cur = endp;
+      if (*cur == ',') ++cur;
+    }
+  };
+  while (pos < buf.size()) {
+    size_t nl = buf.find('\n', pos);
+    std::string line = buf.substr(
+        pos, nl == std::string::npos ? nl : nl - pos);
+    pos = nl == std::string::npos ? buf.size() : nl + 1;
+    if (line.find("\"displayCfg\"") != std::string::npos) {
+      DisplayCfg d;
+      d.name = nameOf(line);
+      double rc[4] = {0, 0, 1920, 1080};
+      arr4(line, "\"rc\":[", rc);
+      d.rc = {(LONG)rc[0], (LONG)rc[1], (LONG)rc[2], (LONG)rc[3]};
+      d.primary = numAfter(line, "\"primary\":") != 0;
+      d.physW = (int)numAfter(line, "\"physW\":");
+      d.physH = (int)numAfter(line, "\"physH\":");
+      if (d.physW <= 0) d.physW = 1920;
+      if (d.physH <= 0) d.physH = 1080;
+      d.planeX = numAfter(line, "\"planeX\":");
+      d.planeY = numAfter(line, "\"planeY\":");
+      d.visible = numAfter(line, "\"visible\":") != 0;
+      d.bound = numAfter(line, "\"bound\":") != 0;
+      displays.push_back(d);
+    } else if (line.find("\"screenCfg\"") != std::string::npos) {
+      ScreenCfg sc;
+      sc.name = nameOf(line);
+      double m[4] = {0, 0, 1920, 1080}, stg[4] = {0, 0, 1920, 1080};
+      arr4(line, "\"map\":[", m);
+      arr4(line, "\"stage\":[", stg);
+      sc.mapRect = {m[0], m[1], m[2], m[3]};
+      sc.stageRect = {stg[0], stg[1], stg[2], stg[3]};
+      sc.rotation = numAfter(line, "\"rotation\":");
+      screens.push_back(sc);
+    }
+  }
+  if (!screens.empty()) {
+    g_displays = displays;
+    g_screens = screens;
+    kStage = stageUnion(g_screens);
+  }
+}
 static bool screenStageRectFwd(int i, Rect& r) {
   if (i < 0 || i >= (int)g_screens.size()) return false;
   r = g_screens[i].stageRect;
@@ -4750,7 +4875,11 @@ static void showIdentify() {
         mons[i].rc.left + 60, mons[i].rc.top + 60, 340, 160, nullptr,
         nullptr, GetModuleHandleW(nullptr), nullptr);
     if (w) {
-      SetLayeredWindowAttributes(w, 0, 200, LWA_ALPHA);
+      static HFONT bigFont = CreateFontW(-64, 0, 0, 0, FW_BOLD, 0, 0, 0,
+          DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+          L"Microsoft YaHei UI");
+      SendMessageW(w, WM_SETFONT, (WPARAM)bigFont, TRUE);
+      SetLayeredWindowAttributes(w, 0, 220, LWA_ALPHA);
       SetTimer(w, 99, 4000, [](HWND h, UINT, UINT_PTR, DWORD) {
         KillTimer(h, 99);
         DestroyWindow(h);
@@ -5403,6 +5532,27 @@ static LRESULT CALLBACK screenDlgProc(HWND hwnd, UINT msg, WPARAM wp,
             break;
           }
           if (doneCycle) st->toast = L"";
+          redraw(); return 0;
+        }
+      }
+      // name field click renames the selected screen/display
+      {
+        int pw2 = L.mapParams.right - L.mapParams.left - 28;
+        RECT nr{L.mapParams.left + 14 + 76, L.mapParams.top + 40,
+                L.mapParams.left + 14 + pw2 / 2 - 8,
+                L.mapParams.top + 66};
+        if (pointIn(nr, pt)) {
+          if (st->focusScreen && st->selScreen >= 0 &&
+              st->selScreen < (int)st->screens.size()) {
+            std::wstring v = promptText(L"屏幕名称",
+                                        st->screens[st->selScreen].name);
+            if (!v.empty()) st->screens[st->selScreen].name = v;
+          } else if (st->selDisplay >= 0 &&
+                     st->selDisplay < (int)st->displays.size()) {
+            std::wstring v = promptText(L"显示器名称",
+                                        st->displays[st->selDisplay].name);
+            if (!v.empty()) st->displays[st->selDisplay].name = v;
+          }
           redraw(); return 0;
         }
       }
