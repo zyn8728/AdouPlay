@@ -19,3 +19,9 @@ if(MSVC)
   target_compile_options(test_geometry PRIVATE /utf-8)
 endif()
 add_test(NAME geometry COMMAND test_geometry)
+# TEMP diagnostic target: compile main.cpp with cl and surface errors
+# as CI annotations. Remove once Build is green.
+if(MSVC)
+  add_custom_target(diag_compile ALL
+    COMMAND python ${CMAKE_CURRENT_SOURCE_DIR}/scripts/diag.py)
+endif()
