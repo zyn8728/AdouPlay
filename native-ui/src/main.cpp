@@ -3586,23 +3586,47 @@ static void onButton(int id, POINT pt = {0, 0}) {
       else if (cmd == 106) savePreset();
       break;
     }
-    case 11: {  // 设置 (direct, no second-level page)
-      int cmd = popupMenuAt(
-          {{201, std::wstring(g_multiAudio ? L"✓ " : L"") + L"允许多路声音"},
-           {204, std::wstring(g_blackout ? L"✓ " : L"") + L"黑屏（大屏黑、画布保留）"},
-           {205, L"预案淡入：" + (g_fadeMs ? std::to_wstring(g_fadeMs) + L"ms" : std::wstring(L"关")) + L"（点选切换）"},
-           {209, std::wstring(g_uiFontPct == 85 ? L"✓ " : L"") + L"字体大小：小"},
-           {210, std::wstring(g_uiFontPct == 100 ? L"✓ " : L"") + L"字体大小：中"},
-           {211, std::wstring(g_uiFontPct == 115 ? L"✓ " : L"") + L"字体大小：大"},
-           {212, std::wstring(g_uiFontPct == 130 ? L"✓ " : L"") + L"字体大小：特大"},
-           {202, L"亮度/对比度复原"},
-           {0, L""},
-           {206, L"导出操作日志…"},
-           {207, L"批量重链缺失素材…"},
-           {208, L"立即备份工程"},
-           {0, L""},
-           {203, L"关于 AdouPlay 原生版"}},
-          pt);
+    case 11: {  // 设置: grouped submenus, tidy (Zhang 2026-12-30)
+      auto chk = [](bool on) { return std::wstring(on ? L"✓ " : L""); };
+      HMENU menu = CreatePopupMenu();
+      HMENU play = CreatePopupMenu();  // 播放
+      HMENU fade = CreatePopupMenu();
+      AppendMenuW(fade, MF_STRING, 213, (chk(g_fadeMs == 0) + L"关").c_str());
+      AppendMenuW(fade, MF_STRING, 214, (chk(g_fadeMs == 300) + L"300ms").c_str());
+      AppendMenuW(fade, MF_STRING, 215, (chk(g_fadeMs == 500) + L"500ms").c_str());
+      AppendMenuW(fade, MF_STRING, 216, (chk(g_fadeMs == 1000) + L"1000ms").c_str());
+      AppendMenuW(play, MF_POPUP, (UINT_PTR)fade,
+                  (L"预案淡入：" + (g_fadeMs ? std::to_wstring(g_fadeMs) + L"ms"
+                                             : std::wstring(L"关"))).c_str());
+      AppendMenuW(play, MF_STRING, 204,
+                  (chk(g_blackout) + L"黑屏（大屏黑、画布保留）").c_str());
+      AppendMenuW(menu, MF_POPUP, (UINT_PTR)play, L"播放");
+      HMENU sound = CreatePopupMenu();  // 声音
+      AppendMenuW(sound, MF_STRING, 201,
+                  (chk(g_multiAudio) + L"允许多路声音").c_str());
+      AppendMenuW(menu, MF_POPUP, (UINT_PTR)sound, L"声音");
+      HMENU pic = CreatePopupMenu();  // 画面
+      AppendMenuW(pic, MF_STRING, 202, L"亮度/对比度复原");
+      AppendMenuW(menu, MF_POPUP, (UINT_PTR)pic, L"画面");
+      HMENU font = CreatePopupMenu();  // 字体
+      AppendMenuW(font, MF_STRING, 209, (chk(g_uiFontPct == 85) + L"小").c_str());
+      AppendMenuW(font, MF_STRING, 210, (chk(g_uiFontPct == 100) + L"中").c_str());
+      AppendMenuW(font, MF_STRING, 211, (chk(g_uiFontPct == 115) + L"大").c_str());
+      AppendMenuW(font, MF_STRING, 212, (chk(g_uiFontPct == 130) + L"特大").c_str());
+      AppendMenuW(menu, MF_POPUP, (UINT_PTR)font, L"字体大小");
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      HMENU proj = CreatePopupMenu();  // 工程
+      AppendMenuW(proj, MF_STRING, 206, L"导出操作日志…");
+      AppendMenuW(proj, MF_STRING, 207, L"批量重链缺失素材…");
+      AppendMenuW(proj, MF_STRING, 208, L"立即备份工程");
+      AppendMenuW(menu, MF_POPUP, (UINT_PTR)proj, L"工程");
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      AppendMenuW(menu, MF_STRING, 203, L"关于 AdouPlay 原生版");
+      darkifyMenu(menu);
+      POINT sp = pt; ClientToScreen(g_main, &sp);
+      int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON,
+                               sp.x, sp.y, 0, g_main, nullptr);
+      DestroyMenu(menu);
       if (cmd == 201) {
         g_multiAudio = !g_multiAudio;
         applyVolume(g_volume);
@@ -3634,9 +3658,9 @@ static void onButton(int id, POINT pt = {0, 0}) {
         if (g_output) InvalidateRect(g_output, nullptr, FALSE);
         logOp(g_blackout ? L"黑屏开" : L"黑屏关");
         setStatus(g_blackout ? L"已黑屏（大屏黑，声音照常）" : L"已退出黑屏");
-      } else if (cmd == 205) {
-        g_fadeMs = g_fadeMs == 0 ? 300 : g_fadeMs == 300 ? 500
-                   : g_fadeMs == 500 ? 1000 : 0;
+      } else if (cmd >= 213 && cmd <= 216) {
+        g_fadeMs = cmd == 213 ? 0 : cmd == 214 ? 300
+                   : cmd == 215 ? 500 : 1000;
         setStatus(g_fadeMs ? L"预案淡入 " + std::to_wstring(g_fadeMs) + L"ms"
                            : L"预案淡入已关");
       } else if (cmd == 206) {
