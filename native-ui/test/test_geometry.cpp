@@ -193,6 +193,39 @@ int main() {
           adou::gif::effectiveDwellSec(false, 0, 5) == 5,
           "gif dwell by duration, static dwell unchanged");
   }
+  // rotated screen output + outside-frame dim (Zhang 2026-12-30)
+  {
+    using namespace adou::scr;
+    check(dimOpacity(0) == 255 && dimOpacity(50) == 128 &&
+              dimOpacity(100) == 0,
+          "dim 50 half visible, 0 bright, 100 hidden");
+    Rect layers[1] = {{1500, 760, 560, 340}};
+    auto view = stageViewRect({0, 0, 1920, 1080}, layers, 1);
+    check(eq(view, 0, 0, 2060, 1100),
+          "stage view contains overflow, not clipped");
+    Rect inside[1] = {{100, 100, 800, 450}};
+    check(eq(stageViewRect({0, 0, 1920, 1080}, inside, 1),
+             0, 0, 1920, 1080),
+          "stage view equals stage when nothing exceeds");
+    auto tl180 = rotatedSrcUv(-0.5, -0.5, 180);
+    auto br180 = rotatedSrcUv(0.5, 0.5, 180);
+    check(tl180.u > 0.99 && tl180.v > 0.99 && br180.u < 0.01 &&
+              br180.v < 0.01,
+          "180 output upside down");
+    auto right90 = rotatedSrcUv(0.5, 0, 90);
+    auto top90 = rotatedSrcUv(0, -0.5, 90);
+    check(right90.u > 0.49 && right90.u < 0.51 && right90.v < 0.01 &&
+              top90.u < 0.01 && top90.v > 0.49 && top90.v < 0.51,
+          "90 output clockwise");
+    auto right270 = rotatedSrcUv(0.5, 0, 270);
+    check(right270.v > 0.99, "270 output counter-clockwise");
+    auto corner45 = rotatedSrcUv(0.5, 0.5, 45);
+    check(!corner45.inside && rotatedSrcUv(0, 0, 45).inside,
+          "45 whole picture visible, corners black");
+    check(rotationActive(90) && rotationActive(-180) &&
+              !rotationActive(0) && !rotationActive(360),
+          "rotation active detection");
+  }
   std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
   return failures ? 1 : 0;
 }

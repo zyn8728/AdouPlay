@@ -119,6 +119,47 @@ inline bool thumbUsable(const unsigned char* bgra, int w, int h) {
   return total > 0 && lit * 200 > total;  // >0.5% lit
 }
 
+// Stage view: the stage window must contain material that extends
+// beyond the stage screen frame, otherwise that part is clipped out
+// of the stage composition and the canvas outside-frame strips have
+// no picture to mirror (Zhang 2026-12-30: 超过舞台框变暗不是变没了,
+// default 50 made the overflow vanish). View = stage union layers.
+inline Rect stageViewRect(const Rect& stage, const Rect* rects,
+                          int count) {
+  Rect v = stage;
+  for (int i = 0; i < count; ++i) v = unionRect(v, rects[i]);
+  return v;
+}
+// Outside-frame dim: slider 0 = not dim (full opacity), 50 = half
+// dim but clearly visible, 100 = outside part not shown.
+inline int dimOpacity(int dim) { return 255 - dimAlpha(dim); }
+
+// Rotated output picture: stage portion rotated clockwise by
+// rotationDeg into the output window. Normalized coords: p in
+// [-.5,.5]^2 over the source portion (x right, y down), q over the
+// output. q = R(p) / extent, extent = |cos|+|sin| keeps the whole
+// picture visible at arbitrary angles (black corners), exact fill
+// at 0/90/180/270. Inverse maps an output point back to source UV.
+struct RotUv { double u, v; bool inside; };
+inline double rotExtent(double rotationDeg) {
+  double a = rotationDeg * 3.141592653589793 / 180.0;
+  return std::abs(std::cos(a)) + std::abs(std::sin(a));
+}
+inline RotUv rotatedSrcUv(double qx, double qy, double rotationDeg) {
+  double a = rotationDeg * 3.141592653589793 / 180.0;
+  double c = std::cos(a), s = std::sin(a), e = rotExtent(rotationDeg);
+  double x = qx * e, y = qy * e;
+  // inverse of clockwise R: p = (c*x + s*y, -s*x + c*y)
+  double px = c * x + s * y, py = -s * x + c * y;
+  RotUv r{px + 0.5, py + 0.5,
+          px >= -0.5 && px <= 0.5 && py >= -0.5 && py <= 0.5};
+  return r;
+}
+inline bool rotationActive(double rotationDeg) {
+  double r = std::fmod(std::abs(rotationDeg), 360.0);
+  return r > 0.01 && r < 359.99;
+}
+
 // Rotated footprint (bounding box) of a stage rect, as the original
 // shows in 实际舞台参数.
 inline Rect footprint(const Rect& r, double rotationDeg) {

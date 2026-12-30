@@ -42,6 +42,7 @@
 #include "screen_logic.hpp"
 #include "gif_logic.hpp"
 #include "thumb_codec.hpp"
+#include "rot_output.hpp"
 
 using adou::geo::Rect;
 using adou::geo::SnapResult;
@@ -795,6 +796,11 @@ static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd();
 static std::string screenModelJson();
 static void loadScreenModelLines(const std::string& buf);
 static std::vector<HWND> g_extraOutputs;  // screens 2..n, one window each
+// Rotated screens render via GPU rotation (DWM mirror cannot
+// rotate); keyed by screen index, first + extra outputs alike.
+static std::map<int, std::unique_ptr<adou::rot::Renderer>> g_rotOut;
+static double screenRotationFwd(int i);
+static std::vector<int> syncRotOutputs();
 static void setOutput(bool on, bool manual = true);
 
 static std::unique_ptr<Layer> makeLayer(const std::wstring& path,
@@ -1142,9 +1148,66 @@ static RECT outputMapRect(const Rect& r) {
   auto m = adou::out::mapLayerToOutput(r, kStage, c.right, c.bottom);
   return {m.x, m.y, m.x + m.width, m.y + m.height};
 }
+// Stage view includes material beyond the stage frame so the
+// overflow exists in the stage composition (canvas dim strips and
+// rotated capture mirror it; without this it was clipped = vanished
+// at dim 50, Zhang 2026-12-30). Equals kStage when nothing exceeds.
+static Rect stageViewRectFwd() {
+  std::vector<Rect> rects;
+  for (auto& l : g_layers) rects.push_back(l->rect);
+  for (auto& o : g_outputLayers) rects.push_back(o->rect);
+  return adou::scr::stageViewRect(kStage, rects.data(),
+                                  (int)rects.size());
+}
 static RECT stageMapRect(const Rect& r) {
-  auto m = adou::out::mapLayerToOutput(r, kStage, g_stageW, g_stageH);
+  auto m = adou::out::mapLayerToOutput(r, stageViewRectFwd(),
+                                       g_stageW, g_stageH);
   return {m.x, m.y, m.x + m.width, m.y + m.height};
+}
+// Start/update GPU rotation for rotated output screens; returns
+// screen indices handled (those skip the DWM mirror). Capture
+// failure -> not handled, DWM mirror stays (unrotated, never black).
+static std::vector<int> syncRotOutputs() {
+  std::vector<int> handled;
+  if (!g_outputOn || !g_stage || g_screenshotMode) {
+    for (auto& kv : g_rotOut) kv.second->stop();
+    g_rotOut.clear();
+    return handled;
+  }
+  std::vector<std::pair<int, HWND>> outs;
+  if (g_output) outs.push_back({g_firstOutScreen, g_output});
+  for (size_t i = 0; i < g_extraOutputs.size(); ++i)
+    outs.push_back({i < g_extraScreenIdx.size() ? g_extraScreenIdx[i]
+                                                 : (int)i + 1,
+                    g_extraOutputs[i]});
+  std::vector<int> alive;
+  for (auto& o : outs) {
+    double ang = screenRotationFwd(o.first);
+    Rect sr;
+    if (!adou::scr::rotationActive(ang) ||
+        !outputSrcRectFwd(o.first, sr))
+      continue;
+    auto& r = g_rotOut[o.first];
+    if (!r) r = std::make_unique<adou::rot::Renderer>();
+    adou::rot::Params pr;
+    pr.dest = o.second;
+    pr.src = g_stage;
+    pr.srcRect = stageMapRect(sr);
+    pr.angleDeg = ang;
+    pr.blackout = g_blackout;
+    if (r->update(pr)) {
+      handled.push_back(o.first);
+      alive.push_back(o.first);
+    }
+  }
+  for (auto it = g_rotOut.begin(); it != g_rotOut.end();) {
+    if (std::find(alive.begin(), alive.end(), it->first) ==
+        alive.end()) {
+      it->second->stop();
+      it = g_rotOut.erase(it);
+    } else ++it;
+  }
+  return handled;
 }
 static LRESULT CALLBACK stageProc(HWND, UINT, WPARAM, LPARAM);
 static void ensureStage() {
@@ -1213,13 +1276,22 @@ static void rebuildThumbs() {
   // Re-registering on every add made the picture flash (2026-12-30).
   struct Want { HWND dest; int kind; int layerId; int sub; };
   std::vector<Want> want;
+  // Rotated screens: GPU-rotated render replaces the DWM mirror
+  // (mirror cannot rotate; clones are inside the stage picture).
+  std::vector<int> rotHandled = syncRotOutputs();
+  auto isRot = [&](int scr) {
+    return std::find(rotHandled.begin(), rotHandled.end(), scr) !=
+           rotHandled.end();
+  };
   if (g_outputOn && g_output) {
-    want.push_back({g_output, 2, -1, 0});
-    for (size_t i = 0; i < g_extraOutputs.size(); ++i)
-      want.push_back({g_extraOutputs[i], 4,
-                        i < g_extraScreenIdx.size() ? g_extraScreenIdx[i]
-                                                    : (int)i + 1, 0});
-    if (g_realtime)
+    if (!isRot(g_firstOutScreen))
+      want.push_back({g_output, 2, -1, 0});
+    for (size_t i = 0; i < g_extraOutputs.size(); ++i) {
+      int scr = i < g_extraScreenIdx.size() ? g_extraScreenIdx[i]
+                                             : (int)i + 1;
+      if (!isRot(scr)) want.push_back({g_extraOutputs[i], 4, scr, 0});
+    }
+    if (g_realtime && !isRot(g_firstOutScreen))
       for (auto& l : g_layers)
         if (l->video && l->cloneOfId >= 0)
           want.push_back({g_output, 3, l->id, 0});
@@ -1250,6 +1322,7 @@ static void rebuildThumbs() {
 }
 static Layer* layerByIdFwd(int id);
 static void updateThumbs() {
+  syncRotOutputs();  // angle/src/blackout follow without rebuild
   if (g_thumbs.empty() || !g_main) return;
   Layout L = layoutOf(g_main);
   for (auto& t : g_thumbs) {
@@ -1280,7 +1353,7 @@ static void updateThumbs() {
             if (t.kind == 0) {
               if (!hasIn) vis = false; else clip = in;
             } else {
-              opacity = 255 - adou::scr::dimAlpha(g_dimOutside);
+              opacity = adou::scr::dimOpacity(g_dimOutside);  // 50 -> half, visible
               if (!hasIn) clip = (t.sub == 0) ? area : RECT{0,0,0,0};
               else if (t.sub == 0)
                 clip = {area.left, area.top, area.right, in.top};
@@ -1461,6 +1534,8 @@ static void setOutput(bool on, bool manual) {
     // cover. The stage decode keeps running behind the main window so
     // canvas stays live and reopening is instant, same frame.
     clearThumbs();
+    for (auto& kv : g_rotOut) kv.second->stop();
+    g_rotOut.clear();
     if (g_output) DestroyWindow(g_output);
     g_output = nullptr;
     for (HWND ew : g_extraOutputs) DestroyWindow(ew);
@@ -2929,10 +3004,12 @@ static void paintMain(HWND hwnd, HDC dc) {
         Rectangle(dc, fr.left, fr.top, fr.right, fr.bottom);
         SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pen);
       }
-      roundRect(dc, {fr.left + 2, fr.top + 2, fr.left + 62, fr.top + 22},
+      int labelW = frames[i].second.size() > 5 ? 92 : 62;
+      roundRect(dc, {fr.left + 2, fr.top + 2, fr.left + labelW,
+                     fr.top + 22},
                 4, cols[i % 6], cols[i % 6], 1);
       drawText(dc, frames[i].second,
-               {fr.left + 2, fr.top + 2, fr.left + 62, fr.top + 22},
+               {fr.left + 2, fr.top + 2, fr.left + labelW, fr.top + 22},
                RGB(255, 255, 255), 11,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     }
@@ -5951,7 +6028,13 @@ static bool screenOutputRect(RECT& out, std::wstring& target) {
 static int screenCountFwd() { return (int)g_screens.size(); }
 static std::vector<std::pair<Rect, std::wstring>> screenFramesFwd() {
   std::vector<std::pair<Rect, std::wstring>> out;
-  for (auto& s : g_screens) out.push_back({s.stageRect, s.name});
+  for (auto& s : g_screens) {
+    std::wstring label = s.name;
+    if (adou::scr::rotationActive(s.rotation))
+      label += L" " + std::to_wstring((int)std::lround(s.rotation)) +
+               L"°";
+    out.push_back({s.stageRect, label});
+  }
   return out;
 }
 static std::string screenModelJson() {
@@ -6054,6 +6137,10 @@ static bool screenStageRectFwd(int i, Rect& r) {
   if (i < 0 || i >= (int)g_screens.size()) return false;
   r = g_screens[i].stageRect;
   return true;
+}
+static double screenRotationFwd(int i) {
+  if (i < 0 || i >= (int)g_screens.size()) return 0;
+  return g_screens[i].rotation;
 }
 
 struct ScreenDlgState {
@@ -7112,6 +7199,7 @@ static ScreenDlgState demoScreenState() {
   st.displays = {d1, d2};
   ScreenCfg s1; s1.name = L"屏幕 1"; s1.displayIdx = 0;
   s1.mapRect = {0, 0, 960, 1080}; s1.stageRect = {0, 0, 1920, 1080};
+  s1.rotation = 180;  // demo: output picture upside down
   ScreenCfg s2; s2.name = L"屏幕 2"; s2.displayIdx = 0;
   s2.mapRect = {960, 0, 960, 1080}; s2.stageRect = {1920, 0, 960, 1080};
   st.screens = {s1, s2};
@@ -7344,6 +7432,26 @@ static int runSelftest() {
     check(adou::scr::dimAlpha(0) == 0 && adou::scr::dimAlpha(50) == 127 &&
               adou::scr::dimAlpha(100) == 255,
           "outside-frame dim 0/50/100");
+    check(adou::scr::dimOpacity(0) == 255 &&
+              adou::scr::dimOpacity(50) == 128 &&
+              adou::scr::dimOpacity(100) == 0,
+          "dim 50 half-dim visible, 100 hidden");
+    {
+      Rect layers[1] = {{1500, 760, 560, 340}};
+      auto view = adou::scr::stageViewRect({0, 0, 1920, 1080}, layers, 1);
+      check(view.width == 2060 && view.height == 1100,
+            "stage view contains overflow material");
+      auto uv180 = adou::scr::rotatedSrcUv(-0.5, -0.5, 180);
+      auto uv90 = adou::scr::rotatedSrcUv(0.5, 0, 90);
+      check(uv180.u > 0.99 && uv180.v > 0.99 && uv180.inside &&
+                uv90.u > 0.49 && uv90.u < 0.51 && uv90.v < 0.01,
+            "rotated output 180 upside down, 90 clockwise");
+      check(adou::scr::rotationActive(180) &&
+                adou::scr::rotationActive(45) &&
+                !adou::scr::rotationActive(0) &&
+                !adou::scr::rotationActive(360),
+            "rotation active except full turns");
+    }
   check(14 * 85 / 100 == 11 && 14 * 130 / 100 == 18 &&
             g_uiFontPct >= 85 && g_uiFontPct <= 130,
         "ui font size scales 85/100/115/130");
@@ -7721,7 +7829,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     };
     Layer* v1 = addDemo(L"主视频.mp4", {30, 60, 760, 430}, true, false);
     addDemo(L"第二路.mp4", {830, 60, 760, 430}, true, false)->volume = 35;
-    addDemo(L"白底图.png", {420, 560, 560, 340}, false, true);
+    addDemo(L"白底图.png", {1500, 760, 560, 340}, false, true);
     g_selected = 0;
     v1->adj[0] = 20;
     v1->adj[7] = 15;
@@ -7741,7 +7849,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
       pr.items.push_back(it);
       Preset::Item it2;
       it2.path = L"白底图.png";
-      it2.rect = {420, 560, 560, 340};
+      it2.rect = {1500, 760, 560, 340};
       pr.items.push_back(it2);
       if (i < 4) {  // demo real-picture thumb (synthetic scene)
         pr.thumbW = 320; pr.thumbH = 180; pr.thumbReal = true;
