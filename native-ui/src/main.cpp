@@ -717,6 +717,8 @@ static void addMedia(const std::wstring& path, bool hasPoint, double px,
   for (auto& l : g_layers) others.push_back(l->rect);
   auto drop = adou::geo::rectForNewMedia(kStage, {kStage}, others, hasPoint,
                                          px, py);
+  if (isAudioExt(lowerExt(path)) && hasPoint)
+    drop.rect = {px - 320, py - 160, 640, 320};  // music 2:1 at mouse
   auto l = makeLayer(path, drop.rect);
   Layer* raw = l.get();
   g_layers.push_back(std::move(l));
@@ -1847,7 +1849,9 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     drawText(dc, L"媒体名称", {x, y, x + 56, y + 22}, kMuted, 12);
     RECT rc{x + 56, y, x + w, y + 22};
     roundRect(dc, rc, 5, kField, kLine, 1);
-    drawText(dc, pr ? pr->name : L"点选图层显示参数",
+    drawText(dc, pr && !pr->items.empty()
+                     ? fileNameOf(pr->items[0].path)
+                     : pr ? pr->name : L"点选图层显示参数",
              {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
     y += 26;
     drawText(dc, L"快捷键", {x, y, x + 56, y + 22}, kMuted, 12);
@@ -1861,9 +1865,19 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
     drawText(dc, L"播完动作", {x, y, x + 56, y + 22}, kMuted, 12);
     rc = {x + 56, y, x + w, y + 22};
     roundRect(dc, rc, 5, kField, kLine, 1);
-    drawText(dc, pr && !pr->items.empty()
-                     ? kEndNames[pr->items[0].endAction % 4] : L"↻ 循环",
-             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
+    {
+      std::wstring ev = pr && !pr->items.empty()
+          ? kEndNames[pr->items[0].endAction % 4] : L"↻ 循环";
+      if (pr && !pr->items.empty() && pr->items[0].endAction == EA_JUMP &&
+          pr->items[0].jumpPreset >= 0 &&
+          pr->items[0].jumpPreset < (int)g_presets.size())
+        ev += L" " + std::to_wstring(pr->items[0].jumpPreset + 1) + L" " +
+              g_presets[pr->items[0].jumpPreset].name;
+      drawText(dc, ev, {rc.left + 6, rc.top, rc.right - 18, rc.bottom},
+               kText, 13);
+      drawIcon(dc, IC_CHEVRON, rc.right - 10, y + 11, kMuted);
+    }
+    g_fields.push_back({rc, "presetend"});
     y += 30;
     g_paramContentH = y + g_paramScroll - y0;
     RestoreDC(dc, saved);
@@ -1949,7 +1963,7 @@ static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
   numField("w", L"W", l->rect.width, x + 2 * q + 40, q - 18);
   numField("h", L"H", l->rect.height, x + 3 * q + 20, q - 20);
   y += 26;
-  cycle("rotation", L"旋转", std::to_wstring(l->rotation) + L"°", x, half);
+  numField("rotation", L"旋转", l->rotation, x, half);
   if (l->image || l->widget)
     numField("dwell", L"停留", l->dwellSec, x + half + 6, half - 6);
   y += 26;
@@ -2511,16 +2525,18 @@ static void paintMain(HWND hwnd, HDC dc) {
     double pos = v->mpv ? v->mpv->timePos.load() : 0;
     double dur = v->mpv ? v->mpv->duration.load() : 0;
     if (g_screenshotMode) { pos = 7; dur = 75; }
-    if (dur > 0) {
+    double tdur = (v->trimOut > 0 ? v->trimOut : dur) - v->trimIn;
+    double tpos = std::max(0.0, pos - v->trimIn);
+    if (tdur > 0) {
       int fw = (int)((row.right - row.left) *
-                     std::max(0.0, std::min(1.0, pos / dur)));
+                     std::max(0.0, std::min(1.0, tpos / tdur)));
       if (fw > 4)
         roundRect(dc, {row.left, row.top, row.left + fw, row.bottom}, 4,
                   kGreen, kGreen, 1);
     }
     drawText(dc, fileNameOf(v->path), {row.left + 8, row.top, row.left + 180,
                                        row.bottom}, RGB(255, 255, 255), 12);
-    drawText(dc, fmtClock(pos) + L" / " + fmtClock(dur),
+    drawText(dc, fmtClock(tpos) + L" / " + fmtClock(tdur),
              {row.right - 120, row.top, row.right - 28, row.bottom},
              kModeGreen, 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     drawText(dc, L"❚❚", {row.right - 24, row.top, row.right - 4, row.bottom},
@@ -2605,7 +2621,7 @@ static void paintMain(HWND hwnd, HDC dc) {
       if (!it.widget && GetFileAttributesW(it.path.c_str()) ==
                             INVALID_FILE_ATTRIBUTES)
         miss = true;
-    if (g_screenshotMode && i == 4) miss = true;
+    if (g_screenshotMode) miss = (i == 4);  // demo: only 缺失预案
     {
       HPEN pen = CreatePen(PS_SOLID, (sel || playing || miss) ? 2 : 1,
                            miss ? RGB(255, 60, 60)
@@ -2749,6 +2765,8 @@ static void applyVolume(int v) {
   v = std::max(0, std::min(100, v));
   if (v > 0) g_prevVolume = v;
   g_volume = v;
+  if (g_playingPreset >= 0 && g_playingPreset < (int)g_presets.size())
+    g_presets[g_playingPreset].volume = v;
   bool firstVideo = true;
   for (auto& l : g_layers) {
     if (!l->mpv) continue;
@@ -2777,7 +2795,9 @@ static void seekLayer(Layer* m, double frac) {
   if (!m || !m->mpv) return;
   double dur = m->mpv->duration;
   if (dur <= 0) return;
-  double t = dur * std::max(0.0, std::min(1.0, frac));
+  double end = m->trimOut > 0 ? m->trimOut : dur;
+  double t = m->trimIn + (end - m->trimIn) *
+             std::max(0.0, std::min(1.0, frac));
   m->mpv->seek(t);  // single decode: all three views seek together
   InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -2785,6 +2805,11 @@ static void seekMain(double frac) { seekLayer(mainLayer(), frac); }
 static std::wstring pickFile(bool save, const wchar_t* filter,
                              const wchar_t* defExt) {
   wchar_t buf[MAX_PATH] = L"";
+  if (save) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    swprintf(buf, MAX_PATH, L"Adou%02d%02d-%02d%02d.json", st.wMonth,
+             st.wDay, st.wHour, st.wMinute);
+  }
   OPENFILENAMEW ofn{};
   ofn.lStructSize = sizeof ofn;
   ofn.hwndOwner = g_main;
@@ -3076,6 +3101,8 @@ static void applyFieldNumber(const std::string& id, double v) {
   else if (id == "trimIn") l->trimIn = std::max(0.0, v);
   else if (id == "trimOut") l->trimOut = std::max(0.0, v);
   else if (id == "dwell") l->dwellSec = std::max(0.0, v);
+  else if (id == "rotation")
+    l->rotation = ((int)std::round(v) % 360 + 360) % 360;
   else if (id == "font") l->fontSize = std::max(8, (int)v);
   else if (id == "dur") {
     l->widgetDur = std::max(0.0, v);
@@ -3097,13 +3124,15 @@ static double fieldNumber(const std::string& id) {
   if (id == "trimIn") return l->trimIn;
   if (id == "trimOut") return l->trimOut;
   if (id == "dwell") return l->dwellSec;
+  if (id == "rotation") return l->rotation;
   if (id == "font") return l->fontSize;
   if (id == "dur") return l->widgetDur;
   return 0;
 }
 static bool isNumberField(const std::string& id) {
   static const char* ids[] = {"x","y","w","h","cropT","cropB","cropL",
-      "cropR","trimIn","trimOut","dwell","font","dur","bright","contrast"};
+      "cropR","trimIn","trimOut","dwell","font","dur","bright","contrast",
+      "rotation"};
   for (auto i : ids) if (id == i) return true;
   return false;
 }
@@ -3131,7 +3160,31 @@ static bool fieldClick(POINT pt) {
     }
     break;
   }
-  if (!l) return false;
+  if (!l) {
+    for (auto& f : g_fields) {
+      if (!pointIn(f.rc, pt) || f.id != "presetend") continue;
+      if (g_selectedPreset < 0 ||
+          g_selectedPreset >= (int)g_presets.size() ||
+          g_presets[g_selectedPreset].items.empty())
+        return true;
+      auto& it = g_presets[g_selectedPreset].items[0];
+      std::vector<std::pair<UINT, std::wstring>> items = {
+          {1, L"↻ 循环"}, {2, L"❚❚ 定格"}, {3, L"⏭ 切下一个预案"}};
+      for (size_t i = 0; i < g_presets.size(); ++i)
+        items.push_back({100 + (UINT)i, L"⤴ 跳指定 " +
+            std::to_wstring(i + 1) + L" " + g_presets[i].name});
+      int cmd = popupMenuAt(items, pt);
+      if (cmd >= 1 && cmd <= 3) it.endAction = cmd - 1;
+      else if (cmd >= 100) {
+        it.endAction = EA_JUMP;
+        it.jumpPreset = cmd - 100;
+      }
+      g_dirty = true;
+      InvalidateRect(g_main, nullptr, FALSE);
+      return true;
+    }
+    return false;
+  }
   for (auto& f : g_fields) {
     if (!pointIn(f.rc, pt)) continue;
     const std::string& id = f.id;
@@ -3146,10 +3199,20 @@ static bool fieldClick(POINT pt) {
     else if (id == "continue") l->continueProgress = !l->continueProgress;
     else if (id == "alpha") l->alphaChannel = !l->alphaChannel;
     else if (id == "playmode") l->playMode = (l->playMode + 1) % 3;
-    else if (id == "rotation") l->rotation = (l->rotation + 90) % 360;
     else if (id == "color") l->colorIdx = (l->colorIdx + 1) % 6;
     else if (id == "endaction") {
-      l->endAction = (l->endAction + 1) % 4;
+      std::vector<std::pair<UINT, std::wstring>> items = {
+          {1, L"↻ 循环"}, {2, L"❚❚ 定格"}, {3, L"⏭ 切下一个预案"}};
+      for (size_t i = 0; i < g_presets.size(); ++i)
+        items.push_back({100 + (UINT)i, L"⤴ 跳指定 " +
+            std::to_wstring(i + 1) + L" " + g_presets[i].name});
+      int cmd = popupMenuAt(items, pt);
+      if (cmd == 0) return true;
+      if (cmd >= 1 && cmd <= 3) l->endAction = cmd - 1;
+      else if (cmd >= 100) {
+        l->endAction = EA_JUMP;
+        l->jumpPreset = cmd - 100;
+      }
       // sole auto-save exception: end action writes back to preset
       if (g_playingPreset >= 0 &&
           g_playingPreset < (int)g_presets.size()) {
@@ -4127,6 +4190,11 @@ static LRESULT CALLBACK outputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDBLCLK:
       setOutput(false);
       return 0;
+    case WM_DISPLAYCHANGE:
+      setStatus(L"检测到显示器变化：请在屏幕管理里手动添加（不会自动插入画面）");
+      logMonitors("displaychange");
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
     case WM_CLOSE:
       setOutput(false);
       return 0;
@@ -4208,6 +4276,7 @@ static LRESULT CALLBACK stageProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   if (msg == WM_ERASEBKGND) return 1;
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
+static void deleteLayerAt(int idx);
 static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE:
@@ -4383,7 +4452,7 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       // preset shortcut keys
-      if (wp > 32 && wp < 127 && g_realtime) {
+      if (wp > 32 && wp < 127) {
         wchar_t key = towupper((wchar_t)wp);
         for (size_t i = 0; i < g_presets.size(); ++i)
           if (g_presets[i].shortcut == key) {
@@ -4481,8 +4550,35 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (ctrl && shift && wp == 'S') { savePreset(); return 0; }
       if (ctrl && wp == 'S') { onButton(3); return 0; }
       if (ctrl && wp == 'O') { onButton(2); return 0; }
+      if (ctrl && wp == 'N') {
+        clearLayers(); g_presets.clear(); g_groups = {L"分组 1"};
+        g_currentGroup = 0; g_selectedPreset = g_playingPreset = -1;
+        g_projectPath.clear(); g_dirty = false;
+        if (g_realtime) refreshOutputMirror();
+        setStatus(L"已新建工程（预案/素材为空）");
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (ctrl && wp == 'M') { savePreset(); return 0; }
+      if (ctrl && (wp == VK_OEM_PLUS || wp == '=')) {
+        g_canvasZoom = std::min(4.0, g_canvasZoom * 1.2);
+        syncLayerChildren(); InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (ctrl && (wp == VK_OEM_MINUS || wp == '-')) {
+        g_canvasZoom = std::max(0.2, g_canvasZoom / 1.2);
+        syncLayerChildren(); InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (ctrl && wp == '0') {
+        g_canvasZoom = 1; g_canvasPanX = g_canvasPanY = 0;
+        syncLayerChildren(); InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (ctrl && wp == 'D') { cloneSelected(); return 0; }
       if (ctrl && wp == 'C') {
         Layer* l = selLayer();
@@ -4498,36 +4594,26 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    g_clipRect.y + 40 + g_clipRect.height/2);
         return 0;
       }
-      if ((wp == VK_NEXT || wp == VK_RIGHT) && ctrl == false &&
-          g_selected < 0 && !g_presets.empty() && g_realtime) {
-        playPreset((g_playingPreset + 1) % (int)g_presets.size());
-        return 0;
-      }
-      if (wp == VK_NEXT && !g_presets.empty() && g_realtime) {
-        playPreset((g_playingPreset + 1) % (int)g_presets.size());
-        return 0;
-      }
-      if (wp == VK_PRIOR && !g_presets.empty() && g_realtime) {
+      if (!ctrl && !shift && !g_presets.empty() && g_editId.empty() &&
+          (wp == VK_NEXT || wp == VK_RIGHT || wp == VK_PRIOR ||
+           wp == VK_LEFT)) {
         int n = (int)g_presets.size();
-        playPreset((g_playingPreset - 1 + n) % n);
+        int base = g_playingPreset >= 0 ? g_playingPreset : -1;
+        int dir = (wp == VK_NEXT || wp == VK_RIGHT) ? 1 : -1;
+        playPreset(((base + dir) % n + n) % n);
         return 0;
       }
       if (wp == VK_SPACE && g_editId.empty()) { togglePause(); return 0; }
       if (wp == VK_DELETE && g_selected >= 0 &&
-          g_selected < (int)g_layers.size()) {
-        auto& l = g_layers[g_selected];
-        if (l->mpv) l->mpv->stop();
-        if (l->child) DestroyWindow(l->child);
-        g_layers.erase(g_layers.begin() + g_selected);
-        g_selected = -1;
-        refreshOutputMirror();
-        InvalidateRect(hwnd, nullptr, FALSE);
+          g_selected < (int)g_layers.size() && g_editId.empty()) {
+        deleteLayerAt(g_selected);
         return 0;
       }
       if (g_selected >= 0 && g_selected < (int)g_layers.size() &&
           (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP ||
            wp == VK_DOWN)) {
-        double step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+        if (!shift && (wp == VK_LEFT || wp == VK_RIGHT)) return 0;
+        double step = shift ? 10 : 1;
         Rect& r = g_layers[g_selected]->rect;
         if (wp == VK_LEFT) r.x -= step;
         if (wp == VK_RIGHT) r.x += step;
@@ -6145,6 +6231,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
     std::wstring out = exeDir() + L"\\screenshot.bmp";
     bool ok = saveBmp(g_main, out);
+    // params panel scrolled to 视频裁切+17项调整 (module shot 2)
+    {
+      Layout L = layoutOf(g_main);
+      int viewH = L.params.bottom - L.params.top - 12;
+      g_paramScroll = std::max(0, g_paramContentH - viewH);
+      std::wstring pb = exeDir() + L"\\..\\screenshot-params.bmp";
+      ok = saveBmp(g_main, pb) && ok;
+      g_paramScroll = 0;
+      ok = combineBmpVertical(out, pb, out) && ok;
+    }
     // screen-management capture goes next to the package (stage/),
     // never inside the zip; composite appended below main shot
     std::wstring screenBmp = exeDir() + L"\\..\\screenshot-screen.bmp";
