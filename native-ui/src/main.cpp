@@ -1783,341 +1783,479 @@ static Layer* selLayer() {
              ? g_layers[g_selected].get() : nullptr;
 }
 static void paintParams(HWND hwnd, HDC dc, const Layout& L) {
+  // v0.20.13 metrics (renderer styles.css final overrides): label 64px,
+  // row 26px pitch 31, capsule fields #2c2c2e radius 999, switches
+  // 36x21, volume capsule 27, trim track 42, adjust circles 46 in a
+  // horizontal strip, ruler 36 with -100/+100 ends.
   g_fields.clear();
   roundRect(dc, L.params, 8, kPanel, kLine, 1);
-  // clip: rows never half-drawn over the preset row (v0.20.13 scrolls)
+  int viewH = L.params.bottom - L.params.top - 12;
+  int maxScroll0 = std::max(0, g_paramContentH - viewH);
+  g_paramScroll = std::max(0, std::min(g_paramScroll, maxScroll0));
   int saved = SaveDC(dc);
   RECT clip{L.params.left + 2, L.params.top + 2, L.params.right - 12,
             L.params.bottom - 2};
   IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
-  int x = L.params.left + 12, w = L.params.right - L.params.left - 34;
+  const COLORREF kCapsule = RGB(44, 44, 46), kCapsuleLine = RGB(56, 56, 58);
+  const COLORREF kLabel = RGB(245, 245, 247), kHint = RGB(142, 142, 147);
+  const COLORREF kYellow = RGB(255, 214, 10), kRed = RGB(255, 59, 48);
+  int x = L.params.left + 10, w = L.params.right - L.params.left - 30;
   int y0 = L.params.top + 8;
   int y = y0 - g_paramScroll;
-  auto line = [&](int yy) {
-    fillRect(dc, {L.params.left + 10, yy, L.params.right - 14, yy + 1},
-             RGB(58, 58, 58));
+  const int kLabelW = 64, kRowH = 26, kPitch = 31;
+  int fx = x + kLabelW + 6, fw = w - kLabelW - 6;
+  auto divider = [&]() {
+    y += 2;
+    fillRect(dc, {x - 2, y, x + w + 2, y + 1}, RGB(56, 56, 58));
+    y += 9;
   };
-  drawText(dc, L"参数设置", {x, y, x + w, y + 20}, kOrange, 14,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  y += 24;
-  Layer* l = selLayer();
-  auto numField = [&](const std::string& id, const wchar_t* label,
-                      double v, int fx, int fw, int dec = 0) {
-    int lw = label[0] && !label[1] ? 16 : 30;
-    drawText(dc, label, {fx, y, fx + lw, y + 22}, kMuted, 12);
-    RECT rc{fx + lw, y, fx + fw, y + 22};
+  auto label = [&](const wchar_t* s) {
+    drawText(dc, s, {x, y, x + kLabelW, y + kRowH}, kLabel, 12);
+  };
+  auto capsule = [&](RECT rc, bool editing = false) {
+    roundRect(dc, rc, kRowH / 2, kCapsule,
+              editing ? kOrange : kCapsule, editing ? 2 : 1);
+  };
+  // numeric cell: muted tag left, value right (5 digits visible)
+  auto numCell = [&](const std::string& id, const wchar_t* tag, double v,
+                     RECT rc, int dec = 0) {
     bool editing = g_editId == id;
-    roundRect(dc, rc, 5, editing ? RGB(70, 60, 30) : kField,
-              editing ? kOrange : kLine, 1);
+    roundRect(dc, rc, 9, kCapsule, editing ? kOrange : kCapsule,
+              editing ? 2 : 1);
+    drawText(dc, tag, {rc.left + 6, rc.top, rc.left + 22, rc.bottom},
+             kHint, 11);
     drawText(dc, editing ? g_editBuf : fmtNum(v, dec),
-             {rc.left + 5, rc.top, rc.right - 3, rc.bottom}, kText, 13);
+             {rc.left + 20, rc.top, rc.right - 6, rc.bottom}, kLabel, 12,
+             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     g_fields.push_back({rc, id});
   };
-  auto toggle = [&](const std::string& id, const wchar_t* label, bool on,
-                    int fx, int fw) {
-    drawText(dc, label, {fx, y, fx + fw - 46, y + 22}, kMuted, 12);
-    RECT rc{fx + fw - 40, y + 2, fx + fw - 4, y + 20};
-    pill(dc, rc, on ? kModeGreen : RGB(80, 80, 88));
-    int cx = on ? rc.right - 9 : rc.left + 9;
+  auto switchAt = [&](const std::string& id, bool on, int sx, int sw,
+                      int sh) {
+    RECT rc{sx, y + (kRowH - sh) / 2, sx + sw, y + (kRowH + sh) / 2};
+    pill(dc, rc, on ? kModeGreen : RGB(57, 57, 61));
+    int kd = sh - 4;
+    int cx = on ? rc.right - 2 - kd / 2 : rc.left + 2 + kd / 2;
     HBRUSH br = CreateSolidBrush(RGB(255, 255, 255));
-    HGDIOBJ old = SelectObject(dc, br);
+    HGDIOBJ ob = SelectObject(dc, br);
     HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-    Ellipse(dc, cx - 7, y + 4, cx + 7, y + 18);
-    SelectObject(dc, old);
+    Ellipse(dc, cx - kd / 2, rc.top + 2, cx + kd / 2, rc.bottom - 2);
+    SelectObject(dc, ob);
     SelectObject(dc, op);
     DeleteObject(br);
     g_fields.push_back({rc, id});
+    return rc.right;
   };
-  auto cycle = [&](const std::string& id, const wchar_t* label,
-                   const std::wstring& val, int fx, int fw) {
-    int lw = 56;
-    drawText(dc, label, {fx, y, fx + lw, y + 22}, kMuted, 12);
-    RECT rc{fx + lw, y, fx + fw, y + 22};
-    roundRect(dc, rc, 5, kField, kLine, 1);
-    drawText(dc, val, {rc.left + 6, rc.top, rc.right - 18, rc.bottom},
-             kText, 13);
-    drawIcon(dc, IC_CHEVRON, rc.right - 10, y + 11, kMuted);
+  auto selectRow = [&](const std::string& id, const wchar_t* lab,
+                       const std::wstring& val) {
+    label(lab);
+    RECT rc{fx, y, fx + fw, y + kRowH};
+    capsule(rc);
+    drawText(dc, val, {rc.left + 12, rc.top, rc.right - 22, rc.bottom},
+             kLabel, 12);
+    drawIcon(dc, IC_CHEVRON, rc.right - 12, y + kRowH / 2, kHint);
     g_fields.push_back({rc, id});
+    y += kPitch;
   };
-  static const wchar_t* kEndNames[] = {L"↻ 循环", L"❚❚ 定格",
-                                       L"⏭ 切下一个预案", L"⤴ 跳指定预案"};
+  static const wchar_t* kEndNames[] = {L"↻ 循环", L"播完定格",
+                                       L"切下一个预案", L"跳到指定预案"};
+  drawText(dc, L"参数设置", {x, y, x + w, y + 20}, kOrange, 13,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  y += 26;
+  Layer* l = selLayer();
+  auto nameKeyEnd = [&](const std::wstring& name, bool missing,
+                        const std::wstring& key, const std::wstring& endVal,
+                        const std::string& endId) {
+    label(L"媒体名称");
+    RECT rc{fx, y, fx + fw, y + kRowH};
+    capsule(rc);
+    drawText(dc, name, {rc.left + 12, rc.top, rc.right - 12, rc.bottom},
+             missing ? RGB(255, 90, 90) : kLabel, 12);
+    y += kPitch;
+    label(L"快捷键");
+    rc = {fx, y, fx + fw, y + kRowH};
+    capsule(rc, g_bindShortcut);
+    drawText(dc, key, {rc.left + 12, rc.top, rc.right - 12, rc.bottom},
+             kLabel, 12);
+    g_fields.push_back({rc, "presetkey"});
+    y += kPitch;
+    selectRow(endId, L"播完动作", endVal);
+  };
   if (!l) {
-    // preset selected: only media name / shortcut / end action
     const Preset* pr =
         (g_selectedPreset >= 0 && g_selectedPreset < (int)g_presets.size())
             ? &g_presets[g_selectedPreset] : nullptr;
-    drawText(dc, L"媒体名称", {x, y, x + 56, y + 22}, kMuted, 12);
-    RECT rc{x + 56, y, x + w, y + 22};
-    roundRect(dc, rc, 5, kField, kLine, 1);
-    drawText(dc, pr && !pr->items.empty()
-                     ? fileNameOf(pr->items[0].path)
-                     : pr ? pr->name : L"点选图层显示参数",
-             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
-    y += 26;
-    drawText(dc, L"快捷键", {x, y, x + 56, y + 22}, kMuted, 12);
-    rc = {x + 56, y, x + w, y + 22};
-    roundRect(dc, rc, 5, kField, g_bindShortcut ? kOrange : kLine, 1);
-    drawText(dc, pr && pr->shortcut ? std::wstring(1, pr->shortcut)
-                                    : L"未设置",
-             {rc.left + 6, rc.top, rc.right - 4, rc.bottom}, kText, 13);
-    g_fields.push_back({rc, "presetkey"});
-    y += 26;
-    drawText(dc, L"播完动作", {x, y, x + 56, y + 22}, kMuted, 12);
-    rc = {x + 56, y, x + w, y + 22};
-    roundRect(dc, rc, 5, kField, kLine, 1);
-    {
-      std::wstring ev = pr && !pr->items.empty()
-          ? kEndNames[pr->items[0].endAction % 4] : L"↻ 循环";
-      if (pr && !pr->items.empty() && pr->items[0].endAction == EA_JUMP &&
-          pr->items[0].jumpPreset >= 0 &&
-          pr->items[0].jumpPreset < (int)g_presets.size())
-        ev += L" " + std::to_wstring(pr->items[0].jumpPreset + 1) + L" " +
-              g_presets[pr->items[0].jumpPreset].name;
-      drawText(dc, ev, {rc.left + 6, rc.top, rc.right - 18, rc.bottom},
-               kText, 13);
-      drawIcon(dc, IC_CHEVRON, rc.right - 10, y + 11, kMuted);
-    }
-    g_fields.push_back({rc, "presetend"});
-    y += 30;
+    std::wstring ev = pr && !pr->items.empty()
+        ? kEndNames[pr->items[0].endAction % 4] : kEndNames[0];
+    if (pr && !pr->items.empty() && pr->items[0].endAction == EA_JUMP &&
+        pr->items[0].jumpPreset >= 0 &&
+        pr->items[0].jumpPreset < (int)g_presets.size())
+      ev += L"（" + std::to_wstring(pr->items[0].jumpPreset + 1) + L" · " +
+            g_presets[pr->items[0].jumpPreset].name + L"）";
+    nameKeyEnd(pr && !pr->items.empty() ? fileNameOf(pr->items[0].path)
+                 : pr ? pr->name : L"点选图层显示参数",
+               false,
+               pr && pr->shortcut ? std::wstring(1, pr->shortcut)
+                                  : L"未设置",
+               ev, "presetend");
     g_paramContentH = y + g_paramScroll - y0;
     RestoreDC(dc, saved);
     return;
   }
-  // media name / shortcut / end action rows
-  drawText(dc, L"媒体名称", {x, y, x + 56, y + 22}, kMuted, 12);
-  RECT rc{x + 56, y, x + w, y + 22};
-  roundRect(dc, rc, 5, kField, kLine, 1);
-  drawText(dc, l->widget ? L"小工具" : fileNameOf(l->path),
-           {rc.left + 6, rc.top, rc.right - 64, rc.bottom},
-           l->missing ? RGB(255, 90, 90) : kText, 13);
-  if (l->missing)
-    drawText(dc, L"素材缺失", {rc.right - 62, rc.top, rc.right - 4, rc.bottom},
-             RGB(255, 90, 90), 12, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  y += 26;
-  drawText(dc, L"快捷键", {x, y, x + 56, y + 22}, kMuted, 12);
-  rc = {x + 56, y, x + w, y + 22};
-  roundRect(dc, rc, 5, kField, g_bindShortcut ? kOrange : kLine, 1);
-  {
-    std::wstring key = L"未设置";
-    if (g_playingPreset >= 0 && g_playingPreset < (int)g_presets.size() &&
-        g_presets[g_playingPreset].shortcut)
-      key = std::wstring(1, g_presets[g_playingPreset].shortcut);
-    drawText(dc, key, {rc.left + 6, rc.top, rc.right - 4, rc.bottom},
-             kText, 13);
-  }
-  g_fields.push_back({rc, "presetkey"});
-  y += 26;
   std::wstring endVal = kEndNames[l->endAction % 4];
   if (l->endAction == EA_JUMP && l->jumpPreset >= 0 &&
       l->jumpPreset < (int)g_presets.size())
-    endVal += L" " + std::to_wstring(l->jumpPreset + 1) + L" " +
-              g_presets[l->jumpPreset].name;
-  cycle("endaction", L"播完动作", endVal, x, w);
-  y += 28;
-  line(y); y += 6;
-  drawText(dc, L"· 基础参数 ·", {x, y, x + 110, y + 22}, kText, 14,
+    endVal += L"（" + std::to_wstring(l->jumpPreset + 1) + L" · " +
+              g_presets[l->jumpPreset].name + L"）";
+  std::wstring key = L"未设置";
+  if (g_playingPreset >= 0 && g_playingPreset < (int)g_presets.size() &&
+      g_presets[g_playingPreset].shortcut)
+    key = std::wstring(1, g_presets[g_playingPreset].shortcut);
+  nameKeyEnd(l->widget ? L"小工具" : fileNameOf(l->path), l->missing, key,
+             endVal, "endaction");
+  divider();
+  // 基础参数 section, lock at row right
+  drawText(dc, L"· 基础参数 ·", {x, y, x + 120, y + kRowH}, kLabel, 13,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  RECT lockRc{x + w - 26, y, x + w, y + 22};
-  drawIcon(dc, IC_LOCK, lockRc.left + 13, y + 11,
-           l->locked ? kOrange : kMuted);
+  RECT lockRc{x + w - 28, y, x + w, y + kRowH};
+  drawIcon(dc, IC_LOCK, lockRc.left + 14, y + kRowH / 2,
+           l->locked ? kOrange : kHint);
   g_fields.push_back({lockRc, "lock"});
-  y += 26;
-  int half = w / 2;
-  toggle("continue", L"延续进度", l->continueProgress, x, half);
+  y += kPitch;
+  // 延续进度 [switch] 开  透明通道 [switch] 关 — one row, 36x21
+  label(L"延续进度");
+  int sx = switchAt("continue", l->continueProgress, fx, 36, 21);
   drawText(dc, l->continueProgress ? L"开" : L"关",
-           {x + half - 44, y, x + half - 42, y + 22}, kMuted, 1);
-  toggle("alpha", L"透明通道", l->alphaChannel, x + half, half);
-  y += 26;
+           {sx + 4, y, sx + 22, y + kRowH}, kHint, 12);
+  int ax = fx + 36 + 22 + 12;
+  drawText(dc, L"透明通道", {ax, y, ax + 52, y + kRowH}, kLabel, 12);
+  sx = switchAt("alpha", l->alphaChannel, ax + 54, 36, 21);
+  drawText(dc, l->alphaChannel ? L"开" : L"关",
+           {sx + 4, y, sx + 22, y + kRowH}, kHint, 12);
+  y += kPitch;
   static const wchar_t* kPlayModes[] = {L"正常播放", L"循环播放",
                                         L"播完定格"};
-  cycle("playmode", L"播放模式", kPlayModes[l->playMode % 3], x, w);
-  y += 26;
-  // volume pill (orange gradient approximated in bands)
-  drawText(dc, L"音量", {x, y, x + 56, y + 22}, kMuted, 12);
-  RECT vol{x + 56, y, x + w, y + 22};
-  pill(dc, vol, RGB(58, 58, 64));
+  selectRow("playmode", L"播放模式", kPlayModes[l->playMode % 3]);
+  // volume orange-gradient capsule, speaker left, number inside right
+  label(L"音量");
+  RECT vol{fx, y, fx + fw, y + 27};
+  pill(dc, vol, RGB(58, 58, 60));
   int vw = (vol.right - vol.left) * g_volume / 100;
-  if (vw > 8) {
-    RECT vf{vol.left, vol.top, vol.left + vw, vol.bottom};
-    for (int i = 0; i < 8; ++i) {
-      RECT band{vf.left + (vf.right - vf.left) * i / 8, vf.top,
-                vf.left + (vf.right - vf.left) * (i + 1) / 8 + 1, vf.bottom};
-      fillRect(dc, band, RGB(240 - i * 4, 140 + i * 10, 26));
+  if (vw > 10) {
+    int save2 = SaveDC(dc);
+    HRGN rgn = CreateRoundRectRgn(vol.left, vol.top, vol.right + 1,
+                                  vol.bottom + 1, 27, 27);
+    SelectClipRgn(dc, rgn);
+    for (int i = 0; i < 16; ++i) {
+      int bx = vol.left + vw * i / 16;
+      fillRect(dc, {bx, vol.top, vol.left + vw * (i + 1) / 16 + 1,
+                    vol.bottom},
+               RGB(232 + i * 1, 93 + i * 6, 4 + i * 3));
     }
-    // round the left end again
-    pill(dc, {vf.left, vf.top, vf.left + 22, vf.bottom}, RGB(240, 140, 26));
+    RestoreDC(dc, save2);
+    DeleteObject(rgn);
   }
-  drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 16, y + 11,
-           RGB(255, 255, 255));
+  drawIcon(dc, g_volume == 0 ? IC_MUTE : IC_SPEAKER, vol.left + 17,
+           y + 13, RGB(255, 255, 255));
   drawText(dc, g_volume == 0 ? L"静音" : std::to_wstring(g_volume),
-           {vol.right - 44, vol.top, vol.right - 10, vol.bottom},
-           RGB(255, 255, 255), 13, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+           {vol.right - 48, vol.top, vol.right - 12, vol.bottom},
+           RGB(255, 255, 255), 12,
+           DT_RIGHT | DT_VCENTER | DT_SINGLELINE, true);
   g_fields.push_back({vol, "paramvolume"});
-  y += 26;
-  int q = w / 4;
-  drawText(dc, L"位置", {x, y, x + 30, y + 22}, kMuted, 12);
-  numField("x", L"X", l->rect.x, x + 28, q - 6);
-  numField("y", L"Y", l->rect.y, x + q + 20, q - 6);
-  drawText(dc, L"大小", {x + 2 * q + 12, y, x + 2 * q + 42, y + 22},
-           kMuted, 12);
-  numField("w", L"W", l->rect.width, x + 2 * q + 40, q - 18);
-  numField("h", L"H", l->rect.height, x + 3 * q + 20, q - 20);
-  y += 26;
-  numField("rotation", L"旋转", l->rotation, x, half);
-  if (l->image || l->widget)
-    numField("dwell", L"停留", l->dwellSec, x + half + 6, half - 6);
-  y += 26;
-  drawText(dc, L"裁剪", {x, y, x + 30, y + 22}, kMuted, 12);
-  numField("cropT", L"上", l->cropT, x + 28, q - 6);
-  numField("cropB", L"下", l->cropB, x + q + 20, q - 6);
-  numField("cropL", L"左", l->cropL, x + 2 * q + 12, q - 6);
-  numField("cropR", L"右", l->cropR, x + 3 * q + 8, q - 8);
-  y += 26;
-  if (l->widget) {
-    numField("font", L"字号", l->fontSize, x, half);
-    numField("dur", L"时长", l->widgetDur, x + half + 6, half - 6);
-    y += 26;
-    cycle("color", L"颜色", L"颜色 " + std::to_wstring(l->colorIdx + 1),
-          x, half);
-    cycle("wtext", L"文字", l->text.empty() ? L"（双击改）" : l->text,
-          x + half + 6, half - 6);
-    y += 26;
+  y += kPitch + 1;
+  // 位置 / 大小: X Y W H numcells one row
+  label(L"位置 / 大小");
+  {
+    int cellW = (fw - 15) / 4;
+    const char* ids[4] = {"x", "y", "w", "h"};
+    const wchar_t* tags[4] = {L"X", L"Y", L"W", L"H"};
+    double vals[4] = {l->rect.x, l->rect.y, l->rect.width, l->rect.height};
+    for (int i = 0; i < 4; ++i)
+      numCell(ids[i], tags[i], vals[i],
+              {fx + i * (cellW + 5), y, fx + i * (cellW + 5) + cellW,
+               y + kRowH});
   }
-  line(y); y += 6;
-  // video trim (Apple-style strip, yellow frame + handles)
-  drawIcon(dc, IC_SCISSORS, x + 8, y + 11, kText);
-  drawText(dc, L"视频裁切", {x + 20, y, x + 92, y + 22}, kText, 14,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  drawText(dc, L"拖两端去头去尾", {x + 96, y, x + w - 46, y + 22}, kMuted,
-           11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  RECT trimReset{x + w - 42, y, x + w, y + 22};
-  drawText(dc, L"复原", trimReset, RGB(255, 90, 90), 13,
-           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  g_fields.push_back({trimReset, "trimreset"});
-  y += 26;
+  y += kPitch;
+  // 旋转: tick slider + value° (+停留 for image/widget)
+  label(L"旋转");
+  {
+    int valW = 58, dwellW = (l->image || l->widget) ? 92 : 0;
+    RECT slider{fx, y, fx + fw - valW - dwellW - 6, y + kRowH};
+    for (int tx = slider.left; tx < slider.right; tx += 14)
+      fillRect(dc, {tx, y + 6, tx + 2, y + 20}, RGB(99, 99, 102));
+    int hx = slider.left + (int)((slider.right - slider.left) *
+                                 (l->rotation + 180) / 360.0);
+    fillRect(dc, {hx - 1, y + 2, hx + 2, y + 24}, kYellow);
+    g_fields.push_back({slider, "rotslider"});
+    RECT rc{slider.right + 6, y, slider.right + 6 + valW - 12, y + kRowH};
+    bool editing = g_editId == "rotation";
+    roundRect(dc, rc, 9, kCapsule, editing ? kOrange : kCapsule,
+              editing ? 2 : 1);
+    drawText(dc, editing ? g_editBuf : fmtNum(l->rotation),
+             {rc.left + 4, rc.top, rc.right - 4, rc.bottom}, kLabel, 12,
+             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    g_fields.push_back({rc, "rotation"});
+    drawText(dc, L"°", {rc.right, y, rc.right + 12, y + kRowH}, kLabel, 12);
+    if (dwellW)
+      numCell("dwell", L"停留", l->dwellSec,
+              {x + w - dwellW + 6, y, x + w, y + kRowH});
+  }
+  y += kPitch;
+  // 裁剪 / 拉伸: small switch (on=stretch) + 上下左右 + reset circle
+  label(L"裁剪 / 拉伸");
+  {
+    int ex = switchAt("stretch", !l->keepRatio, fx, 32, 19);
+    int gx = ex + 6, gw = x + w - 30 - gx;
+    int cellW = (gw - 15) / 4;
+    const char* ids[4] = {"cropT", "cropB", "cropL", "cropR"};
+    const wchar_t* tags[4] = {L"上", L"下", L"左", L"右"};
+    double vals[4] = {l->cropT, l->cropB, l->cropL, l->cropR};
+    for (int i = 0; i < 4; ++i)
+      numCell(ids[i], tags[i], vals[i],
+              {gx + i * (cellW + 5), y, gx + i * (cellW + 5) + cellW,
+               y + kRowH});
+    RECT rs{x + w - 24, y + 1, x + w, y + 25};
+    HBRUSH br = CreateSolidBrush(RGB(58, 58, 60));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, rs.left, rs.top, rs.right, rs.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(br);
+    drawText(dc, L"↺", rs, kLabel, 13,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    g_fields.push_back({rs, "cropreset"});
+  }
+  y += kPitch;
+  if (l->widget) {
+    label(L"小工具");
+    int cellW = (fw - 5) / 2;
+    numCell("font", L"字号", l->fontSize, {fx, y, fx + cellW, y + kRowH});
+    numCell("dur", L"时长", l->widgetDur,
+            {fx + cellW + 5, y, fx + fw, y + kRowH});
+    y += kPitch;
+    selectRow("color", L"颜色", L"颜色 " + std::to_wstring(l->colorIdx + 1));
+  }
+  // 视频裁切 subhead: icon + title, centred hint, red pill 复原
+  auto subhead = [&](Icon ic, const wchar_t* title,
+                     const std::wstring& hint, const std::string& resetId) {
+    y += 4;
+    drawIcon(dc, ic, x + 8, y + kRowH / 2, kLabel);
+    drawText(dc, title, {x + 20, y, x + 84, y + kRowH}, kLabel, 13,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+    RECT pillRc{x + w - 54, y + 1, x + w, y + 25};
+    drawText(dc, hint, {x + 84, y, pillRc.left - 4, y + kRowH}, kHint, 11,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    pill(dc, pillRc, kRed);
+    drawText(dc, L"复原", pillRc, RGB(255, 255, 255), 12,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+    g_fields.push_back({pillRc, resetId});
+    y += kPitch;
+  };
+  subhead(IC_SCISSORS, L"视频裁切", L"拖黄色两端 ‹ › 去头去尾",
+          "trimreset");
   double dur = l->mpv ? l->mpv->duration.load() : 0;
   if (dur <= 0 && g_screenshotMode) dur = 60;
   double out = l->trimOut > 0 ? l->trimOut : dur;
-  RECT strip{x, y, x + w, y + 30};
-  roundRect(dc, strip, 4, RGB(30, 30, 34), kLine, 1);
-  // thumbnail strip: repeated frames (demo tiles in screenshot)
-  for (int tx = strip.left + 2; tx < strip.right - 26; tx += 28) {
-    RECT tile{tx, strip.top + 3, std::min(tx + 26, (int)strip.right - 2),
-              strip.bottom - 3};
-    fillRect(dc, tile, RGB(52, 58, 66));
-    MoveToEx(dc, tile.left, tile.bottom, nullptr);
-    LineTo(dc, tile.right, tile.top);
+  RECT strip{x, y, x + w, y + 42};
+  roundRect(dc, strip, 12, RGB(44, 44, 46), kCapsuleLine, 1);
+  int a = dur > 0 ? x + (int)(w * l->trimIn / dur) : x;
+  int bb = dur > 0 ? x + (int)(w * out / dur) : x + w;
+  {
+    int save2 = SaveDC(dc);
+    HRGN rgn = CreateRoundRectRgn(strip.left, strip.top, strip.right + 1,
+                                  strip.bottom + 1, 24, 24);
+    SelectClipRgn(dc, rgn);
+    static const COLORREF kTiles[5] = {RGB(0, 170, 170), RGB(238, 51, 51),
+        RGB(51, 204, 51), RGB(51, 102, 204), RGB(255, 204, 51)};
+    for (int tx = strip.left, i = 0; tx < strip.right; tx += 26, ++i) {
+      COLORREF c = kTiles[i % 5];
+      bool dim = tx + 26 <= a || tx >= bb;
+      if (dim) c = RGB(GetRValue(c) / 3, GetGValue(c) / 3,
+                       GetBValue(c) / 3);
+      fillRect(dc, {tx, strip.top, tx + 26, strip.bottom}, c);
+    }
+    RestoreDC(dc, save2);
+    DeleteObject(rgn);
   }
   if (dur > 0) {
-    int a = x + (int)(w * l->trimIn / dur);
-    int bb = x + (int)(w * out / dur);
-    fillRect(dc, {x, y, a, y + 30}, RGB(20, 20, 22));
-    fillRect(dc, {bb, y, x + w, y + 30}, RGB(20, 20, 22));
-    frameRect(dc, {a, y, bb, y + 30}, RGB(255, 210, 0), 3);
-    fillRect(dc, {a, y, a + 12, y + 30}, RGB(255, 210, 0));
-    fillRect(dc, {bb - 12, y, bb, y + 30}, RGB(255, 210, 0));
-    drawText(dc, L"‹", {a, y, a + 12, y + 30}, RGB(40, 32, 0), 16,
+    frameRect(dc, {a, y, bb, y + 42}, kYellow, 4);
+    fillRect(dc, {a, y, a + 20, y + 42}, kYellow);
+    fillRect(dc, {bb - 20, y, bb, y + 42}, kYellow);
+    drawText(dc, L"‹", {a, y, a + 20, y + 42}, RGB(0, 0, 0), 20,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-    drawText(dc, L"›", {bb - 12, y, bb, y + 30}, RGB(40, 32, 0), 16,
+    drawText(dc, L"›", {bb - 20, y, bb, y + 42}, RGB(0, 0, 0), 20,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
     double pos = l->mpv ? l->mpv->timePos.load() : 0;
     if (g_screenshotMode) pos = 7;
     int px = x + (int)(w * std::max(0.0, std::min(dur, pos)) / dur);
-    fillRect(dc, {px, y, px + 2, y + 30}, RGB(255, 255, 255));
+    fillRect(dc, {px, y + 2, px + 3, y + 40}, RGB(255, 255, 255));
   }
   g_fields.push_back({strip, "trimstrip"});
-  y += 34;
-  numField("trimIn", L"从", l->trimIn, x, half, 2);
-  numField("trimOut", L"到", out, x + half + 6, half - 6, 2);
-  y += 26;
-  line(y); y += 6;
-  // adjustments: 17 circles, 9 + 8
-  drawIcon(dc, IC_ADJUST, x + 8, y + 11, kText);
-  drawText(dc, L"调整", {x + 20, y, x + 68, y + 22}, kText, 14,
-           DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
-  drawText(dc, L"点选后点刻度/滚轮微调", {x + 72, y, x + w - 46, y + 22},
-           kMuted, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  RECT adjReset{x + w - 42, y, x + w, y + 22};
-  drawText(dc, L"复原", adjReset, RGB(255, 90, 90), 13,
+  y += 47;
+  // 从 [input] 到 [input] 剪后 x.xx
+  drawText(dc, L"从", {x, y, x + 18, y + kRowH}, kLabel, 12);
+  {
+    auto trimInput = [&](const std::string& id, double v, int ix) {
+      RECT rc{ix, y, ix + 86, y + kRowH};
+      bool editing = g_editId == id;
+      capsule(rc, editing);
+      drawText(dc, editing ? g_editBuf : fmtNum(v, 2),
+               {rc.left, rc.top, rc.right, rc.bottom}, kLabel, 12,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      g_fields.push_back({rc, id});
+      return rc.right;
+    };
+    int ex = trimInput("trimIn", l->trimIn, x + 20);
+    drawText(dc, L"到", {ex + 6, y, ex + 24, y + kRowH}, kLabel, 12);
+    ex = trimInput("trimOut", out, ex + 26);
+    drawText(dc, L"剪后 " + fmtNum(std::max(0.0, out - l->trimIn), 2),
+             {ex + 8, y, x + w, y + kRowH}, kYellow, 12,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE, true);
+  }
+  y += kPitch;
+  divider();
+  // 调整: 17 circles horizontal strip, selected centred, value inside
+  subhead(IC_ADJUST, L"调整",
+          L"← 左右滑 → 共 17 项 · 第 " +
+              std::to_wstring(g_selAdj + 1) +
+              L"/17 项 · 改过的圆圈变黄边",
+          "adjreset");
+  {
+    static const wchar_t* kAdjIcons[17] = {
+        L"◐", L"✦", L"☀", L"◑", L"◐", L"☀", L"●", L"", L"",
+        L"🌡", L"💧", L"△", L"◎", L"≋", L"◉", L"◌", L"🪶"};
+    const int cellW = 58, circD = 46;
+    int stripH = circD + 34;
+    int selCx = g_selAdj * cellW + cellW / 2;
+    int off = std::max(0, std::min(17 * cellW - w, selCx - w / 2));
+    int save2 = SaveDC(dc);
+    IntersectClipRect(dc, x, y - 8, x + w, y + stripH);
+    for (int i = 0; i < 17; ++i) {
+      int cx = x + i * cellW + cellW / 2 - off;
+      if (cx < x - cellW || cx > x + w + cellW) continue;
+      int cy = y + circD / 2;
+      bool sel = i == g_selAdj, changed = l->adj[i] != 0;
+      if (sel) {  // yellow dot above selected
+        HBRUSH br = CreateSolidBrush(kYellow);
+        HGDIOBJ ob = SelectObject(dc, br);
+        HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, cx - 3, cy - circD / 2 - 9, cx + 3,
+                cy - circD / 2 - 3);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(br);
+      }
+      HBRUSH br = CreateSolidBrush(sel ? RGB(58, 58, 60)
+                                       : RGB(44, 44, 46));
+      HPEN pen = CreatePen(PS_SOLID, 2,
+                           changed ? kYellow
+                                   : sel ? RGB(255, 255, 255)
+                                         : RGB(99, 99, 102));
+      HGDIOBJ ob = SelectObject(dc, br);
+      HGDIOBJ op = SelectObject(dc, pen);
+      Ellipse(dc, cx - circD / 2, cy - circD / 2, cx + circD / 2,
+              cy + circD / 2);
+      SelectObject(dc, ob);
+      SelectObject(dc, op);
+      DeleteObject(br);
+      DeleteObject(pen);
+      if (sel) {
+        int v = (int)std::round(l->adj[i]);
+        drawText(dc, (v > 0 ? L"+" : L"") + std::to_wstring(v),
+                 {cx - circD / 2, cy - 10, cx + circD / 2, cy + 10},
+                 kLabel, 15, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
+      } else if (i == 7 || i == 8) {
+        // rainbow / rainbow-stripes (saturation / vibrance)
+        static const COLORREF kRain[6] = {RGB(255, 69, 58),
+            RGB(255, 159, 10), RGB(255, 214, 10), RGB(48, 209, 88),
+            RGB(100, 210, 255), RGB(191, 90, 242)};
+        int save3 = SaveDC(dc);
+        HRGN rgn = CreateEllipticRgn(cx - circD / 2 + 3, cy - circD / 2 + 3,
+                                     cx + circD / 2 - 3,
+                                     cy + circD / 2 - 3);
+        SelectClipRgn(dc, rgn);
+        if (i == 7) {
+          for (int sIdx = 0; sIdx < 6; ++sIdx) {
+            HBRUSH b2 = CreateSolidBrush(kRain[sIdx]);
+            HGDIOBJ o2 = SelectObject(dc, b2);
+            HGDIOBJ p2 = SelectObject(dc, GetStockObject(NULL_PEN));
+            Pie(dc, cx - circD / 2, cy - circD / 2, cx + circD / 2,
+                cy + circD / 2,
+                cx + (int)(circD * cos(sIdx * 1.047)), 
+                cy - (int)(circD * sin(sIdx * 1.047)),
+                cx + (int)(circD * cos((sIdx + 1) * 1.047)),
+                cy - (int)(circD * sin((sIdx + 1) * 1.047)));
+            SelectObject(dc, o2);
+            SelectObject(dc, p2);
+            DeleteObject(b2);
+          }
+        } else {
+          for (int tx = cx - circD / 2, sIdx = 0; tx < cx + circD / 2;
+               tx += 8, ++sIdx)
+            fillRect(dc, {tx, cy - circD / 2, tx + 8, cy + circD / 2},
+                     kRain[sIdx % 6]);
+        }
+        RestoreDC(dc, save3);
+        DeleteObject(rgn);
+      } else {
+        drawText(dc, kAdjIcons[i],
+                 {cx - circD / 2, cy - 11, cx + circD / 2, cy + 11},
+                 kLabel, 17, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      }
+      drawText(dc, kAdjNames[i],
+               {cx - cellW / 2 - 4, cy + circD / 2 + 2,
+                cx + cellW / 2 + 4, cy + circD / 2 + 18},
+               sel ? kLabel : RGB(174, 174, 178), 11,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      int v = (int)std::round(l->adj[i]);
+      drawText(dc, (v > 0 ? L"+" : L"") + std::to_wstring(v),
+               {cx - cellW / 2, cy + circD / 2 + 17, cx + cellW / 2,
+                cy + circD / 2 + 32},
+               kHint, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      g_fields.push_back({{cx - circD / 2, cy - circD / 2,
+                           cx + circD / 2, cy + circD / 2 + 32},
+                          "adj" + std::to_string(i)});
+    }
+    RestoreDC(dc, save2);
+    y += stripH + 4;
+  }
+  // ruler: -100 [ticks, yellow centre, yellow handle bar+dot] +100
+  drawText(dc, L"-100", {x, y, x + 32, y + 36}, kHint, 11);
+  drawText(dc, L"+100", {x + w - 32, y, x + w, y + 36}, kHint, 11,
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-  g_fields.push_back({adjReset, "adjreset"});
-  y += 26;
-  int cell = w / 9;
-  for (int i = 0; i < 17; ++i) {
-    int row = i / 9, col = i % 9;
-    int cx = x + col * cell + cell / 2;
-    int cy = y + row * 50 + 17;
-    int r = 15;
-    bool changed = l->adj[i] != 0;
-    HBRUSH br = CreateSolidBrush(i == g_selAdj ? RGB(80, 60, 20)
-                                               : RGB(52, 52, 60));
-    HPEN pen = CreatePen(PS_SOLID, changed ? 3 : 1,
-                         changed ? RGB(255, 210, 0)
-                                 : i == g_selAdj ? kOrange : kFrame);
+  RECT ruler{x + 40, y, x + w - 40, y + 36};
+  for (int tx = ruler.left; tx < ruler.right; tx += 13)
+    fillRect(dc, {tx, y + 5, tx + 2, y + 31}, RGB(99, 99, 102));
+  int mid = (ruler.left + ruler.right) / 2;
+  fillRect(dc, {mid - 2, y + 4, mid + 2, y + 32}, kYellow);
+  int vx = ruler.left + (int)((ruler.right - ruler.left) *
+                              (l->adj[g_selAdj] + 100) / 200.0);
+  fillRect(dc, {vx - 2, y, vx + 2, y + 36}, kYellow);
+  {
+    HBRUSH br = CreateSolidBrush(kYellow);
     HGDIOBJ ob = SelectObject(dc, br);
-    HGDIOBJ op = SelectObject(dc, pen);
-    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    Ellipse(dc, vx - 5, y - 3, vx + 5, y + 7);
     SelectObject(dc, ob);
     SelectObject(dc, op);
     DeleteObject(br);
-    DeleteObject(pen);
-    if (i == g_selAdj)
-      drawText(dc, fmtNum(l->adj[i]), {cx - r, cy - 9, cx + r, cy + 9},
-               kText, 11, DT_CENTER | DT_VCENTER | DT_SINGLELINE, true);
-    drawText(dc, kAdjNames[i],
-             {x + col * cell - 4, cy + r + 1, x + (col + 1) * cell + 4,
-              cy + r + 16}, kMuted, 10,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    g_fields.push_back({{cx - r, cy - r, cx + r, cy + r},
-                        "adj" + std::to_string(i)});
   }
-  y += 104;
-  RECT ruler{x + 6, y, x + w - 6, y + 26};
-  roundRect(dc, ruler, 4, kField, kLine, 1);
-  int mid = (ruler.left + ruler.right) / 2;
-  fillRect(dc, {mid - 1, ruler.top + 3, mid + 1, ruler.bottom - 3},
-           RGB(255, 210, 0));
-  for (int t = -100; t <= 100; t += 10) {
-    int tx = ruler.left + (ruler.right - ruler.left) * (t + 100) / 200;
-    int th = (t % 50 == 0) ? 10 : 6;
-    fillRect(dc, {tx, ruler.bottom - 3 - th, tx + 1, ruler.bottom - 3},
-             kMuted);
-  }
-  int vx = ruler.left + (int)((ruler.right - ruler.left) *
-                              (l->adj[g_selAdj] + 100) / 200.0);
-  fillRect(dc, {std::min(mid, vx), ruler.top + 10, std::max(mid, vx),
-                ruler.top + 15}, RGB(255, 210, 0));
-  HBRUSH br = CreateSolidBrush(RGB(255, 210, 0));
-  HGDIOBJ ob = SelectObject(dc, br);
-  HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-  Ellipse(dc, vx - 7, ruler.top + 6, vx + 7, ruler.top + 20);
-  SelectObject(dc, ob);
-  SelectObject(dc, op);
-  DeleteObject(br);
-  drawText(dc, std::wstring(kAdjNames[g_selAdj]) + L" " +
-                   fmtNum(l->adj[g_selAdj]),
-           {x, y + 28, x + w, y + 46}, kText, 12,
-           DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   g_fields.push_back({ruler, "adjruler"});
-  y += 50;
+  y += 42;
   g_paramContentH = y + g_paramScroll - y0;
   RestoreDC(dc, saved);
   // scrollbar
-  int viewH = L.params.bottom - L.params.top - 12;
   if (g_paramContentH > viewH) {
     RECT track{L.params.right - 9, L.params.top + 6, L.params.right - 4,
                L.params.bottom - 6};
     pill(dc, track, RGB(52, 52, 56));
     int th = std::max(28, viewH * viewH / g_paramContentH);
-    int maxScroll = g_paramContentH - viewH;
     int ty = track.top + (track.bottom - track.top - th) *
-                             std::min(g_paramScroll, maxScroll) /
-                             std::max(1, maxScroll);
+                             g_paramScroll / std::max(1, maxScroll0);
     pill(dc, {track.left, ty, track.right, ty + th}, RGB(120, 120, 128));
   }
   (void)hwnd;
 }
-
 static std::vector<int> visiblePresets() {
   std::vector<int> v;
   for (size_t i = 0; i < g_presets.size(); ++i)
@@ -3031,7 +3169,8 @@ static void dragMove(POINT pt) {
     InvalidateRect(g_main, nullptr, FALSE);
     return;
   }
-  if (g_drag.mode == "adjruler" || g_drag.mode == "trimin" ||
+  if (g_drag.mode == "adjruler" || g_drag.mode == "rotslider" ||
+      g_drag.mode == "trimin" ||
       g_drag.mode == "trimout") {
     fieldClick(pt);
     return;
@@ -3102,7 +3241,7 @@ static void applyFieldNumber(const std::string& id, double v) {
   else if (id == "trimOut") l->trimOut = std::max(0.0, v);
   else if (id == "dwell") l->dwellSec = std::max(0.0, v);
   else if (id == "rotation")
-    l->rotation = ((int)std::round(v) % 360 + 360) % 360;
+    l->rotation = std::max(-180, std::min(180, (int)std::round(v)));
   else if (id == "font") l->fontSize = std::max(8, (int)v);
   else if (id == "dur") {
     l->widgetDur = std::max(0.0, v);
@@ -3222,6 +3361,15 @@ static bool fieldClick(POINT pt) {
           items[g_selected].jumpPreset = l->jumpPreset;
         }
       }
+    }
+    else if (id == "stretch") l->keepRatio = !l->keepRatio;
+    else if (id == "cropreset") { l->cropT = l->cropB = l->cropL = l->cropR = 0; }
+    else if (id == "rotslider") {
+      double frac = (double)(pt.x - f.rc.left) /
+                    std::max(1L, f.rc.right - f.rc.left);
+      l->rotation = (int)std::round(
+          std::max(-180.0, std::min(180.0, frac * 360 - 180)));
+      beginDrag(-1, "rotslider", pt);
     }
     else if (id == "trimreset") { l->trimIn = 0; l->trimOut = 0; }
     else if (id == "adjreset") { for (auto& a : l->adj) a = 0; }
@@ -4501,6 +4649,11 @@ static LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             double step = f.id.rfind("trim", 0) == 0 ? 0.1 : 1;
             applyFieldNumber(f.id, fieldNumber(f.id) +
                                        dir * step * (shift ? 10 : 1));
+            return 0;
+          }
+          if (f.id == "rotslider") {
+            applyFieldNumber("rotation", fieldNumber("rotation") +
+                                             dir * (shift ? 10 : 1));
             return 0;
           }
           if (f.id == "adjruler" || f.id.rfind("adj", 0) == 0) {
@@ -6073,6 +6226,48 @@ static bool combineBmpVertical(const std::wstring& top,
   return ok;
 }
 
+
+// Crop a rectangle out of a 32bpp BMP (params panel close-ups).
+static bool cropBmp(const std::wstring& in, const std::wstring& out,
+                    RECT rc) {
+  HANDLE fh = CreateFileW(in.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                          nullptr, OPEN_EXISTING, 0, nullptr);
+  if (fh == INVALID_HANDLE_VALUE) return false;
+  BITMAPFILEHEADER bh{}; BITMAPINFOHEADER bi{}; DWORD rd = 0;
+  bool ok = ReadFile(fh, &bh, sizeof bh, &rd, nullptr) &&
+            ReadFile(fh, &bi, sizeof bi, &rd, nullptr);
+  int W = bi.biWidth, H = std::abs(bi.biHeight);
+  std::vector<char> px((size_t)W * H * 4, 0);
+  SetFilePointer(fh, bh.bfOffBits, nullptr, FILE_BEGIN);
+  ok = ok && ReadFile(fh, px.data(), (DWORD)px.size(), &rd, nullptr);
+  CloseHandle(fh);
+  if (!ok) return false;
+  rc.left = std::max(0L, rc.left); rc.top = std::max(0L, rc.top);
+  rc.right = std::min((long)W, rc.right);
+  rc.bottom = std::min((long)H, rc.bottom);
+  int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
+  if (cw <= 0 || ch <= 0) return false;
+  std::vector<char> cp((size_t)cw * ch * 4, 0);
+  for (int y = 0; y < ch; ++y)
+    memcpy(&cp[(size_t)y * cw * 4],
+           &px[((size_t)(rc.top + y) * W + rc.left) * 4], cw * 4);
+  BITMAPINFOHEADER nbi{};
+  nbi.biSize = sizeof nbi; nbi.biWidth = cw; nbi.biHeight = -ch;
+  nbi.biPlanes = 1; nbi.biBitCount = 32; nbi.biCompression = BI_RGB;
+  BITMAPFILEHEADER nfh{};
+  nfh.bfType = 0x4D42; nfh.bfOffBits = sizeof nfh + sizeof nbi;
+  nfh.bfSize = nfh.bfOffBits + (DWORD)cp.size();
+  HANDLE h = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD w;
+  ok = WriteFile(h, &nfh, sizeof nfh, &w, nullptr) &&
+       WriteFile(h, &nbi, sizeof nbi, &w, nullptr) &&
+       WriteFile(h, cp.data(), (DWORD)cp.size(), &w, nullptr);
+  CloseHandle(h);
+  return ok;
+}
+
 // Open the real screen-management window with demo data and capture it.
 static bool saveScreenScreenshot(const std::wstring& file) {
   registerScreenDlgClass();
@@ -6231,15 +6426,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
     std::wstring out = exeDir() + L"\\screenshot.bmp";
     bool ok = saveBmp(g_main, out);
-    // params panel scrolled to 视频裁切+17项调整 (module shot 2)
+    // params panel close-ups: upper half (scroll 0) + lower half
+    // (scrolled to bottom), cropped to the panel, appended in order
     {
       Layout L = layoutOf(g_main);
+      std::wstring pt = exeDir() + L"\\..\\screenshot-params-top.bmp";
+      ok = cropBmp(out, pt, L.params) && ok;
       int viewH = L.params.bottom - L.params.top - 12;
       g_paramScroll = std::max(0, g_paramContentH - viewH);
       std::wstring pb = exeDir() + L"\\..\\screenshot-params.bmp";
       ok = saveBmp(g_main, pb) && ok;
+      std::wstring pbc = exeDir() + L"\\..\\screenshot-params-bottom.bmp";
+      ok = cropBmp(pb, pbc, L.params) && ok;
       g_paramScroll = 0;
-      ok = combineBmpVertical(out, pb, out) && ok;
+      ok = combineBmpVertical(out, pt, out) && ok;
+      ok = combineBmpVertical(out, pbc, out) && ok;
     }
     // screen-management capture goes next to the package (stage/),
     // never inside the zip; composite appended below main shot
