@@ -41,10 +41,14 @@ inline PixelRect mapLayerToOutput(const geo::Rect& layer,
     return {};
   double sx = outW / stage.width, sy = outH / stage.height;
   PixelRect r;
+  // Edges rounded once, size by subtraction: adjacent layers
+  // share the identical output pixel line, no 1px gap row.
   r.x = (int)std::round((layer.x - stage.x) * sx);
   r.y = (int)std::round((layer.y - stage.y) * sy);
-  r.width = std::max(1, (int)std::round(layer.width * sx));
-  r.height = std::max(1, (int)std::round(layer.height * sy));
+  int right = (int)std::round((layer.x + layer.width - stage.x) * sx);
+  int bottom = (int)std::round((layer.y + layer.height - stage.y) * sy);
+  r.width = std::max(1, right - r.x);
+  r.height = std::max(1, bottom - r.y);
   return r;
 }
 
